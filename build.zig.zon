@@ -3,6 +3,11 @@
     .version = "0.0.1",
     .fingerprint = 0x38a0093f7396f9df,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
-    .paths = .{ "build.zig", "build.zig.zon", "src", "test", "tools" },
+    .dependencies = .{
+        .blst = .{
+            .url = "https://github.com/supranational/blst/archive/refs/tags/v0.3.17.tar.gz",
+            .hash = "blst-0.3.17-pWUN_nxeLgAMRveed9s7nBMqCLdWMTjX_WNto9K4Oozb",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "test", "tools", "vendor" },
 }

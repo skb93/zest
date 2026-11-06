@@ -12,7 +12,18 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
+
+    // --- vendored C crypto: one blst (v0.3.17) shared by BLS precompiles and c-kzg ---
+    const blst = b.dependency("blst", .{});
+    const c_flags: []const []const u8 = &.{ "-O2", "-fno-builtin", "-D__BLST_PORTABLE__" };
+    zest.addCSourceFiles(.{ .root = blst.path("."), .files = &.{ "src/server.c", "build/assembly.S" }, .flags = c_flags });
+    zest.addIncludePath(b.path("vendor/blst-include"));
+    zest.addIncludePath(b.path("vendor/c-kzg-4844/src"));
+    zest.addCSourceFiles(.{ .files = &.{"vendor/c-kzg-4844/src/ckzg.c"}, .flags = c_flags });
+    zest.addCSourceFiles(.{ .files = &.{"src/c/kzg_shim.c"}, .flags = c_flags });
+    zest.addImport("trusted_setup", trustedSetupModule(b, "vendor/c-kzg-4844/src/trusted_setup.txt"));
 
     const exe = b.addExecutable(.{
         .name = "zest",
@@ -62,4 +73,36 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit + conformance tests");
     test_step.dependOn(&unit.step);
     test_step.dependOn(&conf.step);
+}
+
+/// Convert c-kzg's trusted_setup.txt into embedded binary blobs at build time.
+/// Adapted from c-kzg-4844's build.zig (Apache-2.0).
+fn trustedSetupModule(b: *std.Build, path: []const u8) *std.Build.Module {
+    const full = b.root.joinString(b.allocator, path) catch @panic("OOM");
+    const text = std.Io.Dir.cwd().readFileAlloc(b.graph.io, full, b.allocator, .unlimited) catch |e|
+        std.debug.panic("cannot read trusted setup '{s}': {s}", .{ path, @errorName(e) });
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    const n_g1 = std.fmt.parseUnsigned(usize, it.next().?, 10) catch @panic("bad g1 count");
+    const n_g2 = std.fmt.parseUnsigned(usize, it.next().?, 10) catch @panic("bad g2 count");
+
+    const wf = b.addWriteFiles();
+    _ = wf.add("g1_lagrange.bin", hexPoints(b.allocator, &it, n_g1, 48));
+    _ = wf.add("g2_monomial.bin", hexPoints(b.allocator, &it, n_g2, 96));
+    _ = wf.add("g1_monomial.bin", hexPoints(b.allocator, &it, n_g1, 48));
+    const src = wf.add("trusted_setup.zig", b.fmt(
+        \\pub const g1_lagrange_bytes: []const u8 = @embedFile("g1_lagrange.bin")[0 .. {d} * 48];
+        \\pub const g2_monomial_bytes: []const u8 = @embedFile("g2_monomial.bin")[0 .. {d} * 96];
+        \\pub const g1_monomial_bytes: []const u8 = @embedFile("g1_monomial.bin")[0 .. {d} * 48];
+        \\
+    , .{ n_g1, n_g2, n_g1 }));
+    return b.createModule(.{ .root_source_file = src });
+}
+
+fn hexPoints(gpa: std.mem.Allocator, it: anytype, count: usize, comptime size: usize) []const u8 {
+    const out = gpa.alloc(u8, count * size) catch @panic("OOM");
+    for (0..count) |i| {
+        const hex = it.next() orelse @panic("trusted setup truncated");
+        _ = std.fmt.hexToBytes(out[i * size ..][0..size], hex) catch @panic("bad hex in trusted setup");
+    }
+    return out;
 }

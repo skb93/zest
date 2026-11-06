@@ -1,16 +1,18 @@
 //! Precompiled contracts (Prague set: 0x01–0x11).
 //!
-//! Implemented: ecrecover, sha256, ripemd160, identity, modexp, blake2f.
-//! Pending (need vendored C crypto): bn254 add/mul/pairing (0x06–0x08),
-//! KZG point evaluation (0x0a), BLS12-381 (0x0b–0x11). Those return
-//! `error.NotImplemented` so the test runner reports them as unsupported
-//! instead of silently passing or failing.
+//! Implemented: ecrecover, sha256, ripemd160, identity, modexp, blake2f,
+//! bn254 add/mul/pairing (pure Zig reference), KZG point evaluation
+//! (c-kzg-4844), BLS12-381 (blst). Unknown ids return `error.NotImplemented`
+//! so the test runner reports them as unsupported, never as passes.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const P = @import("../primitives.zig");
 const secp = @import("../secp256k1.zig");
 const ripemd = @import("../ripemd160.zig");
+const bls = @import("../crypto/bls12_381.zig");
+const kzg = @import("../crypto/kzg.zig");
+const bn254 = @import("../crypto/bn254.zig");
 
 pub const last: u8 = 0x11;
 
@@ -65,6 +67,9 @@ pub fn run(gpa: Allocator, id: u8, input: []const u8, gas: u64, out: *std.ArrayL
             return cost;
         },
         0x05 => return modexp(gpa, input, gas, out),
+        0x06 => return bn254.ecAdd(gpa, input, gas, out),
+        0x07 => return bn254.ecMul(gpa, input, gas, out),
+        0x08 => return bn254.ecPairing(gpa, input, gas, out),
         0x09 => {
             if (input.len != 213) return null;
             const rounds = std.mem.readInt(u32, input[0..4], .big);
@@ -84,6 +89,25 @@ pub fn run(gpa: Allocator, id: u8, input: []const u8, gas: u64, out: *std.ArrayL
             }
             return rounds;
         },
+        0x0a => {
+            const cost = 50000;
+            if (gas < cost or input.len != 192) return null;
+            const commitment = input[96..144];
+            var vh: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(commitment, &vh, .{});
+            vh[0] = 0x01;
+            if (!std.mem.eql(u8, &vh, input[0..32])) return null;
+            const verdict = kzg.verifyProof(commitment[0..48], input[32..64], input[64..96], input[144..192]) catch
+                @panic("KZG trusted setup failed to load");
+            switch (verdict) {
+                .valid => {},
+                .invalid, .malformed => return null,
+            }
+            try out.appendSlice(gpa, &P.u256ToBytes(kzg.field_elements_per_blob));
+            try out.appendSlice(gpa, &P.u256ToBytes(kzg.bls_modulus));
+            return cost;
+        },
+        0x0b...0x11 => return bls.run(gpa, id, input, gas, out),
         else => return error.NotImplemented,
     }
 }

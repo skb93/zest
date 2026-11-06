@@ -3,10 +3,9 @@
 A combined Ethereum **execution + consensus** client in **Zig**: one process, one binary, one
 data directory. Priorities, in order: correctness, block-processing latency, disk footprint.
 
-> Status: **milestone 2 of 8 in progress** — EVM (Prague rules) passes **15,979 / 15,979** runnable
-> EEST v5.4.0 state tests (0 failures). The remaining 2,890 Prague cases hit precompiles not yet
-> implemented (BN254, KZG point evaluation, BLS12-381) and are reported as *unsupported*, never as
-> passes. Not a node yet.
+> Status: **milestone 2 of 8 in progress** — EVM (Prague rules) passes **all 18,869** EEST v5.4.0
+> Prague state tests (0 failures, 0 unsupported), including every precompile. Osaka deltas and
+> performance work are next. Not a node yet.
 
 ## Why Zig / why combined
 
@@ -28,13 +27,14 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 | Beacon side | Finalized state + recent blocks only; blobs pruned at the 4096-epoch retention boundary |
 | Sync | Checkpoint sync (CL) + snap-style state download (EL) — never full replay from genesis |
 | Execution | Interpreter with per-fork comptime jump tables, stack on a fixed array, gas checked per basic block |
-| Crypto | Vendored C: blst (BLS), c-kzg-4844, libsecp256k1; Keccak from Zig std (to benchmark vs XKCP) |
+| Crypto | blst v0.3.17 (hash-pinned Zig package) for BLS12-381; c-kzg-4844 v2.1.8 (vendored, see `vendor/`) for KZG; secp256k1, BN254, RIPEMD-160, BLAKE2f in Zig; Keccak from Zig std (to benchmark vs XKCP) |
 
 ## Roadmap
 
 1. ✅ **Primitives** — RLP (strict canonical decode), MPT root builder, test harness on official vectors.
 2. 🚧 **EVM** — ✅ interpreter, gas, journaled state, tx processing (incl. EIP-7702, 7623, 4844 fees),
-   ecrecover/sha256/ripemd160/identity/modexp/blake2f. ⏳ BN254, KZG, BLS12-381 precompiles; Osaka deltas.
+   all Prague precompiles (BLS12-381 via blst, KZG via c-kzg-4844, BN254 pure-Zig reference).
+   ⏳ Osaka deltas; fast BN254 (Montgomery) — the reference version makes the suite take ~47 s vs ~7 s.
 3. **Transactions & blocks** — all tx types (legacy, 2930, 1559, 4844, 7702), signature recovery, header validation; pass EEST blockchain tests.
 4. **Flat state DB + incremental state root** — custom storage engine; measure bytes/account vs reth.
 5. **Engine-side import** — import mainnet blocks from a local reth over RPC, compare roots, benchmark ms/block.
