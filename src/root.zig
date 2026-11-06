@@ -4,6 +4,7 @@
 pub const primitives = @import("primitives.zig");
 pub const rlp = @import("rlp.zig");
 pub const trie = @import("trie.zig");
+pub const mpt = @import("mpt.zig");
 pub const secp256k1 = @import("secp256k1.zig");
 pub const ripemd160 = @import("ripemd160.zig");
 pub const chain = struct {

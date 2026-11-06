@@ -101,6 +101,66 @@ pub fn main(init: std.process.Init) !void {
     std.mem.doNotOptimizeAway(x);
     std.mem.doNotOptimizeAway(fe);
     std.mem.doNotOptimizeAway(ok);
+    try stateRootBench(gpa, io, out);
+}
+
+/// Synthetic state: 200k EOAs + one contract with 200k slots. A "block"
+/// then touches 1,000 accounts and 2,000 slots. Compares the from-scratch
+/// root with the incremental (cached-node) root.
+fn stateRootBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void {
+    const State = zest.evm.State;
+    var st = State.init(gpa);
+    defer st.deinit();
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    const n_accounts = 200_000;
+    const n_slots = 200_000;
+    const addrs = try gpa.alloc(zest.primitives.Address, n_accounts);
+    defer gpa.free(addrs);
+    for (addrs) |*a| {
+        rnd.bytes(a);
+        const acct = try st.getOrCreate(a.*);
+        acct.nonce = rnd.int(u8);
+        acct.balance = rnd.int(u64);
+    }
+    const contract: zest.primitives.Address = @splat(0xcc);
+    const c = try st.getOrCreate(contract);
+    c.nonce = 1;
+    for (0..n_slots) |i| try c.storage.put(gpa, i, rnd.int(u64) | 1);
+    st.endTx();
+
+    var t0 = std.Io.Timestamp.now(io, .awake);
+    const full = try st.stateRoot(gpa);
+    const full_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+
+    t0 = std.Io.Timestamp.now(io, .awake);
+    try st.enableTracking();
+    const built = try st.commitRoot();
+    const build_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+    if (!std.mem.eql(u8, &full, &built)) return error.RootMismatch;
+    st.finalizeBlock();
+
+    // One block's worth of changes.
+    for (0..1000) |i| try st.addBalance(addrs[i * 97 % n_accounts], 1);
+    for (0..2000) |i| try st.sstore(contract, (i * 89) % n_slots, rnd.int(u64) | 1);
+    st.endTx();
+    t0 = std.Io.Timestamp.now(io, .awake);
+    const inc = try st.commitRoot();
+    const inc_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+    t0 = std.Io.Timestamp.now(io, .awake);
+    const full2 = try st.stateRoot(gpa);
+    const full2_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+    if (!std.mem.eql(u8, &inc, &full2)) return error.RootMismatch;
+    st.finalizeBlock();
+
+
+    try out.print("state root, 200k accounts + 200k slots:\n", .{});
+    try out.print("  from scratch                {d:>10.1} ms\n", .{full_ms});
+    try out.print("  build tries (one-off)       {d:>10.1} ms\n", .{build_ms});
+    try out.print("  block (1k acct, 2k slots):\n", .{});
+    try out.print("    incremental               {d:>10.1} ms\n", .{inc_ms});
+    try out.print("    from scratch              {d:>10.1} ms\n", .{full2_ms});
+    try out.flush();
 }
 
 fn component(io: std.Io, out: *std.Io.Writer, name: []const u8, iters: usize, comptime func: anytype, args: anytype) !void {

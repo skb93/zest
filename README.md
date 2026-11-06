@@ -47,7 +47,11 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    decoding and sender recovery; header rules (gas limit, base fee, excess blob gas incl. EIP-7918);
    4788/2935 system calls; receipts, bloom, withdrawals; EIP-7685 requests (6110/7002/7251);
    EIP-7934 block size cap. Every header commitment verified.
-4. **Flat state DB + incremental state root** — custom storage engine; measure bytes/account vs reth.
+4. 🚧 **Flat state DB + incremental state root** — ✅ mutable MPT with cached node hashes
+   (`src/mpt.zig`, differential-tested against the from-scratch builder) + block undo log in
+   `State` (no per-block state copies; exact rollback of rejected blocks). ⏳ disk-backed flat
+   store + persisted branch hashes (in-memory tries cost ~600–900 B per leaf — fine for tests,
+   impossible for mainnet's ~1.5 B leaves).
 5. **Engine-side import** — import mainnet blocks from a local reth over RPC, compare roots, benchmark ms/block.
 6. **devp2p / snap** — RLPx, discv4/discv5, eth/68+ and snap sync.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
@@ -65,6 +69,10 @@ median of 7 batches). BN254 history:
 | ecAdd | 1,041 µs | 0.84 µs |
 | ecMul (254-bit k) | 10,211 µs | 78 µs |
 | pairing, 2 pairs | 355,880 µs | 1,702 µs |
+
+Incremental state root (200k accounts + one contract with 200k slots; block touching 1k
+accounts + 2k slots): **43.8 ms incremental vs 1,503 ms from scratch** (34×); one-off trie build
+2.2 s; peak RSS 381 MB.
 
 Still open: cyclotomic squaring in the final exponentiation (~470 µs), endomorphism-based G2
 subgroup check (~235 µs/pair), libsecp256k1-class ecrecover (134 µs today).

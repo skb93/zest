@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const P = @import("../primitives.zig");
 const rlp = @import("../rlp.zig");
 const trie = @import("../trie.zig");
+const mpt = @import("../mpt.zig");
 const Address = P.Address;
 const Hash = P.Hash;
 
@@ -53,6 +54,19 @@ const Entry = union(enum) {
 
 pub const Checkpoint = struct { journal: usize, logs: usize };
 
+/// Block-start image of an account, recorded on its first modification in a block.
+const AccountPre = struct {
+    existed: bool,
+    nonce: u64 = 0,
+    balance: u256 = 0,
+    code: []const u8 = "",
+    code_hash: Hash = P.empty_code_hash,
+    /// Block-start storage of an account deleted during the block (owned here
+    /// until the block is finalised or rolled back).
+    moved_storage: ?Storage = null,
+    deleted_in_block: bool = false,
+};
+
 /// EIP-7702 delegation designator prefix.
 pub const delegation_prefix = [_]u8{ 0xef, 0x01, 0x00 };
 
@@ -79,6 +93,13 @@ pub const State = struct {
     destructed: std.AutoHashMapUnmanaged(Address, void) = .empty,
     logs: std.ArrayList(Log) = .empty,
     refund: i64 = 0,
+
+    // --- per-block undo log + incremental tries (enabled by `enableTracking`) ---
+    tracking: bool = false,
+    block_accounts: std.AutoArrayHashMapUnmanaged(Address, AccountPre) = .empty,
+    block_slots: std.AutoArrayHashMapUnmanaged(SlotKey, u256) = .empty,
+    account_trie: ?mpt.Trie = null,
+    storage_tries: std.AutoHashMapUnmanaged(Address, mpt.Trie) = .empty,
 
     pub fn init(gpa: Allocator) State {
         return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -114,6 +135,13 @@ pub const State = struct {
         s.created_in_tx.deinit(s.gpa);
         s.destructed.deinit(s.gpa);
         s.logs.deinit(s.gpa);
+        s.clearUndo();
+        s.block_accounts.deinit(s.gpa);
+        s.block_slots.deinit(s.gpa);
+        if (s.account_trie) |*t| t.deinit();
+        var sit = s.storage_tries.valueIterator();
+        while (sit.next()) |t| t.deinit();
+        s.storage_tries.deinit(s.gpa);
         s.arena.deinit();
     }
 
@@ -177,6 +205,7 @@ pub const State = struct {
 
     /// Fetch an account, creating an empty one if absent.
     pub fn getOrCreate(s: *State, addr: Address) !*Account {
+        try s.recordAccount(addr);
         const gop = try s.accounts.getOrPut(s.gpa, addr);
         if (!gop.found_existing) {
             gop.value_ptr.* = .{};
@@ -219,6 +248,7 @@ pub const State = struct {
 
     pub fn sstore(s: *State, addr: Address, key: u256, value: u256) !void {
         const a = try s.getOrCreate(addr);
+        try s.recordSlot(addr, key);
         const prev = a.storage.get(key) orelse 0;
         const slot: SlotKey = .{ .addr = addr, .key = key };
         const og = try s.original.getOrPut(s.gpa, slot);
@@ -355,10 +385,201 @@ pub const State = struct {
     }
 
     fn deleteAccount(s: *State, addr: Address) void {
-        if (s.accounts.fetchRemove(addr)) |kv| {
-            var st = kv.value.storage;
-            st.deinit(s.gpa);
+        const kv = s.accounts.fetchRemove(addr) orelse return;
+        var st = kv.value.storage;
+        if (s.tracking) {
+            // Every deleted account was modified (touched) earlier in the block.
+            const pre = s.block_accounts.getPtr(addr) orelse @panic("deleted account missing from block undo log");
+            pre.deleted_in_block = true;
+            if (pre.existed and pre.moved_storage == null) {
+                pre.moved_storage = st; // keep block-start storage for rollback
+                return;
+            }
         }
+        st.deinit(s.gpa);
+    }
+
+    // ------------------------------------------------------------------
+    // Block undo log and incremental state root
+    // ------------------------------------------------------------------
+
+    fn recordAccount(s: *State, addr: Address) !void {
+        if (!s.tracking) return;
+        const gop = try s.block_accounts.getOrPut(s.gpa, addr);
+        if (gop.found_existing) return;
+        gop.value_ptr.* = if (s.accounts.getPtr(addr)) |a| .{
+            .existed = true,
+            .nonce = a.nonce,
+            .balance = a.balance,
+            .code = a.code,
+            .code_hash = a.code_hash,
+        } else .{ .existed = false };
+    }
+
+    /// Call after `recordAccount(addr)` and before the slot is modified.
+    fn recordSlot(s: *State, addr: Address, key: u256) !void {
+        if (!s.tracking) return;
+        const gop = try s.block_slots.getOrPut(s.gpa, .{ .addr = addr, .key = key });
+        if (gop.found_existing) return;
+        const pre = s.block_accounts.getPtr(addr).?;
+        gop.value_ptr.* = if (!pre.existed)
+            0
+        else if (pre.moved_storage) |*ms|
+            ms.get(key) orelse 0
+        else
+            s.sload(addr, key);
+    }
+
+    fn clearUndo(s: *State) void {
+        for (s.block_accounts.values()) |*pre| if (pre.moved_storage) |*ms| ms.deinit(s.gpa);
+        s.block_accounts.clearRetainingCapacity();
+        s.block_slots.clearRetainingCapacity();
+    }
+
+    fn accountLeaf(buf: *std.ArrayList(u8), gpa: Allocator, a: *const Account, sroot: *const Hash) !void {
+        buf.clearRetainingCapacity();
+        const m = try rlp.beginList(buf, gpa);
+        try rlp.appendUint(buf, gpa, a.nonce);
+        try rlp.appendUint(buf, gpa, a.balance);
+        try rlp.appendBytes(buf, gpa, sroot);
+        try rlp.appendBytes(buf, gpa, &a.code_hash);
+        rlp.endList(buf, m);
+    }
+
+    fn slotValue(buf: *std.ArrayList(u8), gpa: Allocator, v: u256) !void {
+        buf.clearRetainingCapacity();
+        try rlp.appendUint(buf, gpa, v);
+    }
+
+    fn rebuildStorageTrie(s: *State, addr: Address, a: *const Account, buf: *std.ArrayList(u8)) !void {
+        if (s.storage_tries.fetchRemove(addr)) |kv| {
+            var t = kv.value;
+            t.deinit();
+        }
+        if (a.storage.count() == 0) return;
+        var t = mpt.Trie.init(s.gpa);
+        errdefer t.deinit();
+        var it = a.storage.iterator();
+        while (it.next()) |kv| {
+            try slotValue(buf, s.gpa, kv.value_ptr.*);
+            try t.put(&P.keccak(&P.u256ToBytes(kv.key_ptr.*)), buf.items);
+        }
+        try s.storage_tries.put(s.gpa, addr, t);
+    }
+
+    fn storageRootFor(s: *State, addr: Address) !Hash {
+        const t = s.storage_tries.getPtr(addr) orelse return trie.empty_root;
+        return t.rootHash();
+    }
+
+    /// Build the tries from the current state and start recording undo
+    /// information. Call once, after loading genesis / pre-state.
+    pub fn enableTracking(s: *State) !void {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(s.gpa);
+        s.account_trie = mpt.Trie.init(s.gpa);
+        var it = s.accounts.iterator();
+        while (it.next()) |kv| {
+            try s.rebuildStorageTrie(kv.key_ptr.*, kv.value_ptr, &buf);
+            const sroot = try s.storageRootFor(kv.key_ptr.*);
+            try accountLeaf(&buf, s.gpa, kv.value_ptr, &sroot);
+            try s.account_trie.?.put(&P.keccak(kv.key_ptr), buf.items);
+        }
+        s.tracking = true;
+    }
+
+    /// Push every key changed in this block into the tries.
+    fn syncTries(s: *State) !void {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(s.gpa);
+        for (s.block_slots.keys()) |slot| {
+            const a = s.accounts.getPtr(slot.addr) orelse continue;
+            const pre = s.block_accounts.get(slot.addr).?;
+            if (!pre.existed or pre.deleted_in_block) continue; // rebuilt in full below
+            const gop = try s.storage_tries.getOrPut(s.gpa, slot.addr);
+            if (!gop.found_existing) gop.value_ptr.* = mpt.Trie.init(s.gpa);
+            const k = P.keccak(&P.u256ToBytes(slot.key));
+            const v = a.storage.get(slot.key) orelse 0;
+            if (v == 0) {
+                try gop.value_ptr.delete(&k);
+            } else {
+                try slotValue(&buf, s.gpa, v);
+                try gop.value_ptr.put(&k, buf.items);
+            }
+        }
+        for (s.block_accounts.keys(), s.block_accounts.values()) |addr, pre| {
+            const key = P.keccak(&addr);
+            if (s.accounts.getPtr(addr)) |a| {
+                if (!pre.existed or pre.deleted_in_block) try s.rebuildStorageTrie(addr, a, &buf);
+                const sroot = try s.storageRootFor(addr);
+                try accountLeaf(&buf, s.gpa, a, &sroot);
+                try s.account_trie.?.put(&key, buf.items);
+            } else {
+                try s.account_trie.?.delete(&key);
+                if (s.storage_tries.fetchRemove(addr)) |kv| {
+                    var t = kv.value;
+                    t.deinit();
+                }
+            }
+        }
+    }
+
+    /// State root after this block's changes (incremental). Does not commit:
+    /// follow with `finalizeBlock` or `rollbackBlock`.
+    pub fn commitRoot(s: *State) !Hash {
+        std.debug.assert(s.tracking);
+        try s.syncTries();
+        return s.account_trie.?.rootHash();
+    }
+
+    /// Accept the block: forget its undo information.
+    pub fn finalizeBlock(s: *State) void {
+        s.clearUndo();
+    }
+
+    /// Reject the block: restore every account and slot to its block-start
+    /// value (including any half-executed transaction) and resync the tries.
+    pub fn rollbackBlock(s: *State) !void {
+        s.revert(.{ .journal = 0, .logs = 0 });
+        s.journal.clearRetainingCapacity();
+        s.warm_addrs.clearRetainingCapacity();
+        s.warm_slots.clearRetainingCapacity();
+        s.transient.clearRetainingCapacity();
+        s.original.clearRetainingCapacity();
+        s.touched.clearRetainingCapacity();
+        s.created_in_tx.clearRetainingCapacity();
+        s.destructed.clearRetainingCapacity();
+        s.logs.clearRetainingCapacity();
+        s.refund = 0;
+
+        for (s.block_accounts.keys(), s.block_accounts.values()) |addr, *pre| {
+            if (!pre.existed) {
+                if (s.accounts.fetchRemove(addr)) |kv| {
+                    var st = kv.value.storage;
+                    st.deinit(s.gpa);
+                }
+                continue;
+            }
+            const gop = try s.accounts.getOrPut(s.gpa, addr);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            const a = gop.value_ptr;
+            a.nonce = pre.nonce;
+            a.balance = pre.balance;
+            a.code = pre.code;
+            a.code_hash = pre.code_hash;
+            if (pre.moved_storage) |ms| {
+                a.storage.deinit(s.gpa);
+                a.storage = ms;
+                pre.moved_storage = null;
+            }
+        }
+        for (s.block_slots.keys(), s.block_slots.values()) |slot, v| {
+            const pre = s.block_accounts.get(slot.addr).?;
+            if (!pre.existed) continue;
+            try putSlot(s.gpa, &s.accounts.getPtr(slot.addr).?.storage, slot.key, v);
+        }
+        try s.syncTries();
+        s.clearUndo();
     }
 
     // ------------------------------------------------------------------

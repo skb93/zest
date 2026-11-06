@@ -28,10 +28,17 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (s
 ## Known gaps / next steps (in order)
 1. **Fork transitions** (`*ToOsakaAtTime15k`): pick `Fork` per block by timestamp — runner reports them unsupported.
 2. **Side chains / reorgs**: the block runner requires each block to extend the head.
-3. **Persistence (milestone 4)**: flat account/storage store + incremental state root. Today the state root
-   is recomputed from scratch per block and `State.clone()` deep-copies per block — fine for tests, not mainnet.
+3. **Persistence (milestone 4b)**: incremental root + block undo log are DONE (`src/mpt.zig`,
+   `State.enableTracking/commitRoot/finalizeBlock/rollbackBlock`; blocktest runner uses them and
+   `--verify-root` cross-checks every block against the from-scratch root). Remaining: disk-backed flat
+   account/storage store and persisted branch-node hashes — in-memory nodes are ~260 B each
+   (~600–900 B/leaf with the state maps), so mainnet cannot live in RAM.
 4. **Engine API payload import** (`blockchain_tests_engine` fixtures) as the CL-facing path.
 5. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254, faster ecrecover.
+
+## Runner invariants (don't weaken)
+* Every block test ends with: head == `lastblockhash` AND from-scratch root of the final state == head
+  state root. The second check caught a deliberately broken rollback (1,190 failures) that the first missed.
 
 ## Gotchas
 * Zig 0.17.1: `zig init` hangs on this host; std APIs differ from older docs (`std.Io`, `@Int`, unmanaged containers).

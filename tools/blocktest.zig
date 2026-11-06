@@ -36,6 +36,7 @@ const Ctx = struct {
     fork: []const u8,
     fork_id: zest.evm.interpreter.Fork,
     verbose: bool,
+    verify_root: bool = false,
     per_file: []Stats,
     printed: std.atomic.Value(usize) = .init(0),
 };
@@ -45,6 +46,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     var fork: []const u8 = "Prague";
     var verbose = false;
+    var verify_root = false;
     var files: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -53,6 +55,8 @@ pub fn main(init: std.process.Init) !void {
             fork = args[i];
         } else if (std.mem.eql(u8, args[i], "--verbose")) {
             verbose = true;
+        } else if (std.mem.eql(u8, args[i], "--verify-root")) {
+            verify_root = true;
         } else try collect(init.io, arena, args[i], &files);
     }
     std.sort.pdq([]const u8, files.items, {}, struct {
@@ -64,7 +68,7 @@ pub fn main(init: std.process.Init) !void {
 
     const per_file = try arena.alloc(Stats, files.items.len);
     @memset(per_file, .{});
-    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .per_file = per_file };
+    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .per_file = per_file };
     const n = @min(std.Thread.getCpuCount() catch 4, 32);
     const threads = try arena.alloc(std.Thread, n);
     for (threads) |*t| t.* = try std.Thread.spawn(.{ .stack_size = 256 << 20 }, worker, .{&ctx});
@@ -219,6 +223,8 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap) !?[]const u8 {
 
     var hashes: std.ArrayList(P.Hash) = .empty;
     try hashes.append(ar, head.hash);
+    // Incremental root + block undo log (no per-block state copies).
+    try st.enableTracking();
 
     for (t.get("blocks").?.array.items, 0..) |bj, bi| {
         const b = bj.object;
@@ -236,22 +242,25 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap) !?[]const u8 {
             return try std.fmt.allocPrint(ar, "block {d}: header rejected: {t}", .{ bi, e });
         };
 
-        var next_state = try st.clone();
-        blk.execute(gpa, ar, &cfg, &next_state, &block, hashes.items, raw.len) catch |e| {
-            next_state.deinit();
+        blk.execute(gpa, ar, &cfg, &st, &block, hashes.items, raw.len) catch |e| {
+            try st.rollbackBlock();
+            if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
+                return try std.fmt.allocPrint(ar, "block {d}: incremental root diverged after rollback", .{bi});
             if (expect_invalid) continue;
             return try std.fmt.allocPrint(ar, "block {d}: execution rejected: {t}", .{ bi, e });
         };
         if (expect_invalid) {
-            next_state.deinit();
             return try std.fmt.allocPrint(ar, "block {d}: accepted a block expected to fail ({s})", .{ bi, b.get("expectException").?.string });
         }
-        st.deinit();
-        st = next_state;
+        if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
+            return try std.fmt.allocPrint(ar, "block {d}: incremental root != from-scratch root", .{bi});
+        st.finalizeBlock();
         head = block.header;
         try hashes.append(ar, head.hash);
     }
 
     if (!std.mem.eql(u8, &head.hash, &(try hexHash(t.get("lastblockhash").?.string)))) return "final head != lastblockhash";
+    // The final state (after any rolled-back invalid blocks) must be exactly the head's state.
+    if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &head.state_root)) return "final state != head state root (bad rollback?)";
     return null;
 }

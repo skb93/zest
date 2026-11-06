@@ -392,7 +392,8 @@ pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, bl
     if (!std.mem.eql(u8, &requests_hash, &h.requests_hash)) return error.InvalidRequestsHash;
     if (!std.mem.eql(u8, &block_bloom, &h.logs_bloom)) return error.InvalidLogsBloom;
     if (!std.mem.eql(u8, &(try trie.orderedRoot(ar, receipts)), &h.receipts_root)) return error.InvalidReceiptsRoot;
-    if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &h.state_root)) return error.InvalidStateRoot;
+    const root = if (st.tracking) try st.commitRoot() else try st.stateRoot(gpa);
+    if (!std.mem.eql(u8, &root, &h.state_root)) return error.InvalidStateRoot;
 }
 
 test "logs bloom bit placement" {

@@ -40,12 +40,12 @@ pub const Entry = struct {
 
 /// Reference to a child node as it appears inside its parent: either the
 /// node's raw RLP (when shorter than 32 bytes) or its keccak hash.
-const NodeRef = struct {
+pub const NodeRef = struct {
     len: u8,
     is_hash: bool,
     buf: [32]u8,
 
-    fn of(encoded: []const u8) NodeRef {
+    pub fn of(encoded: []const u8) NodeRef {
         var r: NodeRef = .{ .len = 0, .is_hash = false, .buf = undefined };
         if (encoded.len < 32) {
             r.len = @intCast(encoded.len);
@@ -58,11 +58,11 @@ const NodeRef = struct {
         return r;
     }
 
-    fn encodedLen(self: NodeRef) usize {
+    pub fn encodedLen(self: NodeRef) usize {
         return if (self.is_hash) 33 else self.len;
     }
 
-    fn append(self: NodeRef, out: *std.ArrayList(u8), gpa: Allocator) !void {
+    pub fn append(self: NodeRef, out: *std.ArrayList(u8), gpa: Allocator) !void {
         if (self.is_hash) {
             try out.append(gpa, 0xa0);
             try out.appendSlice(gpa, &self.buf);
@@ -168,7 +168,7 @@ fn encodeShort(out: *std.ArrayList(u8), gpa: Allocator, path: []const u8, is_lea
 }
 
 /// Hex-prefix ("compact") encoding of a nibble path. `out` needs 1 + path.len/2 bytes.
-fn hexPrefix(out: []u8, path: []const u8, is_leaf: bool) usize {
+pub fn hexPrefix(out: []u8, path: []const u8, is_leaf: bool) usize {
     const odd = path.len & 1 == 1;
     const flag: u8 = (if (is_leaf) @as(u8, 2) else 0) + (if (odd) @as(u8, 1) else 0);
     var o: usize = 1;
