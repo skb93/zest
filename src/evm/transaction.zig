@@ -61,6 +61,7 @@ pub const Invalid = enum {
     insufficient_max_fee_per_blob_gas,
     setcode_contract_creation,
     setcode_empty_authorizations,
+    gas_limit_exceeds_maximum,
 };
 
 pub const Receipt = struct {
@@ -72,14 +73,16 @@ pub const Receipt = struct {
 pub const Outcome = union(enum) { ok: Receipt, invalid: Invalid };
 
 pub const blob_gas_per_blob: u64 = 131072;
-pub const max_blobs_per_block = 9; // Prague (EIP-7691)
-pub const blob_base_fee_update_fraction: u256 = 5007716; // Prague
+/// EIP-7594 (Osaka): per-transaction blob cap, independent of the block limit.
+pub const max_blobs_per_tx_osaka = 6;
+/// EIP-7825 (Osaka): transaction gas limit cap.
+pub const max_tx_gas_osaka: u64 = 1 << 24;
 
-/// EIP-4844 fake_exponential(1, excess, fraction).
-pub fn blobBaseFee(excess_blob_gas: u64) u256 {
+/// EIP-4844 fake_exponential(1, excess, update_fraction).
+pub fn blobBaseFee(excess_blob_gas: u64, update_fraction: u64) u256 {
     const factor: u512 = 1;
     const num: u512 = excess_blob_gas;
-    const den: u512 = blob_base_fee_update_fraction;
+    const den: u512 = update_fraction;
     var i: u512 = 1;
     var output: u512 = 0;
     var acc: u512 = factor * den;
@@ -108,7 +111,8 @@ pub fn apply(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx) 
         if (tx.to == null) return .{ .invalid = .blob_contract_creation };
         if (hs.len == 0) return .{ .invalid = .blob_zero_blobs };
         for (hs) |h| if (h[0] != 0x01) return .{ .invalid = .blob_invalid_versioned_hash };
-        if (hs.len > max_blobs_per_block) return .{ .invalid = .blob_count_exceeded };
+        const per_tx: u64 = if (block.fork.atLeast(.osaka)) @min(max_blobs_per_tx_osaka, block.max_blobs_per_block) else block.max_blobs_per_block;
+        if (hs.len > per_tx) return .{ .invalid = .blob_count_exceeded };
         if (tx.max_fee_per_blob_gas < block.blob_base_fee) return .{ .invalid = .insufficient_max_fee_per_blob_gas };
     }
     if (tx.authorizations) |a| {
@@ -121,6 +125,7 @@ pub fn apply(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx) 
     if (tx.nonce != sender_nonce) return .{ .invalid = .nonce_mismatch };
     const sender_code = st.code(tx.sender);
     if (sender_code.len != 0 and state_mod.delegationTarget(sender_code) == null) return .{ .invalid = .sender_not_eoa };
+    if (block.fork.atLeast(.osaka) and tx.gas_limit > max_tx_gas_osaka) return .{ .invalid = .gas_limit_exceeds_maximum };
     if (tx.gas_limit > block.gas_limit) return .{ .invalid = .gas_allowance_exceeded };
 
     const fee_cap: u256 = tx.gas_price orelse tx.max_fee;
@@ -148,12 +153,8 @@ pub fn apply(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx) 
     _ = try st.warmAddress(tx.sender);
     if (tx.to) |to| _ = try st.warmAddress(to);
     _ = try st.warmAddress(block.coinbase);
-    var pid: u8 = 1;
-    while (pid <= precompiles.last) : (pid += 1) {
-        var a: Address = @splat(0);
-        a[19] = pid;
-        _ = try st.warmAddress(a);
-    }
+    var wbuf: [precompiles.last + 1]u16 = undefined;
+    for (precompiles.warmSet(block.fork, &wbuf)) |id| _ = try st.warmAddress(precompiles.address(id));
     for (tx.access_list) |e| {
         _ = try st.warmAddress(e.address);
         for (e.keys) |k| _ = try st.warmSlot(e.address, k);
@@ -179,7 +180,7 @@ pub fn apply(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx) 
             .kind = .call,
             .caller = tx.sender,
             .target = to,
-            .precompile = precompiles.index(to),
+            .precompile = precompiles.index(block.fork, to),
             .code = evm.executableCode(to),
             .value = tx.value,
             .input = tx.data,

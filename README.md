@@ -3,9 +3,9 @@
 A combined Ethereum **execution + consensus** client in **Zig**: one process, one binary, one
 data directory. Priorities, in order: correctness, block-processing latency, disk footprint.
 
-> Status: **milestone 2 of 8 in progress** — EVM (Prague rules) passes **all 18,869** EEST v5.4.0
-> Prague state tests (0 failures, 0 unsupported), including every precompile. Osaka deltas and
-> performance work are next. Not a node yet.
+> Status: **milestone 2 of 8 in progress** — the EVM passes **every** EEST v5.4.0 state test for the
+> current mainnet fork **Osaka (19,517/19,517)** and for **Prague (18,869/18,869)**, with 0 failures and
+> 0 unsupported, including every precompile. Performance work is next. Not a node yet.
 
 ## Why Zig / why combined
 
@@ -34,7 +34,8 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 1. ✅ **Primitives** — RLP (strict canonical decode), MPT root builder, test harness on official vectors.
 2. 🚧 **EVM** — ✅ interpreter, gas, journaled state, tx processing (incl. EIP-7702, 7623, 4844 fees),
    all Prague precompiles (BLS12-381 via blst, KZG via c-kzg-4844, BN254 pure-Zig reference).
-   ⏳ Osaka deltas; fast BN254 (Montgomery) — the reference version makes the suite take ~47 s vs ~7 s.
+   ✅ Osaka: CLZ, EIP-7825 gas cap, EIP-7823/7883 modexp, EIP-7951 P256VERIFY, EIP-7594 per-tx blob cap.
+   ⏳ fast BN254 (Montgomery) — the reference version makes the suite take ~45 s vs ~7 s.
 3. **Transactions & blocks** — all tx types (legacy, 2930, 1559, 4844, 7702), signature recovery, header validation; pass EEST blockchain tests.
 4. **Flat state DB + incremental state root** — custom storage engine; measure bytes/account vs reth.
 5. **Engine-side import** — import mainnet blocks from a local reth over RPC, compare roots, benchmark ms/block.
@@ -62,3 +63,6 @@ cd ../zest-vectors/eest/fixtures/state_tests
 ../../../../zest/zig-out/bin/zest-statetest .            # summary per directory
 ../../../../zest/zig-out/bin/zest-statetest --diff FILE  # account-level diff on mismatch
 ```
+
+Osaka cases ship only in `fixtures_develop` (extracted to `../zest-vectors/eest-develop/fixtures`):
+`zest-statetest --fork Osaka .`

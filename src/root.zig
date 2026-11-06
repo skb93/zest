@@ -10,6 +10,7 @@ pub const crypto = struct {
     pub const bn254 = @import("crypto/bn254.zig");
     pub const bls12_381 = @import("crypto/bls12_381.zig");
     pub const kzg = @import("crypto/kzg.zig");
+    pub const p256 = @import("crypto/p256.zig");
 };
 pub const evm = struct {
     pub const state = @import("evm/state.zig");

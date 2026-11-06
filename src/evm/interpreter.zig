@@ -20,7 +20,17 @@ pub const max_code_size = 24576;
 pub const max_initcode_size = 2 * max_code_size;
 const max_mem: u64 = 1 << 32;
 
+pub const Fork = enum(u8) {
+    prague,
+    osaka,
+
+    pub fn atLeast(self: Fork, other: Fork) bool {
+        return @intFromEnum(self) >= @intFromEnum(other);
+    }
+};
+
 pub const BlockEnv = struct {
+    fork: Fork = .prague,
     coinbase: Address,
     number: u64,
     timestamp: u64,
@@ -29,6 +39,8 @@ pub const BlockEnv = struct {
     base_fee: u256,
     blob_base_fee: u256,
     chain_id: u256,
+    /// Blob limits from the fork's blob schedule (EIP-7691/7840).
+    max_blobs_per_block: u64 = 9,
 };
 
 pub const TxEnv = struct {
@@ -55,7 +67,7 @@ pub const Message = struct {
     /// Account whose storage and balance the frame operates on.
     target: Address,
     /// Precompile index if the called address is a precompile.
-    precompile: ?u8 = null,
+    precompile: ?u16 = null,
     code: []const u8,
     value: u256,
     input: []const u8,
@@ -143,7 +155,7 @@ pub const Evm = struct {
         var r: Result = undefined;
         if (msg.precompile) |id| {
             evm.pre_out.clearRetainingCapacity();
-            if (try precompiles.run(evm.gpa, id, msg.input, msg.gas, &evm.pre_out)) |used| {
+            if (try precompiles.run(evm.gpa, evm.block.fork, id, msg.input, msg.gas, &evm.pre_out)) |used| {
                 r = .{ .status = .success, .gas_left = msg.gas - used, .output = evm.pre_out.items };
             } else r = .{ .status = .failure, .gas_left = 0 };
         } else if (msg.code.len == 0) {
@@ -296,7 +308,20 @@ fn analyzeJumpdests(gpa: Allocator, code: []const u8, out: *std.ArrayList(u64)) 
 
 const OpInfo = struct { defined: bool = false, gas: u16 = 0, pops: u8 = 0, pushes: u8 = 0 };
 
-const op_table: [256]OpInfo = blk: {
+fn opTable(fork: Fork) *const [256]OpInfo {
+    return switch (fork) {
+        .prague => &op_table_prague,
+        .osaka => &op_table_osaka,
+    };
+}
+
+const op_table_osaka: [256]OpInfo = blk: {
+    var t = op_table_prague;
+    t[0x1e] = .{ .defined = true, .gas = 5, .pops = 1, .pushes = 1 }; // CLZ (EIP-7939)
+    break :blk t;
+};
+
+const op_table_prague: [256]OpInfo = blk: {
     var t: [256]OpInfo = @splat(.{});
     const D = struct {
         fn d(tab: *[256]OpInfo, op: u8, gas: u16, pops: u8, pushes: u8) void {
@@ -453,11 +478,12 @@ const Frame = struct {
         const msg = f.msg;
         const code = f.code;
         const self = msg.target;
+        const ops = opTable(evm.block.fork);
         var pc: usize = 0;
 
         while (true) {
             const op: u8 = if (pc < code.len) code[pc] else 0x00;
-            const info = op_table[op];
+            const info = ops[op];
             if (!info.defined) return error.InvalidOpcode;
             if (f.sp < info.pops) return error.StackUnderflow;
             if (f.sp - info.pops + info.pushes > 1024) return error.StackOverflow;
@@ -592,6 +618,7 @@ const Frame = struct {
                     const xi: i256 = @bitCast(x.*);
                     x.* = if (s >= 256) (if (xi < 0) std.math.maxInt(u256) else 0) else @bitCast(xi >> @intCast(s));
                 },
+                0x1e => f.top().* = @clz(f.top().*),
                 0x20 => {
                     const off = f.pop();
                     const len = f.top().*;
@@ -900,7 +927,7 @@ const Frame = struct {
             cost += 9000;
             if (kind == .call and st.isDead(addr)) cost += 25000;
         }
-        const pre = precompiles.index(addr);
+        const pre = precompiles.index(evm.block.fork, addr);
         var code = st.code(addr);
         if (state_mod.delegationTarget(code)) |d| {
             cost += try f.accessCost(d);

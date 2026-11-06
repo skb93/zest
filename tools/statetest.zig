@@ -189,6 +189,7 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     const src = try std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ar, .limited(512 << 20));
     const root = try json.parseFromSliceLeaky(json.Value, ar, src, .{});
 
+    const fork_id: interp.Fork = if (std.mem.eql(u8, ctx.fork, "Osaka")) .osaka else if (std.mem.eql(u8, ctx.fork, "Prague")) .prague else return error.UnsupportedFork;
     var stats: Stats = .{};
     var it = root.object.iterator();
     while (it.next()) |kv| {
@@ -199,14 +200,23 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
         const txj = t.get("transaction").?.object;
 
         const excess = if (env.get("currentExcessBlobGas")) |v| try hexU64(v.string) else 0;
+        // Blob parameters come from the fixture's blob schedule for this fork.
+        var fraction: u64 = 5007716;
+        var max_blobs: u64 = 9;
+        if (t.get("config")) |c| if (c.object.get("blobSchedule")) |bs| if (bs.object.get(ctx.fork)) |sched| {
+            fraction = try hexU64(sched.object.get("baseFeeUpdateFraction").?.string);
+            max_blobs = try hexU64(sched.object.get("max").?.string);
+        };
         const block: interp.BlockEnv = .{
+            .fork = fork_id,
+            .max_blobs_per_block = max_blobs,
             .coinbase = try hexAddr(env.get("currentCoinbase").?.string),
             .number = try hexU64(env.get("currentNumber").?.string),
             .timestamp = try hexU64(env.get("currentTimestamp").?.string),
             .gas_limit = try hexU64(env.get("currentGasLimit").?.string),
             .prevrandao = if (env.get("currentRandom")) |v| try hexHash(v.string) else P.zero_hash,
             .base_fee = if (env.get("currentBaseFee")) |v| try hexU256(v.string) else 0,
-            .blob_base_fee = tx_mod.blobBaseFee(excess),
+            .blob_base_fee = tx_mod.blobBaseFee(excess, fraction),
             .chain_id = if (t.get("config")) |c| (if (c.object.get("chainid")) |v| try hexU256(v.string) else 1) else 1,
         };
 

@@ -13,13 +13,41 @@ const ripemd = @import("../ripemd160.zig");
 const bls = @import("../crypto/bls12_381.zig");
 const kzg = @import("../crypto/kzg.zig");
 const bn254 = @import("../crypto/bn254.zig");
+const p256 = @import("../crypto/p256.zig");
+const Fork = @import("interpreter.zig").Fork;
 
 pub const last: u8 = 0x11;
 
-pub fn index(addr: P.Address) ?u8 {
-    for (addr[0..19]) |b| if (b != 0) return null;
-    const id = addr[19];
-    return if (id >= 1 and id <= last) id else null;
+/// EIP-7951 P256VERIFY (Osaka).
+pub const p256_verify: u16 = 0x100;
+
+pub fn index(fork: Fork, addr: P.Address) ?u16 {
+    for (addr[0..18]) |b| if (b != 0) return null;
+    const id = std.mem.readInt(u16, addr[18..20], .big);
+    if (id >= 1 and id <= last) return id;
+    if (id == p256_verify and fork.atLeast(.osaka)) return id;
+    return null;
+}
+
+/// Addresses warmed at the start of every transaction (EIP-2929).
+pub fn warmSet(fork: Fork, buf: *[last + 1]u16) []const u16 {
+    var n: usize = 0;
+    var id: u16 = 1;
+    while (id <= last) : (id += 1) {
+        buf[n] = id;
+        n += 1;
+    }
+    if (fork.atLeast(.osaka)) {
+        buf[n] = p256_verify;
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+pub fn address(id: u16) P.Address {
+    var a: P.Address = @splat(0);
+    std.mem.writeInt(u16, a[18..20], id, .big);
+    return a;
 }
 
 inline fn words(len: usize) u64 {
@@ -27,7 +55,7 @@ inline fn words(len: usize) u64 {
 }
 
 /// Run precompile `id`. Returns gas used, or null on failure (all gas consumed).
-pub fn run(gpa: Allocator, id: u8, input: []const u8, gas: u64, out: *std.ArrayList(u8)) !?u64 {
+pub fn run(gpa: Allocator, fork: Fork, id: u16, input: []const u8, gas: u64, out: *std.ArrayList(u8)) !?u64 {
     switch (id) {
         0x01 => {
             const cost = 3000;
@@ -66,7 +94,7 @@ pub fn run(gpa: Allocator, id: u8, input: []const u8, gas: u64, out: *std.ArrayL
             try out.appendSlice(gpa, input);
             return cost;
         },
-        0x05 => return modexp(gpa, input, gas, out),
+        0x05 => return modexp(gpa, fork, input, gas, out),
         0x06 => return bn254.ecAdd(gpa, input, gas, out),
         0x07 => return bn254.ecMul(gpa, input, gas, out),
         0x08 => return bn254.ecPairing(gpa, input, gas, out),
@@ -107,7 +135,16 @@ pub fn run(gpa: Allocator, id: u8, input: []const u8, gas: u64, out: *std.ArrayL
             try out.appendSlice(gpa, &P.u256ToBytes(kzg.bls_modulus));
             return cost;
         },
-        0x0b...0x11 => return bls.run(gpa, id, input, gas, out),
+        0x0b...0x11 => return bls.run(gpa, @intCast(id), input, gas, out),
+        p256_verify => {
+            const cost = 6900;
+            if (gas < cost) return null;
+            if (input.len == 160 and p256.verify(input[0..160])) {
+                try out.appendNTimes(gpa, 0, 31);
+                try out.append(gpa, 1);
+            }
+            return cost;
+        },
         else => return error.NotImplemented,
     }
 }
@@ -138,14 +175,18 @@ fn slicePadded(gpa: Allocator, input: []const u8, off: u64, len: u64) ![]u8 {
     return out;
 }
 
-fn modexp(gpa: Allocator, input: []const u8, gas: u64, out: *std.ArrayList(u8)) !?u64 {
+fn modexp(gpa: Allocator, fork: Fork, input: []const u8, gas: u64, out: *std.ArrayList(u8)) !?u64 {
+    const osaka = fork.atLeast(.osaka);
     const blen256 = readLen(input, 0);
     const elen256 = readLen(input, 32);
     const mlen256 = readLen(input, 64);
 
     // Multiplication complexity is zero when both base and modulus are empty:
     // the call then costs the 200 minimum no matter how long the exponent is.
-    if (blen256 == 0 and mlen256 == 0) return if (gas < 200) null else 200;
+    // EIP-7823 (Osaka): every length is capped at 1024 bytes.
+    if (osaka and (blen256 > 1024 or elen256 > 1024 or mlen256 > 1024)) return null;
+    const min_gas: u64 = if (osaka) 500 else 200;
+    if (!osaka and blen256 == 0 and mlen256 == 0) return if (gas < min_gas) null else min_gas;
     // Any non-trivial length beyond 2^32 costs far more than 2^64 gas.
     const limit = std.math.maxInt(u32);
     if (blen256 > limit or elen256 > limit or mlen256 > limit) return null;
@@ -169,13 +210,15 @@ fn modexp(gpa: Allocator, input: []const u8, gas: u64, out: *std.ArrayList(u8)) 
     var iters: u64 = if (elen <= 32)
         (if (ehead_v == 0) 0 else ebits - 1)
     else
-        8 * (elen - 32) + (if (ebits > 0) ebits - 1 else 0);
+        (if (osaka) @as(u64, 16) else 8) * (elen - 32) + (if (ebits > 0) ebits - 1 else 0);
     if (iters == 0) iters = 1;
 
-    const wl = (@max(blen, mlen) + 7) / 8;
-    const mult = @as(u128, wl) * wl;
-    const raw = mult * iters / 3;
-    const cost: u64 = if (raw > std.math.maxInt(u64)) std.math.maxInt(u64) else @max(200, @as(u64, @intCast(raw)));
+    const max_len = @max(blen, mlen);
+    const wl = (max_len + 7) / 8;
+    // EIP-7883 (Osaka): complexity floor of 16, doubled above 32 bytes, no /3 divisor.
+    const mult: u128 = if (osaka) (if (max_len <= 32) 16 else 2 * @as(u128, wl) * wl) else @as(u128, wl) * wl;
+    const raw = if (osaka) mult * iters else mult * iters / 3;
+    const cost: u64 = if (raw > std.math.maxInt(u64)) std.math.maxInt(u64) else @max(min_gas, @as(u64, @intCast(raw)));
     if (gas < cost) return null;
     if (mlen == 0) return cost;
 
