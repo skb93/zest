@@ -55,7 +55,8 @@ pub const Item = struct {
         if (b.len > @sizeOf(T)) return error.InvalidInteger;
         if (b.len > 0 and b[0] == 0) return error.InvalidInteger;
         var v: T = 0;
-        for (b) |c| v = (v << 8) | c;
+        // For 8-bit targets there is at most one byte, so no shift is needed.
+        for (b) |c| v = if (@bitSizeOf(T) > 8) (v << 8) | c else c;
         return v;
     }
 };

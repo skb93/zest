@@ -106,6 +106,12 @@ pub fn intrinsicGas(tx: *const Tx) struct { gas: u64, floor: u64 } {
 }
 
 pub fn apply(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx) interp.Internal!Outcome {
+    return applyWithLogs(gpa, st, block, tx, null, gpa);
+}
+
+/// Like `apply`, and also appends the transaction's logs to `logs_out`
+/// (allocated with `out_alloc`). Log payloads live in the state's arena.
+pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx, logs_out: ?*std.ArrayList(state_mod.Log), out_alloc: Allocator) interp.Internal!Outcome {
     // ---------------- validation (no state changes) ----------------
     if (tx.blob_hashes) |hs| {
         if (tx.to == null) return .{ .invalid = .blob_contract_creation };
@@ -202,6 +208,7 @@ pub fn apply(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx) 
     try st.addBalance(block.coinbase, @as(u256, gas_used) * (price - block.base_fee));
 
     const lh = try state_mod.logsHash(gpa, st.logs.items);
+    if (logs_out) |lo| try lo.appendSlice(out_alloc, st.logs.items);
     st.endTx();
     return .{ .ok = .{ .status = r.status == .success, .gas_used = gas_used, .logs_hash = lh } };
 }

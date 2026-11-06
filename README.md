@@ -3,9 +3,15 @@
 A combined Ethereum **execution + consensus** client in **Zig**: one process, one binary, one
 data directory. Priorities, in order: correctness, block-processing latency, disk footprint.
 
-> Status: **milestone 2 of 8 in progress** — the EVM passes **every** EEST v5.4.0 state test for the
-> current mainnet fork **Osaka (19,517/19,517)** and for **Prague (18,869/18,869)**, with 0 failures and
-> 0 unsupported, including every precompile. Performance work is next. Not a node yet.
+> Status: **milestones 1–3 done (of 8)** — zest decodes, validates and executes real blocks. EEST v5.4.0:
+>
+> | suite | Osaka (mainnet) | Prague |
+> |---|---|---|
+> | state tests | 19,517 / 19,517 | 18,869 / 18,869 |
+> | blockchain tests | 21,558 / 21,558 | 20,859 / 20,859 |
+>
+> 0 failures. Only fork-*transition* blockchain tests (e.g. `PragueToOsakaAtTime15k`) are skipped and
+> reported as unsupported. Not a networked node yet (no p2p, no persistence).
 
 ## Why Zig / why combined
 
@@ -37,7 +43,10 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    ✅ Osaka: CLZ, EIP-7825 gas cap, EIP-7823/7883 modexp, EIP-7951 P256VERIFY, EIP-7594 per-tx blob cap.
    ✅ fast BN254: generic tower instantiated twice (u512 reference oracle + Montgomery/CIOS fast path),
    projective Miller loop, Frobenius final exponentiation; pairing(2) 356 ms → 1.7 ms.
-3. **Transactions & blocks** — all tx types (legacy, 2930, 1559, 4844, 7702), signature recovery, header validation; pass EEST blockchain tests.
+3. ✅ **Transactions & blocks** — all tx types (legacy/EIP-155, 2930, 1559, 4844, 7702) with strict
+   decoding and sender recovery; header rules (gas limit, base fee, excess blob gas incl. EIP-7918);
+   4788/2935 system calls; receipts, bloom, withdrawals; EIP-7685 requests (6110/7002/7251);
+   EIP-7934 block size cap. Every header commitment verified.
 4. **Flat state DB + incremental state root** — custom storage engine; measure bytes/account vs reth.
 5. **Engine-side import** — import mainnet blocks from a local reth over RPC, compare roots, benchmark ms/block.
 6. **devp2p / snap** — RLPx, discv4/discv5, eth/68+ and snap sync.
@@ -78,6 +87,8 @@ cd ../zest-vectors/eest/fixtures/state_tests
 ../../../../zest/zig-out/bin/zest-statetest .            # summary per directory
 ../../../../zest/zig-out/bin/zest-statetest --diff FILE  # account-level diff on mismatch
 ```
+
+Blockchain tests: `zest-blocktest --fork Osaka|Prague <dir>` (run from a `blockchain_tests` dir).
 
 Osaka cases ship only in `fixtures_develop` (extracted to `../zest-vectors/eest-develop/fixtures`):
 `zest-statetest --fork Osaka .`

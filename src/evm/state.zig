@@ -84,6 +84,23 @@ pub const State = struct {
         return .{ .gpa = gpa, .arena = .init(gpa) };
     }
 
+    /// Deep copy (accounts, storage, code). Used to execute a block
+    /// speculatively and discard it wholesale if the block is invalid.
+    pub fn clone(s: *State) !State {
+        var n = State.init(s.gpa);
+        errdefer n.deinit();
+        try n.accounts.ensureTotalCapacity(s.gpa, s.accounts.count());
+        const ar = n.arena.allocator();
+        var it = s.accounts.iterator();
+        while (it.next()) |kv| {
+            var a = kv.value_ptr.*;
+            a.storage = try kv.value_ptr.storage.clone(s.gpa);
+            a.code = try ar.dupe(u8, a.code);
+            n.accounts.putAssumeCapacity(kv.key_ptr.*, a);
+        }
+        return n;
+    }
+
     pub fn deinit(s: *State) void {
         var it = s.accounts.valueIterator();
         while (it.next()) |a| a.storage.deinit(s.gpa);

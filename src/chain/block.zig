@@ -1,0 +1,404 @@
+//! Blocks (Prague/Osaka): header and body decoding, header validation and
+//! block execution (system calls, transactions, receipts, withdrawals,
+//! EIP-7685 requests) with every header commitment checked.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const P = @import("../primitives.zig");
+const rlp = @import("../rlp.zig");
+const trie = @import("../trie.zig");
+const state_mod = @import("../evm/state.zig");
+const interp = @import("../evm/interpreter.zig");
+const evm_tx = @import("../evm/transaction.zig");
+const txdec = @import("tx.zig");
+const State = state_mod.State;
+const Address = P.Address;
+const Hash = P.Hash;
+const Fork = interp.Fork;
+
+pub const Bloom = [256]u8;
+
+pub const empty_ommers_hash: Hash = P.hexBytes(32, "1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347");
+
+pub const system_address: Address = P.hexBytes(20, "fffffffffffffffffffffffffffffffffffffffe");
+pub const beacon_roots_address: Address = P.hexBytes(20, "000f3df6d732807ef1319fb7b8bb8522d0beac02");
+pub const history_storage_address: Address = P.hexBytes(20, "0000f90827f1c53a10cb7a02335b175320002935");
+pub const withdrawal_request_address: Address = P.hexBytes(20, "00000961ef480eb55e80d19ad83579a64c007002");
+pub const consolidation_request_address: Address = P.hexBytes(20, "0000bbddc7ce488642fb579f8b00f3a590007251");
+pub const deposit_contract_address: Address = P.hexBytes(20, "00000000219ab540356cbb839cbe05303d7705fa");
+const deposit_event_topic: Hash = P.hexBytes(32, "649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5");
+const system_call_gas: u64 = 30_000_000;
+
+/// EIP-7918 (Osaka) blob reserve price.
+const blob_base_cost: u256 = 1 << 13;
+/// EIP-7934 (Osaka) maximum RLP-encoded block size.
+const max_block_size: usize = 10 * 1024 * 1024 - 2 * 1024 * 1024;
+
+pub const Header = struct {
+    parent_hash: Hash,
+    ommers_hash: Hash,
+    coinbase: Address,
+    state_root: Hash,
+    transactions_root: Hash,
+    receipts_root: Hash,
+    logs_bloom: Bloom,
+    difficulty: u256,
+    number: u64,
+    gas_limit: u64,
+    gas_used: u64,
+    timestamp: u64,
+    extra_data: []const u8,
+    prev_randao: Hash,
+    nonce: [8]u8,
+    base_fee: u256,
+    withdrawals_root: Hash,
+    blob_gas_used: u64,
+    excess_blob_gas: u64,
+    parent_beacon_block_root: Hash,
+    requests_hash: Hash,
+    /// keccak256(rlp(header))
+    hash: Hash,
+};
+
+pub const Withdrawal = struct { index: u64, validator_index: u64, address: Address, amount_gwei: u64 };
+
+pub const Block = struct {
+    header: Header,
+    txs: []const txdec.Decoded,
+    withdrawals: []const Withdrawal,
+    withdrawals_raw: []const []const u8,
+};
+
+pub const DecodeError = txdec.Error || error{ InvalidHeader, InvalidBody };
+
+fn fixed(comptime n: usize, item: rlp.Item) DecodeError![n]u8 {
+    const b = try item.bytes();
+    if (b.len != n) return error.InvalidHeader;
+    return b[0..n].*;
+}
+
+fn nextItem(it: *rlp.Iterator) DecodeError!rlp.Item {
+    return (try it.next()) orelse error.InvalidHeader;
+}
+
+pub fn decodeHeader(item: rlp.Item) DecodeError!Header {
+    var it = try item.list();
+    if (try it.count() != 21) return error.InvalidHeader;
+    var h: Header = undefined;
+    h.parent_hash = try fixed(32, try nextItem(&it));
+    h.ommers_hash = try fixed(32, try nextItem(&it));
+    h.coinbase = try fixed(20, try nextItem(&it));
+    h.state_root = try fixed(32, try nextItem(&it));
+    h.transactions_root = try fixed(32, try nextItem(&it));
+    h.receipts_root = try fixed(32, try nextItem(&it));
+    h.logs_bloom = try fixed(256, try nextItem(&it));
+    h.difficulty = try (try nextItem(&it)).uint(u256);
+    h.number = try (try nextItem(&it)).uint(u64);
+    h.gas_limit = try (try nextItem(&it)).uint(u64);
+    h.gas_used = try (try nextItem(&it)).uint(u64);
+    h.timestamp = try (try nextItem(&it)).uint(u64);
+    h.extra_data = try (try nextItem(&it)).bytes();
+    h.prev_randao = try fixed(32, try nextItem(&it));
+    h.nonce = try fixed(8, try nextItem(&it));
+    h.base_fee = try (try nextItem(&it)).uint(u256);
+    h.withdrawals_root = try fixed(32, try nextItem(&it));
+    h.blob_gas_used = try (try nextItem(&it)).uint(u64);
+    h.excess_blob_gas = try (try nextItem(&it)).uint(u64);
+    h.parent_beacon_block_root = try fixed(32, try nextItem(&it));
+    h.requests_hash = try fixed(32, try nextItem(&it));
+    h.hash = P.keccak(item.raw);
+    return h;
+}
+
+/// Decode a full block. All transaction signatures are recovered here.
+pub fn decodeBlock(ar: Allocator, raw: []const u8, chain_id: u256) DecodeError!Block {
+    const top = try rlp.validate(raw);
+    var it = try top.list();
+    if (try it.count() != 4) return error.InvalidBody;
+    const header = try decodeHeader(try nextItem(&it));
+
+    var txs_it = try (try nextItem(&it)).list();
+    const txs = try ar.alloc(txdec.Decoded, try txs_it.count());
+    for (txs) |*t| t.* = try txdec.decode(ar, (try txs_it.next()).?, chain_id);
+
+    var ommers = try (try nextItem(&it)).list();
+    if (try ommers.count() != 0) return error.InvalidBody;
+
+    var w_it = try (try nextItem(&it)).list();
+    const nw = try w_it.count();
+    const ws = try ar.alloc(Withdrawal, nw);
+    const ws_raw = try ar.alloc([]const u8, nw);
+    for (ws, ws_raw) |*w, *wr| {
+        const wi = (try w_it.next()).?;
+        wr.* = wi.raw;
+        var f = try wi.list();
+        if (try f.count() != 4) return error.InvalidBody;
+        w.* = .{
+            .index = try (try nextItem(&f)).uint(u64),
+            .validator_index = try (try nextItem(&f)).uint(u64),
+            .address = try fixed(20, try nextItem(&f)),
+            .amount_gwei = try (try nextItem(&f)).uint(u64),
+        };
+    }
+    return .{ .header = header, .txs = txs, .withdrawals = ws, .withdrawals_raw = ws_raw };
+}
+
+// ---------------------------------------------------------------------------
+// Chain parameters and header rules
+// ---------------------------------------------------------------------------
+
+pub const BlobSchedule = struct { target: u64, max: u64, update_fraction: u64 };
+
+pub const Config = struct {
+    fork: Fork,
+    chain_id: u256,
+    blobs: BlobSchedule,
+};
+
+pub fn baseFee(parent: *const Header) u256 {
+    const target = parent.gas_limit / 2;
+    if (parent.gas_used == target) return parent.base_fee;
+    if (parent.gas_used > target) {
+        const delta = parent.base_fee * (parent.gas_used - target) / target / 8;
+        return parent.base_fee + @max(delta, 1);
+    }
+    const delta = parent.base_fee * (target - parent.gas_used) / target / 8;
+    return parent.base_fee - delta;
+}
+
+pub fn excessBlobGas(cfg: *const Config, parent: *const Header) u64 {
+    const target_gas = cfg.blobs.target * evm_tx.blob_gas_per_blob;
+    const parent_total = parent.excess_blob_gas + parent.blob_gas_used;
+    if (parent_total < target_gas) return 0;
+    if (cfg.fork.atLeast(.osaka)) {
+        // EIP-7918: when the execution base fee dominates, blobs only drain the excess.
+        const parent_blob_fee = evm_tx.blobBaseFee(parent.excess_blob_gas, cfg.blobs.update_fraction);
+        if (blob_base_cost * parent.base_fee > @as(u256, evm_tx.blob_gas_per_blob) * parent_blob_fee) {
+            return parent.excess_blob_gas + parent.blob_gas_used * (cfg.blobs.max - cfg.blobs.target) / cfg.blobs.max;
+        }
+    }
+    return parent_total - target_gas;
+}
+
+pub const Invalid = error{
+    InvalidParentHash,
+    InvalidNumber,
+    InvalidTimestamp,
+    InvalidGasLimit,
+    GasUsedAboveLimit,
+    InvalidBaseFee,
+    InvalidExcessBlobGas,
+    InvalidExtraData,
+    InvalidDifficulty,
+    InvalidNonce,
+    InvalidOmmersHash,
+    BlockTooLarge,
+};
+
+pub fn validateHeader(cfg: *const Config, h: *const Header, parent: *const Header) Invalid!void {
+    if (!std.mem.eql(u8, &h.parent_hash, &parent.hash)) return error.InvalidParentHash;
+    if (h.number != parent.number + 1) return error.InvalidNumber;
+    if (h.timestamp <= parent.timestamp) return error.InvalidTimestamp;
+    const delta = parent.gas_limit / 1024;
+    if (h.gas_limit >= parent.gas_limit + delta or h.gas_limit <= parent.gas_limit - delta or h.gas_limit < 5000)
+        return error.InvalidGasLimit;
+    if (h.gas_used > h.gas_limit) return error.GasUsedAboveLimit;
+    if (h.base_fee != baseFee(parent)) return error.InvalidBaseFee;
+    if (h.excess_blob_gas != excessBlobGas(cfg, parent)) return error.InvalidExcessBlobGas;
+    if (h.extra_data.len > 32) return error.InvalidExtraData;
+    if (h.difficulty != 0) return error.InvalidDifficulty;
+    if (!std.mem.allEqual(u8, &h.nonce, 0)) return error.InvalidNonce;
+    if (!std.mem.eql(u8, &h.ommers_hash, &empty_ommers_hash)) return error.InvalidOmmersHash;
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+pub const ExecError = Invalid || interp.Internal || error{
+    InvalidTransaction,
+    GasAllowanceExceeded,
+    BlobGasAboveLimit,
+    InvalidBlobGasUsed,
+    InvalidGasUsed,
+    InvalidStateRoot,
+    InvalidReceiptsRoot,
+    InvalidLogsBloom,
+    InvalidTransactionsRoot,
+    InvalidWithdrawalsRoot,
+    InvalidRequestsHash,
+    InvalidDepositEventLayout,
+    SystemContractEmpty,
+    SystemContractCallFailed,
+};
+
+fn blockEnv(cfg: *const Config, h: *const Header, hashes: []const Hash) interp.BlockEnv {
+    return .{
+        .fork = cfg.fork,
+        .coinbase = h.coinbase,
+        .number = h.number,
+        .timestamp = h.timestamp,
+        .gas_limit = h.gas_limit,
+        .prevrandao = h.prev_randao,
+        .base_fee = h.base_fee,
+        .blob_base_fee = evm_tx.blobBaseFee(h.excess_blob_gas, cfg.blobs.update_fraction),
+        .chain_id = cfg.chain_id,
+        .max_blobs_per_block = cfg.blobs.max,
+        .block_hashes = hashes,
+    };
+}
+
+/// Run a system call from SYSTEM_ADDRESS. Returns null when the target has
+/// no code; otherwise the call's status and a copy of its output.
+fn systemCall(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, target: Address, input: []const u8) !?struct { ok: bool, output: []const u8 } {
+    const code = st.code(target);
+    if (code.len == 0) return null;
+    var evm = interp.Evm.init(gpa, st, env, .{ .origin = system_address, .gas_price = 0 });
+    defer evm.deinit();
+    const r = try evm.call(.{
+        .kind = .call,
+        .caller = system_address,
+        .target = target,
+        .code = code,
+        .value = 0,
+        .input = input,
+        .gas = system_call_gas,
+        .depth = 0,
+        .is_static = false,
+    });
+    const out = try ar.dupe(u8, r.output);
+    st.endTx();
+    return .{ .ok = r.status == .success, .output = out };
+}
+
+fn addToBloom(bloom: *Bloom, data: []const u8) void {
+    const h = P.keccak(data);
+    var i: usize = 0;
+    while (i < 6) : (i += 2) {
+        const bit: u16 = ((@as(u16, h[i]) << 8) | h[i + 1]) & 2047;
+        bloom[255 - bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
+    }
+}
+
+fn encodeReceipt(ar: Allocator, tx_type: u8, ok: bool, cumulative_gas: u64, bloom: *const Bloom, logs: []const state_mod.Log) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (tx_type != 0) try out.append(ar, tx_type);
+    const m = try rlp.beginList(&out, ar);
+    try rlp.appendUint(&out, ar, @as(u8, @intFromBool(ok)));
+    try rlp.appendUint(&out, ar, cumulative_gas);
+    try rlp.appendBytes(&out, ar, bloom);
+    const lm = try rlp.beginList(&out, ar);
+    for (logs) |l| {
+        const one = try rlp.beginList(&out, ar);
+        try rlp.appendBytes(&out, ar, &l.address);
+        const tm = try rlp.beginList(&out, ar);
+        for (l.topics) |t| try rlp.appendBytes(&out, ar, &t);
+        rlp.endList(&out, tm);
+        try rlp.appendBytes(&out, ar, l.data);
+        rlp.endList(&out, one);
+    }
+    rlp.endList(&out, lm);
+    rlp.endList(&out, m);
+    return out.items;
+}
+
+/// EIP-6110: extract the 192-byte deposit request from a DepositEvent log.
+fn depositData(out: *std.ArrayList(u8), ar: Allocator, data: []const u8) !void {
+    const offsets = [_]u64{ 160, 256, 320, 384, 512 };
+    const sizes = [_]u64{ 48, 32, 8, 96, 8 };
+    if (data.len != 576) return error.InvalidDepositEventLayout;
+    for (offsets, sizes, 0..) |off, size, i| {
+        const got_off = P.u256FromSlice(data[i * 32 ..][0..32]);
+        if (got_off != off) return error.InvalidDepositEventLayout;
+        const got_size = P.u256FromSlice(data[@intCast(off)..][0..32]);
+        if (got_size != size) return error.InvalidDepositEventLayout;
+        try out.appendSlice(ar, data[@intCast(off + 32)..][0..@intCast(size)]);
+    }
+}
+
+/// Execute `block` on `st` (which the caller has cloned) and verify every
+/// commitment in its header. `hashes` holds canonical hashes 0..number-1.
+pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, block: *const Block, hashes: []const Hash, raw_len: usize) ExecError!void {
+    const h = &block.header;
+    if (cfg.fork.atLeast(.osaka) and raw_len > max_block_size) return error.BlockTooLarge;
+    const env = blockEnv(cfg, h, hashes);
+
+    // System calls at block start (EIP-4788, EIP-2935); absence of code is not an error.
+    _ = try systemCall(gpa, ar, st, env, beacon_roots_address, &h.parent_beacon_block_root);
+    _ = try systemCall(gpa, ar, st, env, history_storage_address, &h.parent_hash);
+
+    var gas_used: u64 = 0;
+    var blob_gas_used: u64 = 0;
+    const max_blob_gas = cfg.blobs.max * evm_tx.blob_gas_per_blob;
+    var block_bloom: Bloom = @splat(0);
+    const receipts = try ar.alloc([]const u8, block.txs.len);
+    const tx_encodings = try ar.alloc([]const u8, block.txs.len);
+    var deposits: std.ArrayList(u8) = .empty;
+
+    for (block.txs, receipts, tx_encodings) |*d, *rc, *te| {
+        te.* = d.encoding;
+        if (d.tx.gas_limit > h.gas_limit - gas_used) return error.GasAllowanceExceeded;
+        if (d.tx.blob_hashes) |bh| {
+            blob_gas_used += evm_tx.blob_gas_per_blob * bh.len;
+            if (blob_gas_used > max_blob_gas) return error.BlobGasAboveLimit;
+        }
+        // Logs are consumed before `apply` resets the per-tx substate, so copy them first.
+        var logs_copy: std.ArrayList(state_mod.Log) = .empty;
+        const outcome = try evm_tx.applyWithLogs(gpa, st, env, &d.tx, &logs_copy, ar);
+        const r = switch (outcome) {
+            .ok => |x| x,
+            .invalid => return error.InvalidTransaction,
+        };
+        gas_used += r.gas_used;
+        var bloom: Bloom = @splat(0);
+        for (logs_copy.items) |l| {
+            addToBloom(&bloom, &l.address);
+            for (l.topics) |t| addToBloom(&bloom, &t);
+            if (std.mem.eql(u8, &l.address, &deposit_contract_address) and l.topics.len > 0 and
+                std.mem.eql(u8, &l.topics[0], &deposit_event_topic))
+                try depositData(&deposits, ar, l.data);
+        }
+        for (&block_bloom, bloom) |*a, b| a.* |= b;
+        rc.* = try encodeReceipt(ar, d.tx_type, r.status, gas_used, &bloom, logs_copy.items);
+    }
+
+    // Withdrawals (EIP-4895): gwei → wei balance credits.
+    for (block.withdrawals) |w| {
+        try st.addBalance(w.address, @as(u256, w.amount_gwei) * 1_000_000_000);
+    }
+    st.endTx();
+
+    // Requests (EIP-7685): deposits, then the 7002 and 7251 system contracts.
+    const wr = try systemCall(gpa, ar, st, env, withdrawal_request_address, "") orelse return error.SystemContractEmpty;
+    if (!wr.ok) return error.SystemContractCallFailed;
+    const cr = try systemCall(gpa, ar, st, env, consolidation_request_address, "") orelse return error.SystemContractEmpty;
+    if (!cr.ok) return error.SystemContractCallFailed;
+
+    var req_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for ([_]struct { t: u8, d: []const u8 }{ .{ .t = 0, .d = deposits.items }, .{ .t = 1, .d = wr.output }, .{ .t = 2, .d = cr.output } }) |req| {
+        if (req.d.len == 0) continue;
+        var one = std.crypto.hash.sha2.Sha256.init(.{});
+        one.update(&.{req.t});
+        one.update(req.d);
+        req_hasher.update(&one.finalResult());
+    }
+    const requests_hash = req_hasher.finalResult();
+
+    // Commitments.
+    if (gas_used != h.gas_used) return error.InvalidGasUsed;
+    if (blob_gas_used != h.blob_gas_used) return error.InvalidBlobGasUsed;
+    if (!std.mem.eql(u8, &(try trie.orderedRoot(ar, tx_encodings)), &h.transactions_root)) return error.InvalidTransactionsRoot;
+    if (!std.mem.eql(u8, &(try trie.orderedRoot(ar, block.withdrawals_raw)), &h.withdrawals_root)) return error.InvalidWithdrawalsRoot;
+    if (!std.mem.eql(u8, &requests_hash, &h.requests_hash)) return error.InvalidRequestsHash;
+    if (!std.mem.eql(u8, &block_bloom, &h.logs_bloom)) return error.InvalidLogsBloom;
+    if (!std.mem.eql(u8, &(try trie.orderedRoot(ar, receipts)), &h.receipts_root)) return error.InvalidReceiptsRoot;
+    if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &h.state_root)) return error.InvalidStateRoot;
+}
+
+test "logs bloom bit placement" {
+    var b: Bloom = @splat(0);
+    addToBloom(&b, &P.zero_address);
+    var set: usize = 0;
+    for (b) |x| set += @popCount(x);
+    try std.testing.expect(set >= 1 and set <= 3);
+}

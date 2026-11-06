@@ -6,6 +6,10 @@ pub const rlp = @import("rlp.zig");
 pub const trie = @import("trie.zig");
 pub const secp256k1 = @import("secp256k1.zig");
 pub const ripemd160 = @import("ripemd160.zig");
+pub const chain = struct {
+    pub const tx = @import("chain/tx.zig");
+    pub const block = @import("chain/block.zig");
+};
 pub const crypto = struct {
     pub const bn254 = @import("crypto/bn254.zig");
     pub const bls12_381 = @import("crypto/bls12_381.zig");
@@ -25,4 +29,5 @@ test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(evm);
     std.testing.refAllDecls(crypto);
+    std.testing.refAllDecls(chain);
 }
