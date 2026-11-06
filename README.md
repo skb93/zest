@@ -3,8 +3,10 @@
 A combined Ethereum **execution + consensus** client in **Zig**: one process, one binary, one
 data directory. Priorities, in order: correctness, block-processing latency, disk footprint.
 
-> Status: **milestone 1 of 8** — RLP + Merkle-Patricia root builder, passing the official
-> `ethereum/tests` RLPTests and TrieTests. Not a node yet.
+> Status: **milestone 2 of 8 in progress** — EVM (Prague rules) passes **15,979 / 15,979** runnable
+> EEST v5.4.0 state tests (0 failures). The remaining 2,890 Prague cases hit precompiles not yet
+> implemented (BN254, KZG point evaluation, BLS12-381) and are reported as *unsupported*, never as
+> passes. Not a node yet.
 
 ## Why Zig / why combined
 
@@ -31,7 +33,8 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 ## Roadmap
 
 1. ✅ **Primitives** — RLP (strict canonical decode), MPT root builder, test harness on official vectors.
-2. **EVM** — u256 interpreter, gas schedule, Prague/Osaka opcode set; pass EEST state tests.
+2. 🚧 **EVM** — ✅ interpreter, gas, journaled state, tx processing (incl. EIP-7702, 7623, 4844 fees),
+   ecrecover/sha256/ripemd160/identity/modexp/blake2f. ⏳ BN254, KZG, BLS12-381 precompiles; Osaka deltas.
 3. **Transactions & blocks** — all tx types (legacy, 2930, 1559, 4844, 7702), signature recovery, header validation; pass EEST blockchain tests.
 4. **Flat state DB + incremental state root** — custom storage engine; measure bytes/account vs reth.
 5. **Engine-side import** — import mainnet blocks from a local reth over RPC, compare roots, benchmark ms/block.
@@ -50,3 +53,12 @@ zig build test -Dvectors=/path/to/ethereum-tests
 ```
 
 Vectors: sparse checkout of `ethereum/tests` (`RLPTests`, `TrieTests`) at `../zest-vectors/ethereum-tests`.
+
+State tests (EEST v5.4.0 `fixtures_stable`, extracted to `../zest-vectors/eest/fixtures`):
+
+```sh
+zig build -Doptimize=ReleaseFast
+cd ../zest-vectors/eest/fixtures/state_tests
+../../../../zest/zig-out/bin/zest-statetest .            # summary per directory
+../../../../zest/zig-out/bin/zest-statetest --diff FILE  # account-level diff on mismatch
+```

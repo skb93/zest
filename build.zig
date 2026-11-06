@@ -25,6 +25,17 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(exe);
 
+    const statetest = b.addExecutable(.{
+        .name = "zest-statetest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/statetest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(statetest);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
