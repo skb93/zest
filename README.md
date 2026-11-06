@@ -35,7 +35,8 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 2. 🚧 **EVM** — ✅ interpreter, gas, journaled state, tx processing (incl. EIP-7702, 7623, 4844 fees),
    all Prague precompiles (BLS12-381 via blst, KZG via c-kzg-4844, BN254 pure-Zig reference).
    ✅ Osaka: CLZ, EIP-7825 gas cap, EIP-7823/7883 modexp, EIP-7951 P256VERIFY, EIP-7594 per-tx blob cap.
-   ⏳ fast BN254 (Montgomery) — the reference version makes the suite take ~45 s vs ~7 s.
+   ✅ fast BN254: generic tower instantiated twice (u512 reference oracle + Montgomery/CIOS fast path),
+   projective Miller loop, Frobenius final exponentiation; pairing(2) 356 ms → 1.7 ms.
 3. **Transactions & blocks** — all tx types (legacy, 2930, 1559, 4844, 7702), signature recovery, header validation; pass EEST blockchain tests.
 4. **Flat state DB + incremental state root** — custom storage engine; measure bytes/account vs reth.
 5. **Engine-side import** — import mainnet blocks from a local reth over RPC, compare roots, benchmark ms/block.
@@ -44,6 +45,20 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first.
 
 Mainnet validators **never** point at zest until it has run on Hoodi for an extended period.
+
+## Benchmarks
+
+`zig build -Doptimize=ReleaseFast && taskset -c 6 zig-out/bin/zest-bench` (Xeon Gold 6246, one core,
+median of 7 batches). BN254 history:
+
+| op | reference (u512 `%`) | Montgomery + projective + CIOS |
+|---|---|---|
+| ecAdd | 1,041 µs | 0.84 µs |
+| ecMul (254-bit k) | 10,211 µs | 78 µs |
+| pairing, 2 pairs | 355,880 µs | 1,702 µs |
+
+Still open: cyclotomic squaring in the final exponentiation (~470 µs), endomorphism-based G2
+subgroup check (~235 µs/pair), libsecp256k1-class ecrecover (134 µs today).
 
 ## Build / test
 

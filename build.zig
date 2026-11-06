@@ -47,6 +47,17 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(statetest);
 
+    const bench = b.addExecutable(.{
+        .name = "zest-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(bench);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
