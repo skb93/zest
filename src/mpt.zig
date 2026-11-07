@@ -56,17 +56,34 @@ pub fn lookup(nodes: *const NodeMap, root: Hash, key: *const Hash) NodeError!?[]
     var pos: usize = 0;
     while (true) {
         var it = try item.list();
-        const len = try it.count();
-        if (len == 17) {
+        // One pass: the first two children decide branch (17) vs short node (2).
+        const first = (try it.next()) orelse return error.BadTrieNode;
+        const second_it = it;
+        if (!try it.skip()) return error.BadTrieNode;
+        if (it.rest.len != 0) {
+            // Branch: skip to child path[pos], then check the child count.
             if (pos >= key_nibbles) return error.BadTrieNode;
-            var child: rlp.Item = undefined;
-            for (0..@as(usize, path[pos]) + 1) |_| child = (try it.next()).?;
+            const idx = path[pos];
+            var child = first;
+            var n: usize = 2;
+            if (idx > 0) {
+                it = second_it;
+                n = 1;
+                for (1..idx) |_| {
+                    if (!try it.skip()) return error.BadTrieNode;
+                    n += 1;
+                }
+                child = (try it.next()) orelse return error.BadTrieNode;
+                n += 1;
+            }
+            while (try it.skip()) n += 1;
+            if (n != 17) return error.BadTrieNode;
             pos += 1;
             item = (try resolveRef(nodes, child)) orelse return null;
             continue;
         }
-        if (len != 2) return error.BadTrieNode;
-        const hp = try (try it.next()).?.bytes();
+        it = second_it;
+        const hp = try first.bytes();
         if (hp.len == 0 or hp[0] >> 4 > 3) return error.BadTrieNode;
         var seg: [key_nibbles]u8 = undefined;
         var n: usize = 0;
