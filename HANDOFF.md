@@ -11,7 +11,9 @@ State as of 2026-11-07 (commit after this file lands). Read `README.md` first.
 | `src/chain/` | tx decoding + sender recovery (`tx.zig`), header/body decode, validation, block execution (`block.zig`) |
 | `src/db/` | LMDB binding (`lmdb.zig`), stream trie builder with opaque subtrees (`builder.zig`), disk state store (`statedb.zig`) |
 | `src/chain/payload.zig` | Engine API `engine_newPayloadV4`: JSON params → payload, payload → block (blockHash + blob versioned hashes), VALID / INVALID / -32602 / -38005 |
-| `tools/` | `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`; `fixture.zig` = shared runner pieces (Network/fork choice, hex, pre-state, totals) |
+| `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet`, `fromFixture` (EEST networks) |
+| `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution) |
+| `tools/` | `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -40,8 +42,34 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
 1. ✅ **Fork transitions** (11-07): the runner picks the fork per block by timestamp (`Network` in
    `tools/blocktest.zig`); Prague→Osaka and BPO1–4 (Osaka rules + own blob schedule) pass. A transition runs under
    `--fork` of the fork it ends in. Mutation check: switch at 15,001 instead of 15,000 → 33 Osaka failures.
-   Production code still takes one `Config`; M5 needs the same per-block choice from a chain spec.
-2. **Side chains / reorgs**: the block runner requires each block to extend the head.
+   ✅ **Chain spec in `src/`** (11-07): `src/chain/spec.zig` — `ChainSpec{chain_id, forks (ordered timestamp
+   activations), genesis_hash, block_forks}`, `configAt(ts) ?blk.Config` (null for forks zest does not implement:
+   Shanghai/Cancun/pre-Shanghai), `forkId(number, time)` (EIP-2124, for p2p Status). Built-in `mainnet`: Prague
+   1746612311, Osaka 1764798551, BPO1 1765290071 (10/15/8346193), BPO2 1767747671 (14/21/11684671); verified against
+   reth's `eth_config` (BPO2 time + blobs, forkId 0x07c9462e — a CRC over *every* activation, pinned by the unit test
+   "mainnet fork ids") and ethrex v30's embedded mainnet genesis config (all times + blob schedules).
+   `fromFixture(network, config)` builds EEST networks (`Osaka`, `<A>To<B>AtTime15k`); `zest-blocktest` and
+   `zest-enginetest` use it (`fixture.caseSpec`), `zest-import` uses `spec.mainnet` per block timestamp and only
+   cross-checks `config.json` (`current`/`next`/`last`: time, chain id, blobs, P256VERIFY ⇔ Osaka, fork id).
+   When a new fork is scheduled: add it to `mainnet_forks`, and the fork-id test (from reth's `eth_config`).
+   Mutations: fixture switch at 15,001 → 33 Osaka blocktest + 33 enginetest failures (+ unit test); mainnet BPO2
+   +1 s → 2 spec unit tests fail and `zest-import` stops with "config.json `current` … activation time".
+2. ✅ **Side chains / reorgs (in memory)** (11-07): `src/chain/tree.zig` `Tree` — imported blocks by hash, a block
+   may extend any known block; `checkout(hash)` moves the working `State` to that block's post-state from the nearest
+   ancestor snapshot (`State.clone`; base always, every `snapshot_interval`-th block) or from the current block, by
+   re-executing the blocks in between (`ancestry` gives each branch its own BLOCKHASH window). `blk.execute` is
+   unchanged. Runners: `zest-blocktest` / `zest-enginetest` import against the block's real parent; final head =
+   `lastblockhash` (blocktest: may differ from the import head only if the fixture forked). **EEST v5.4.0 has no side
+   branches for Prague/Osaka**: 0 of 63,581 tests (stable 20,957 + develop 42,624 whose network names
+   Prague/Osaka/BPO; 68,295 valid + 4,935 invalid blocks, every one a child of the then-head), so the capability is
+   covered by unit tests ("side chain: …": fork at block 1, longer branch wins, reorgs both ways, interval 0/1/2;
+   blocks sealed on independent linear reference states, balances checked analytically). Mutations: replay that
+   skips re-execution → 2 of 3 fail (the every-block-snapshot case never replays); checkout without the snapshot
+   restore → 3 of 3 fail.
+   **Disk mode: not supported** — a committed block cannot be undone; `checkout` of anything but the current block is
+   `error.ReorgNeedsChangesets`. Needs per-block changesets (pre-values of every flat account/slot written + the branch
+   records rewritten/deleted, keyed by block hash), applied in reverse to unwind to the fork point, then re-execution
+   (or forward changesets) along the new branch; plus pruning of changesets below finality.
 3. **Milestone 5: import from the local reth.** ✅ **5a (11-07): stateless witness import.**
    `sudo python3 -I tools/fetch-witness.py <dir> <first> <count>` → `zest-import <dir>`. reth's HTTP
    RPC has no `debug` namespace; its IPC socket (`/proc/<pid>/root/tmp/reth.ipc`, host-only) serves
@@ -95,8 +123,8 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    no versioned-hash check → **0 fixture failures** (v5.4.0 has no mismatch case; verified by decoding every
    blob tx), 20,407 with `--negative` + unit test; no -32602 requests check → 20 per fork; no rollback → 1,178 Osaka.
    Open: a real `engine_*` JSON-RPC server (JWT auth, `forkchoiceUpdated` with payload building,
-   `getPayload`, `exchangeCapabilities`), side chains / SYNCING handling, a chain-spec fork schedule in
-   `src/` instead of the runner's `Schedule`, `--db` mode in zest-enginetest.
+   `getPayload`, `exchangeCapabilities`), SYNCING handling (unknown parents are answered, not fetched),
+   `--db` mode in zest-enginetest (and disk reorgs, item 2).
 6. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
 
 ## Runner invariants (don't weaken)

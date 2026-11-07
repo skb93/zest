@@ -19,11 +19,16 @@
 //! For each test: load the pre-state, then import every block in order. A
 //! block must be rejected iff the fixture says `expectException`. A valid
 //! block must reproduce every header commitment (state/tx/receipt/withdrawal
-//! roots, bloom, gas, blob gas, requests hash). Finally the chain head must
-//! equal `lastblockhash`. Transition networks `<A>To<B>AtTime15k` pick the
-//! fork per block (B from timestamp 15,000) and run under `--fork` B; they are
-//! supported when both sides are Prague, Osaka or a blob-parameter-only fork
-//! (BPO1.., EIP-7892: Osaka rules + their own blob schedule). Others (e.g.
+//! roots, bloom, gas, blob gas, requests hash). A block may extend any
+//! imported block (`chain.tree`: the state is moved to its parent first; disk
+//! mode cannot reorg below the last commit and fails such a case). Finally the
+//! chain head must equal `lastblockhash`: the head reached by import (a child
+//! of the head, or a longer branch) or, if the fixture has side chains, any
+//! imported block it names. The fork schedule is `chain.spec.fromFixture`:
+//! transition networks `<A>To<B>AtTime15k` pick the fork per block (B from
+//! timestamp 15,000) and run under `--fork` B; they are supported when both
+//! sides are Prague, Osaka or a blob-parameter-only fork (BPO1.., EIP-7892:
+//! Osaka rules + their own blob schedule). Others (e.g.
 //! CancunToPragueAtTime15k) are counted as unsupported.
 
 const std = @import("std");
@@ -37,7 +42,7 @@ const Allocator = std.mem.Allocator;
 
 const fx = @import("fixture.zig");
 const Stats = fx.Stats;
-const Network = fx.Network;
+
 
 const Ctx = struct {
     io: std.Io,
@@ -130,16 +135,17 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     var it = root.object.iterator();
     while (it.next()) |kv| {
         const t = kv.value_ptr.object;
-        const network = t.get("network").?.string;
-        const net = Network.parse(network);
-        const to_f = net.supported() orelse {
-            if (std.mem.indexOf(u8, network, ctx.fork) != null) stats.unsupported += 1;
-            continue;
-        };
-        if (to_f != ctx.fork_id) continue; // a transition runs under the fork it ends in
         var case_arena = std.heap.ArenaAllocator.init(gpa);
         defer case_arena.deinit();
-        if (try runCase(ctx, case_arena.allocator(), t, net)) |reason| {
+        const spec = switch (try fx.caseSpec(case_arena.allocator(), t, ctx.fork, ctx.fork_id)) {
+            .run => |s| s,
+            .unsupported => {
+                stats.unsupported += 1;
+                continue;
+            },
+            .other => continue,
+        };
+        if (try runCase(ctx, case_arena.allocator(), t, &spec)) |reason| {
             stats.fail += 1;
             if (ctx.verbose or ctx.printed.fetchAdd(1, .monotonic) < 40)
                 std.debug.print("FAIL {s}\n     {s}\n     {s}\n", .{ path, kv.key_ptr.*, reason });
@@ -152,7 +158,7 @@ const WitnessResult = struct { accepted: bool = false, err: ?[]const u8 = null }
 
 /// Execute `block` statelessly on partial tries built from the current full
 /// state of `st` (see `--witness`). `st` is not modified.
-fn witnessRun(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State, block: *const blk.Block, hashes: []const P.Hash, raw_len: usize, pre_root: P.Hash, lazy: bool) !WitnessResult {
+fn witnessRun(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State, block: *const blk.Block, hashes: []const P.Hash, hashes_base: u64, raw_len: usize, pre_root: P.Hash, lazy: bool) !WitnessResult {
     var nodes: zest.mpt.NodeMap = .empty;
     try st.account_trie.?.exportNodes(&nodes, ar);
     if (!std.mem.eql(u8, &(try st.account_trie.?.rootHash()), &pre_root)) return .{ .err = "account trie root != parent state root" };
@@ -181,7 +187,7 @@ fn witnessRun(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State,
     }
     w.endTx();
     try w.enableWitnessTracking(pre_root, &nodes, if (lazy) &codes else null);
-    blk.execute(gpa, ar, cfg, &w, block, hashes, 0, raw_len) catch |e| {
+    blk.execute(gpa, ar, cfg, &w, block, hashes, hashes_base, raw_len) catch |e| {
         if (e == error.StateStore) {
             if (w.read_error) |re| return .{ .err = try std.fmt.allocPrint(ar, "state store failure: {f}", .{re}) };
             return .{ .err = "state store failure (missing witness node?)" };
@@ -193,10 +199,8 @@ fn witnessRun(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State,
     return .{ .accepted = true };
 }
 
-fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, net: Network) !?[]const u8 {
+fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpec) !?[]const u8 {
     const gpa = std.heap.smp_allocator;
-    const cfg_j = t.get("config").?.object;
-    const sched = try fx.Schedule.init(cfg_j, net);
 
     var st = State.init(gpa);
     defer st.deinit();
@@ -225,38 +229,51 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, net: Network) !?[]const 
     const genesis_raw = try fx.hexBytes(ar, t.get("genesisRLP").?.string);
     const gtop = try rlp.decode(genesis_raw);
     var git = try gtop.list();
-    var head = try blk.decodeHeader((try git.next()).?);
-    if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &head.state_root)) return "genesis state root mismatch";
+    const genesis = try blk.decodeHeader((try git.next()).?);
+    if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &genesis.state_root)) return "genesis state root mismatch";
 
-    var hashes: std.ArrayList(P.Hash) = .empty;
-    try hashes.append(ar, head.hash);
     // Incremental root + block undo log (no per-block state copies).
     if (db_path == null) try st.enableTracking();
+    // Every imported block by hash; a block may extend any of them (side chains).
+    var tree = try zest.chain.tree.Tree.init(gpa, spec, &st, genesis, 32);
+    defer tree.deinit();
 
     for (t.get("blocks").?.array.items, 0..) |bj, bi| {
         const b = bj.object;
         const expect_invalid = b.get("expectException") != null;
         const raw = try fx.hexBytes(ar, b.get("rlp").?.string);
 
-        const block = blk.decodeBlock(ar, raw, sched.from.chain_id) catch |e| {
+        const block = blk.decodeBlock(ar, raw, spec.chain_id) catch |e| {
             if (expect_invalid) continue;
             return try std.fmt.allocPrint(ar, "block {d}: decode failed: {t}", .{ bi, e });
         };
-        if (!std.mem.eql(u8, &block.header.parent_hash, &head.hash) and !expect_invalid)
-            return try std.fmt.allocPrint(ar, "block {d}: not a child of the head (side chains unsupported)", .{bi});
-        const cfg = sched.at(block.header.timestamp);
-        blk.validateHeader(cfg, &block.header, &head) catch |e| {
+        if (tree.get(block.header.hash) != null) {
+            if (expect_invalid) return try std.fmt.allocPrint(ar, "block {d}: expected invalid, but it was imported before", .{bi});
+            continue; // already imported
+        }
+        const parent = (tree.header(block.header.parent_hash) orelse {
+            if (expect_invalid) continue; // unknown parent: never imported
+            return try std.fmt.allocPrint(ar, "block {d}: unknown parent", .{bi});
+        }).*;
+        // Side chain: move the state to the parent first.
+        tree.checkout(parent.hash) catch |e| return try std.fmt.allocPrint(ar, "block {d}: side chain off block {d}: {t}", .{ bi, parent.number, e });
+        const cfg = spec.configAt(block.header.timestamp) orelse {
+            if (expect_invalid) continue;
+            return try std.fmt.allocPrint(ar, "block {d}: no implemented fork at timestamp {d}", .{ bi, block.header.timestamp });
+        };
+        blk.validateHeader(&cfg, &block.header, &parent) catch |e| {
             if (expect_invalid) continue;
             return try std.fmt.allocPrint(ar, "block {d}: header rejected: {t}", .{ bi, e });
         };
+        const anc = try tree.ancestry(ar, parent.hash);
         var witness_accepted: ?bool = null;
         if (ctx.witness and db_path == null) {
-            const w = try witnessRun(gpa, ar, cfg, &st, &block, hashes.items, raw.len, head.state_root, ctx.witness_lazy);
+            const w = try witnessRun(gpa, ar, &cfg, &st, &block, anc.hashes, anc.base, raw.len, parent.state_root, ctx.witness_lazy);
             if (w.err) |msg| return try std.fmt.allocPrint(ar, "block {d}: witness path: {s}", .{ bi, msg });
             witness_accepted = w.accepted;
         }
 
-        blk.execute(gpa, ar, cfg, &st, &block, hashes.items, 0, raw.len) catch |e| {
+        blk.execute(gpa, ar, &cfg, &st, &block, anc.hashes, anc.base, raw.len) catch |e| {
             if (e == error.StateStore) return "state store failure";
             try st.rollbackBlock();
             if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
@@ -272,12 +289,22 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, net: Network) !?[]const 
         if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
             return try std.fmt.allocPrint(ar, "block {d}: incremental root != from-scratch root", .{bi});
         try st.finalizeBlock();
-        head = block.header;
-        try hashes.append(ar, head.hash);
+        try tree.add(&block, raw.len);
+        // Head while importing: a child of the head, or a longer side chain.
+        if (std.mem.eql(u8, &parent.hash, &tree.head) or block.header.number > tree.header(tree.head).?.number)
+            try tree.setHead(block.header.hash);
     }
 
-    if (!std.mem.eql(u8, &head.hash, &(try fx.hexHash(t.get("lastblockhash").?.string)))) return "final head != lastblockhash";
+    // Canonical head = the fixture's expectation. Without side chains it must be
+    // the head reached by import; with them, any imported block may be chosen.
+    const last = try fx.hexHash(t.get("lastblockhash").?.string);
+    if (!std.mem.eql(u8, &tree.head, &last)) {
+        if (!tree.forked or tree.get(last) == null) return "final head != lastblockhash";
+        try tree.setHead(last);
+    }
+    tree.checkout(tree.head) catch |e| return try std.fmt.allocPrint(ar, "reorg to lastblockhash: {t}", .{e});
     // The final state (after any rolled-back invalid blocks) must be exactly the head's state.
-    if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &head.state_root)) return "final state != head state root (bad rollback?)";
+    if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &tree.header(tree.head).?.state_root)) return "final state != head state root (bad rollback?)";
     return null;
 }
+
