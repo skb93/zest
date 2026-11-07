@@ -44,6 +44,31 @@ inline fn div128(hi: u64, lo: u64, d: u64) QR {
     return .{ .q = @truncate(n / d), .r = @truncate(n % d) };
 }
 
+/// floor((2^128 − 1) / d) − 2^64 for a normalised d (top bit set): the
+/// reciprocal `div128Pre` divides by (Möller & Granlund 2011, Algorithm 4).
+inline fn reciprocal(d: u64) u64 {
+    return div128(~d, std.math.maxInt(u64), d).q;
+}
+
+/// `div128(hi, lo, d)` for a normalised d with v = reciprocal(d): two
+/// multiplications instead of a `div` (Möller & Granlund 2011, Algorithm 4).
+inline fn div128Pre(hi: u64, lo: u64, d: u64, v: u64) QR {
+    std.debug.assert(hi < d and d >> 63 == 1);
+    const qq = @as(u128, v) * hi +% ((@as(u128, hi +% 1) << 64) | lo);
+    var q1: u64 = @truncate(qq >> 64);
+    const q0: u64 = @truncate(qq);
+    var r = lo -% q1 *% d;
+    if (r > q0) {
+        q1 -%= 1;
+        r +%= d;
+    }
+    if (r >= d) {
+        q1 += 1;
+        r -= d;
+    }
+    return .{ .q = q1, .r = r };
+}
+
 /// u128 / u128 and remainder (b != 0), via `div128` when b fits in 64 bits.
 inline fn divRem128(a: u128, b: u128) struct { q: u128, r: u128 } {
     if (b >> 64 == 0) {
@@ -64,16 +89,32 @@ fn divRem(comptime m: usize, u: *const [m]u64, v: *const [4]u64, q: *[m]u64, r: 
     while (v[n - 1] == 0) n -= 1; // v != 0 ⇒ n >= 1
 
     if (n == 1) {
-        const d = v[0];
+        // Divide u·2^s by d·2^s (normalised, so the reciprocal applies):
+        // same quotient, remainder scaled by 2^s.
+        const s: u6 = @intCast(@clz(v[0]));
+        const d = v[0] << s;
+        const inv = reciprocal(d);
         var rem: u64 = 0;
         var i: usize = m;
-        while (i > 0) {
-            i -= 1;
-            const x = div128(rem, u[i], d); // rem < d
-            q[i] = x.q;
-            rem = x.r;
+        if (s == 0) {
+            while (i > 0) {
+                i -= 1;
+                const x = div128Pre(rem, u[i], d, inv); // rem < d
+                q[i] = x.q;
+                rem = x.r;
+            }
+        } else {
+            const rs: u6 = @intCast(64 - @as(u7, s));
+            rem = u[m - 1] >> rs; // < 2^s <= d
+            while (i > 0) {
+                i -= 1;
+                const lo = (u[i] << s) | (if (i > 0) u[i - 1] >> rs else 0);
+                const x = div128Pre(rem, lo, d, inv);
+                q[i] = x.q;
+                rem = x.r;
+            }
         }
-        r.* = .{ rem, 0, 0, 0 };
+        r.* = .{ rem >> s, 0, 0, 0 };
         return;
     }
 
@@ -99,6 +140,10 @@ fn divRem(comptime m: usize, u: *const [m]u64, v: *const [4]u64, q: *[m]u64, r: 
     if (m < n) unreachable; // callers pass m >= 4 >= n
     const b: u128 = 1 << 64;
     var j: usize = m - n + 1;
+    // Several quotient digits share the divisor's top limb: divide by its
+    // reciprocal instead of one `div` per digit.
+    const pre = j > 1;
+    const v_top = if (pre) reciprocal(vn[n - 1]) else 0;
     while (j > 0) {
         j -= 1;
         const num = (@as(u128, un[j + n]) << 64) | un[j + n - 1];
@@ -106,7 +151,7 @@ fn divRem(comptime m: usize, u: *const [m]u64, v: *const [4]u64, q: *[m]u64, r: 
         var qhat: u128 = undefined;
         var rhat: u128 = undefined;
         if (un[j + n] < vn[n - 1]) {
-            const x = div128(un[j + n], un[j + n - 1], vn[n - 1]);
+            const x = if (pre) div128Pre(un[j + n], un[j + n - 1], vn[n - 1], v_top) else div128(un[j + n], un[j + n - 1], vn[n - 1]);
             qhat = x.q;
             rhat = x.r;
         } else {
@@ -285,6 +330,26 @@ test "bigint div/mod/addmod/mulmod match wide-integer reference" {
         try std.testing.expectEqual(am, addmod(a, b, n));
         const mm: u256 = if (n == 0) 0 else @intCast((@as(u512, a) * b) % n);
         try std.testing.expectEqual(mm, mulmod(a, b, n));
+    }
+}
+
+test "div128Pre matches div128" {
+    var prng = std.Random.DefaultPrng.init(0x707265);
+    const rng = prng.random();
+    for (0..1_000_000) |i| {
+        const d: u64 = switch (i % 4) {
+            0 => (1 << 63) | rng.int(u64),
+            1 => std.math.maxInt(u64) - rng.uintLessThan(u64, 3),
+            2 => (1 << 63) + rng.uintLessThan(u64, 3),
+            else => (1 << 63) | (rng.int(u64) >> rng.int(u6)),
+        };
+        const hi: u64 = switch (rng.uintLessThan(u8, 3)) {
+            0 => d - 1 - rng.uintLessThan(u64, 2),
+            1 => rng.uintLessThan(u64, 4),
+            else => rng.uintLessThan(u64, d),
+        };
+        const lo: u64 = if (rng.boolean()) rng.int(u64) else std.math.maxInt(u64) - rng.uintLessThan(u64, 2);
+        try std.testing.expectEqual(div128(hi, lo, d), div128Pre(hi, lo, d, reciprocal(d)));
     }
 }
 

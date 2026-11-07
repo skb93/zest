@@ -159,18 +159,26 @@ pub const Evm = struct {
 
         switch (msg.kind) {
             .call => {
-                if (!st.exists(msg.target) and msg.precompile == null and msg.value == 0) {
-                    return .{ .status = .success, .gas_left = msg.gas };
-                }
+                const target_empty = if (st.get(msg.target)) |a| a.isEmpty() else blk: {
+                    if (msg.precompile == null and msg.value == 0) return .{ .status = .success, .gas_left = msg.gas };
+                    break :blk true;
+                };
                 // A zero-value call leaves the caller alone (geth: SubBalance(0) is a
                 // no-op). Every caller is non-empty (it runs code or sent the tx)
                 // except SYSTEM_ADDRESS in system calls, whose state is never read:
                 // stateless witnesses carry no proof for it.
-                if (msg.value != 0) try st.subBalance(msg.caller, msg.value);
-                try st.addBalance(msg.target, msg.value);
+                if (msg.value != 0) {
+                    try st.subBalance(msg.caller, msg.value);
+                    try st.addBalance(msg.target, msg.value);
+                } else if (target_empty) try st.addBalance(msg.target, 0); // EIP-161 touch
             },
-            // A zero-value touch, kept for EIP-161 parity with other clients.
-            .staticcall => try st.addBalance(msg.target, 0),
+            // A zero-value touch, kept for EIP-161 parity with other clients. It
+            // only matters for an empty (or absent) account: a touched non-empty
+            // account is never deleted (it can only become empty through a
+            // balance change, which touches it again).
+            .staticcall => if (st.get(msg.target)) |a| {
+                if (a.isEmpty()) try st.addBalance(msg.target, 0);
+            } else try st.addBalance(msg.target, 0),
             .callcode, .delegatecall => {},
         }
 
@@ -1076,7 +1084,8 @@ const Frame = struct {
         const new = f.pop();
         var cost: u64 = if (try st.warmSlot(self, key)) 0 else 2100;
         const current = st.sload(self, key);
-        const original = st.originalValue(self, key);
+        // = st.originalValue(self, key), without its second sload.
+        const original = st.original.get(.{ .addr = self, .key = key }) orelse current;
         if (current == new) {
             cost += 100;
         } else if (original == current) {
