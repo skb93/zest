@@ -101,8 +101,9 @@ const Halt = error{
 const Bufs = struct {
     stack: [1024]u256,
     mem: std.ArrayList(u8) = .empty,
-    ret: std.ArrayList(u8) = .empty,
     jumpdests: std.ArrayList(u64) = .empty,
+    /// Padded copy of code without a hash (initcode); see `code_pad`.
+    code: std.ArrayList(u8) = .empty,
 };
 
 pub const Evm = struct {
@@ -120,8 +121,8 @@ pub const Evm = struct {
     pub fn deinit(evm: *Evm) void {
         for (evm.bufs.items) |b| {
             b.mem.deinit(evm.gpa);
-            b.ret.deinit(evm.gpa);
             b.jumpdests.deinit(evm.gpa);
+            b.code.deinit(evm.gpa);
             evm.gpa.destroy(b);
         }
         evm.bufs.deinit(evm.gpa);
@@ -250,22 +251,28 @@ pub const Evm = struct {
     fn execute(evm: *Evm, msg: *const Message) Internal!Result {
         const b = try evm.bufsAt(msg.depth);
         b.mem.clearRetainingCapacity();
-        b.ret.clearRetainingCapacity();
-        const jd: []const u64 = if (msg.code_hash) |h| try jumpdest_cache.get(h, msg.code) else blk: {
+        const an: Analysis = if (msg.code_hash) |h| try jumpdest_cache.get(h, msg.code) else blk: {
             try analyzeJumpdests(evm.gpa, msg.code, &b.jumpdests);
-            break :blk b.jumpdests.items;
+            try padCode(evm.gpa, msg.code, &b.code);
+            break :blk .{ .jumpdests = b.jumpdests.items, .code = b.code.items.ptr };
         };
         var f: Frame = .{
             .evm = evm,
             .msg = msg,
             .code = msg.code,
-            .jumpdests = jd,
+            .padded = an.code,
+            .jumpdests = an.jumpdests,
             .stack = &b.stack,
             .mem = &b.mem,
-            .ret = &b.ret,
             .gas = msg.gas,
         };
-        return f.run() catch |e| switch (e) {
+        // One copy of `run` per fork, so the opcode table is a constant
+        // address (one register fewer in the dispatch loop), and never
+        // inlined here (more live values make LLVM spill `gas`/`sp`/`ip`).
+        const res = switch (evm.block.fork) {
+            inline else => |fork| @call(.never_inline, Frame.run, .{ &f, fork }),
+        };
+        return res catch |e| switch (e) {
             error.OutOfMemory, error.NotImplemented => |ie| return ie,
             else => return .{ .status = .failure, .gas_left = 0 },
         };
@@ -321,27 +328,43 @@ fn accountCode(st: *State, addr: Address) CodeRef {
     return .{ .code = c, .hash = a.code_hash };
 }
 
-/// Jumpdest bitmaps keyed by code hash, shared by every `Evm` on the thread
+/// Zero bytes after the end of the code in a `padded` copy: enough for a
+/// PUSH32 in the last byte plus the STOP it falls through to, so `run` needs
+/// no end-of-code checks (an implicit STOP is a real 0x00 byte).
+pub const code_pad = 33;
+
+/// What `run` needs from a code analysis: the JUMPDEST bitmap and the code
+/// followed by `code_pad` zero bytes.
+const Analysis = struct { jumpdests: []const u64, code: [*]const u8 };
+
+/// Code analyses keyed by code hash, shared by every `Evm` on the thread
 /// (content-addressed, so valid across transactions, blocks and states).
 /// Owned by the process-wide `smp_allocator`, independent of any `Evm`'s
-/// allocator. Bitmaps are borrowed by live frames, so the cache is only
+/// allocator. Analyses are borrowed by live frames, so the cache is only
 /// trimmed (dropped wholesale past `limit_bytes`) from `Evm.deinit`, when no
 /// frame of that transaction runs any more.
 const JumpdestCache = struct {
-    map: std.AutoHashMapUnmanaged(Hash, []u64) = .empty,
+    map: std.AutoHashMapUnmanaged(Hash, Entry) = .empty,
     bytes: usize = 0,
     const limit_bytes = 64 << 20;
     const gpa = std.heap.smp_allocator;
+    /// One allocation: bitmap words, then the padded code.
+    const Entry = struct { an: Analysis, words: []u64 };
 
-    fn get(c: *JumpdestCache, hash: Hash, code: []const u8) Allocator.Error![]const u64 {
-        if (c.map.get(hash)) |bm| return bm;
+    fn get(c: *JumpdestCache, hash: Hash, code: []const u8) Allocator.Error!Analysis {
+        if (c.map.get(hash)) |e| return e.an;
         const n = (code.len + 63) / 64;
         try c.map.ensureUnusedCapacity(gpa, 1);
-        const bm = try gpa.alloc(u64, n);
+        const w = try gpa.alloc(u64, n + (code.len + code_pad + 7) / 8);
+        const bm = w[0..n];
         fillJumpdests(code, bm);
-        c.map.putAssumeCapacityNoClobber(hash, bm);
-        c.bytes += n * 8;
-        return bm;
+        const padded = std.mem.sliceAsBytes(w[n..]);
+        @memcpy(padded[0..code.len], code);
+        @memset(padded[code.len..], 0);
+        const an: Analysis = .{ .jumpdests = bm, .code = padded.ptr };
+        c.map.putAssumeCapacityNoClobber(hash, .{ .an = an, .words = w });
+        c.bytes += w.len * 8;
+        return an;
     }
 
     fn trim(c: *JumpdestCache) void {
@@ -350,7 +373,7 @@ const JumpdestCache = struct {
 
     fn clear(c: *JumpdestCache) void {
         var it = c.map.valueIterator();
-        while (it.next()) |bm| gpa.free(bm.*);
+        while (it.next()) |e| gpa.free(e.words);
         c.map.clearRetainingCapacity();
         c.bytes = 0;
     }
@@ -362,6 +385,14 @@ fn analyzeJumpdests(gpa: Allocator, code: []const u8, out: *std.ArrayList(u64)) 
     out.clearRetainingCapacity();
     try out.appendNTimes(gpa, 0, (code.len + 63) / 64);
     fillJumpdests(code, out.items);
+}
+
+/// `out` = code followed by `code_pad` zero bytes.
+fn padCode(gpa: Allocator, code: []const u8, out: *std.ArrayList(u8)) !void {
+    out.clearRetainingCapacity();
+    try out.ensureTotalCapacity(gpa, code.len + code_pad);
+    out.appendSliceAssumeCapacity(code);
+    out.appendNTimesAssumeCapacity(0, code_pad);
 }
 
 /// Set bit i of `out` (zeroed by this function) iff code[i] is a JUMPDEST
@@ -509,49 +540,97 @@ fn byteLen(v: u256) u64 {
 // Frame
 // ---------------------------------------------------------------------------
 
+const Expanded = struct { off: usize, gas: u64 };
+
+/// Charge `gas` for and perform memory expansion to cover [off, off+len).
+/// Returns `off` as usize (0 when len == 0) and the gas left.
+fn expandMem(mem: *std.ArrayList(u8), gpa: Allocator, gas: u64, off: u256, len: u256) (Halt || Allocator.Error)!Expanded {
+    if (len == 0) return .{ .off = 0, .gas = gas };
+    if (off > max_mem or len > max_mem) return error.OutOfGas;
+    const end: u64 = @as(u64, @intCast(off)) + @as(u64, @intCast(len));
+    const cur_words = mem.items.len / 32;
+    const new_words = words(end);
+    var g = gas;
+    if (new_words > cur_words) {
+        try chargeGas(&g, memCost(new_words) - memCost(cur_words));
+        try mem.appendNTimes(gpa, 0, (new_words - cur_words) * 32);
+    }
+    return .{ .off = @intCast(off), .gas = g };
+}
+
+// Stack and gas primitives. `run` applies them to locals (inlined, so the
+// counters stay in registers); the out-of-line ops (`opCall`, `sstore`, ...)
+// see them through `Frame.sp` / `Frame.gas`, which `run` syncs around them.
+inline fn chargeGas(gas: *u64, n: u64) Halt!void {
+    if (gas.* < n) return error.OutOfGas;
+    gas.* -= n;
+}
+
+inline fn sPop(stack: *[1024]u256, sp: *usize) u256 {
+    sp.* -= 1;
+    return stack[sp.*];
+}
+
+inline fn sPush(stack: *[1024]u256, sp: *usize, v: u256) void {
+    stack[sp.*] = v;
+    sp.* += 1;
+}
+
+inline fn sTop(stack: *[1024]u256, sp: usize) *u256 {
+    return &stack[sp - 1];
+}
+
 const Frame = struct {
     evm: *Evm,
     msg: *const Message,
     code: []const u8,
+    /// `code` followed by `code_pad` zero bytes.
+    padded: [*]const u8,
     jumpdests: []const u64,
     stack: *[1024]u256,
+    /// Valid only across the out-of-line ops; `run` keeps its own copy.
     sp: usize = 0,
     mem: *std.ArrayList(u8),
-    ret: *std.ArrayList(u8),
+    /// Return data of the last call or create: the child's output, borrowed
+    /// (it lives in the child depth's memory buffer or `Evm.pre_out`, which
+    /// only another call from this frame can reuse, and that call replaces
+    /// `ret` first).
+    ret: []const u8 = "",
+    /// Valid only across the out-of-line ops; `run` keeps its own copy.
     gas: u64,
 
     inline fn useGas(f: *Frame, n: u64) Halt!void {
-        if (f.gas < n) return error.OutOfGas;
-        f.gas -= n;
+        return chargeGas(&f.gas, n);
     }
 
     inline fn pop(f: *Frame) u256 {
-        f.sp -= 1;
-        return f.stack[f.sp];
+        return sPop(f.stack, &f.sp);
     }
 
     inline fn push(f: *Frame, v: u256) void {
-        f.stack[f.sp] = v;
-        f.sp += 1;
+        sPush(f.stack, &f.sp, v);
     }
 
-    inline fn top(f: *Frame) *u256 {
-        return &f.stack[f.sp - 1];
-    }
-
-    /// Charge for and perform memory expansion to cover [off, off+len).
-    /// Returns `off` as usize (0 when len == 0).
+    /// Charge for (on `f.gas`) and perform memory expansion to cover
+    /// [off, off+len). Returns `off` as usize (0 when len == 0).
     fn expand(f: *Frame, off: u256, len: u256) (Halt || Allocator.Error)!usize {
-        if (len == 0) return 0;
-        if (off > max_mem or len > max_mem) return error.OutOfGas;
-        const end: u64 = @as(u64, @intCast(off)) + @as(u64, @intCast(len));
-        const cur_words = f.mem.items.len / 32;
-        const new_words = words(end);
-        if (new_words > cur_words) {
-            try f.useGas(memCost(new_words) - memCost(cur_words));
-            try f.mem.appendNTimes(f.evm.gpa, 0, (new_words - cur_words) * 32);
-        }
-        return @intCast(off);
+        return f.expandG(&f.gas, off, len);
+    }
+
+    /// `expand` charging `gas.*` instead of `f.gas`.
+    inline fn expandG(f: *Frame, gas: *u64, off: u256, len: u256) (Halt || Allocator.Error)!usize {
+        const r = try expandMem(f.mem, f.evm.gpa, gas.*, off, len);
+        gas.* = r.gas;
+        return r.off;
+    }
+
+    /// `expandG(gas, off, n)` for a fixed-size access, with the
+    /// already-in-bounds case inlined (memory is always a whole number of
+    /// words, so an access ending within it never expands).
+    inline fn memAtG(f: *Frame, gas: *u64, off: u256, comptime n: usize) (Halt || Allocator.Error)!usize {
+        const len = f.mem.items.len;
+        if (off <= len -% n and len >= n) return @intCast(off);
+        return f.expandG(gas, off, n);
     }
 
     fn isJumpdest(f: *Frame, dest: u256) bool {
@@ -567,84 +646,91 @@ const Frame = struct {
 
     const RunError = Halt || Internal;
 
-    fn run(f: *Frame) RunError!Result {
+    fn run(f: *Frame, comptime fork: Fork) RunError!Result {
         const evm = f.evm;
         const st = evm.state;
         const msg = f.msg;
         const code = f.code;
         const self = msg.target;
-        const ops = opTable(evm.block.fork);
-        var pc: usize = 0;
+        const ops = comptime opTable(fork);
+        const stack = f.stack;
+        var sp: usize = 0;
+        var gas: u64 = f.gas;
+        // Instruction pointer into the padded code: running off the end
+        // reads the padding's 0x00 (STOP), and PUSH data never needs a bounds
+        // check (at most 32 bytes past the last opcode byte, plus that STOP).
+        const code0 = f.padded;
+        var ip = code0;
 
         while (true) {
-            const op: u8 = if (pc < code.len) code[pc] else 0x00;
+            const op: u8 = ip[0];
             const info = ops[op];
-            if (!info.stackOk(f.sp)) return error.StackUnderflow;
-            try f.useGas(info.gas);
+            if (!info.stackOk(sp)) return error.StackUnderflow;
+            try chargeGas(&gas, info.gas);
 
             switch (op) {
-                0x00 => return .{ .status = .success, .gas_left = f.gas },
+                0x00 => return .{ .status = .success, .gas_left = gas },
                 0x01 => {
-                    const a = f.pop();
-                    f.top().* +%= a;
+                    const a = sPop(stack, &sp);
+                    sTop(stack, sp).* +%= a;
                 },
                 0x02 => {
-                    const a = f.pop();
-                    f.top().* *%= a;
+                    const a = sPop(stack, &sp);
+                    sTop(stack, sp).* *%= a;
                 },
                 0x03 => {
-                    const a = f.pop();
-                    const b = f.top();
+                    const a = sPop(stack, &sp);
+                    const b = sTop(stack, sp);
                     b.* = a -% b.*;
                 },
                 // Wide division goes through `bigint`: LLVM lowers >128-bit
                 // division to a bit-serial loop (512 iterations for MULMOD).
                 0x04 => {
-                    const a = f.pop();
-                    const b = f.top();
+                    const a = sPop(stack, &sp);
+                    const b = sTop(stack, sp);
                     b.* = bigint.div(a, b.*);
                 },
                 0x05 => {
-                    const a = f.pop();
-                    const b = f.top();
+                    const a = sPop(stack, &sp);
+                    const b = sTop(stack, sp);
                     b.* = bigint.sdiv(a, b.*);
                 },
                 0x06 => {
-                    const a = f.pop();
-                    const b = f.top();
+                    const a = sPop(stack, &sp);
+                    const b = sTop(stack, sp);
                     b.* = bigint.mod(a, b.*);
                 },
                 0x07 => {
-                    const a = f.pop();
-                    const b = f.top();
+                    const a = sPop(stack, &sp);
+                    const b = sTop(stack, sp);
                     b.* = bigint.smod(a, b.*);
                 },
                 0x08 => {
-                    const a = f.pop();
-                    const b = f.pop();
-                    const n = f.top();
+                    const a = sPop(stack, &sp);
+                    const b = sPop(stack, &sp);
+                    const n = sTop(stack, sp);
                     n.* = bigint.addmod(a, b, n.*);
                 },
                 0x09 => {
-                    const a = f.pop();
-                    const b = f.pop();
-                    const n = f.top();
+                    const a = sPop(stack, &sp);
+                    const b = sPop(stack, &sp);
+                    const n = sTop(stack, sp);
                     n.* = bigint.mulmod(a, b, n.*);
                 },
                 0x0a => {
-                    var base = f.pop();
-                    var e = f.top().*;
-                    try f.useGas(50 * byteLen(e));
+                    var base = sPop(stack, &sp);
+                    var e = sTop(stack, sp).*;
+                    try chargeGas(&gas, 50 * byteLen(e));
                     var r: u256 = 1;
                     while (e != 0) : (e >>= 1) {
                         if (e & 1 == 1) r *%= base;
                         base *%= base;
                     }
-                    f.top().* = r;
+                    sTop(stack, sp).* = r;
                 },
                 0x0b => {
-                    const b = f.pop();
-                    const x = f.top();
+                    const b = sPop(stack, &sp);
+                    const x = sTop(stack, sp);
                     if (b < 31) {
                         const bit: u8 = @intCast(b * 8 + 7);
                         const mask = (@as(u256, 1) << bit) - 1;
@@ -652,283 +738,306 @@ const Frame = struct {
                     }
                 },
                 0x10 => {
-                    const a = f.pop();
-                    const b = f.top();
+                    const a = sPop(stack, &sp);
+                    const b = sTop(stack, sp);
                     b.* = @intFromBool(a < b.*);
                 },
                 0x11 => {
-                    const a = f.pop();
-                    const b = f.top();
+                    const a = sPop(stack, &sp);
+                    const b = sTop(stack, sp);
                     b.* = @intFromBool(a > b.*);
                 },
                 0x12 => {
-                    const a: i256 = @bitCast(f.pop());
-                    const b = f.top();
+                    const a: i256 = @bitCast(sPop(stack, &sp));
+                    const b = sTop(stack, sp);
                     b.* = @intFromBool(a < @as(i256, @bitCast(b.*)));
                 },
                 0x13 => {
-                    const a: i256 = @bitCast(f.pop());
-                    const b = f.top();
+                    const a: i256 = @bitCast(sPop(stack, &sp));
+                    const b = sTop(stack, sp);
                     b.* = @intFromBool(a > @as(i256, @bitCast(b.*)));
                 },
                 0x14 => {
-                    const a = f.pop();
-                    const b = f.top();
+                    const a = sPop(stack, &sp);
+                    const b = sTop(stack, sp);
                     b.* = @intFromBool(a == b.*);
                 },
-                0x15 => f.top().* = @intFromBool(f.top().* == 0),
+                0x15 => sTop(stack, sp).* = @intFromBool(sTop(stack, sp).* == 0),
                 0x16 => {
-                    const a = f.pop();
-                    f.top().* &= a;
+                    const a = sPop(stack, &sp);
+                    sTop(stack, sp).* &= a;
                 },
                 0x17 => {
-                    const a = f.pop();
-                    f.top().* |= a;
+                    const a = sPop(stack, &sp);
+                    sTop(stack, sp).* |= a;
                 },
                 0x18 => {
-                    const a = f.pop();
-                    f.top().* ^= a;
+                    const a = sPop(stack, &sp);
+                    sTop(stack, sp).* ^= a;
                 },
-                0x19 => f.top().* = ~f.top().*,
+                0x19 => sTop(stack, sp).* = ~sTop(stack, sp).*,
                 0x1a => {
-                    const i = f.pop();
-                    const x = f.top();
+                    const i = sPop(stack, &sp);
+                    const x = sTop(stack, sp);
                     x.* = if (i >= 32) 0 else (x.* >> @intCast(248 - i * 8)) & 0xff;
                 },
                 0x1b => {
-                    const s = f.pop();
-                    const x = f.top();
+                    const s = sPop(stack, &sp);
+                    const x = sTop(stack, sp);
                     x.* = if (s >= 256) 0 else x.* << @intCast(s);
                 },
                 0x1c => {
-                    const s = f.pop();
-                    const x = f.top();
+                    const s = sPop(stack, &sp);
+                    const x = sTop(stack, sp);
                     x.* = if (s >= 256) 0 else x.* >> @intCast(s);
                 },
                 0x1d => {
-                    const s = f.pop();
-                    const x = f.top();
+                    const s = sPop(stack, &sp);
+                    const x = sTop(stack, sp);
                     const xi: i256 = @bitCast(x.*);
                     x.* = if (s >= 256) (if (xi < 0) std.math.maxInt(u256) else 0) else @bitCast(xi >> @intCast(s));
                 },
-                0x1e => f.top().* = @clz(f.top().*),
+                0x1e => sTop(stack, sp).* = @clz(sTop(stack, sp).*),
                 0x20 => {
-                    const off = f.pop();
-                    const len = f.top().*;
-                    const o = try f.expand(off, len);
+                    const off = sPop(stack, &sp);
+                    const len = sTop(stack, sp).*;
+                    const o = try f.expandG(&gas, off, len);
                     const l: usize = @intCast(len);
-                    try f.useGas(6 * words(l));
-                    f.top().* = P.u256FromBytes(&P.keccak(f.mem.items[o..][0..l]));
+                    try chargeGas(&gas, 6 * words(l));
+                    sTop(stack, sp).* = P.u256FromBytes(&P.keccak(f.mem.items[o..][0..l]));
                 },
-                0x30 => f.push(P.addressToU256(self)),
+                0x30 => sPush(stack, &sp, P.addressToU256(self)),
                 0x31 => {
-                    const a = P.u256ToAddress(f.top().*);
-                    try f.useGas(try f.accessCost(a));
-                    f.top().* = st.balance(a);
+                    const a = P.u256ToAddress(sTop(stack, sp).*);
+                    try chargeGas(&gas, try f.accessCost(a));
+                    sTop(stack, sp).* = st.balance(a);
                 },
-                0x32 => f.push(P.addressToU256(evm.tx.origin)),
-                0x33 => f.push(P.addressToU256(msg.caller)),
-                0x34 => f.push(msg.value),
+                0x32 => sPush(stack, &sp, P.addressToU256(evm.tx.origin)),
+                0x33 => sPush(stack, &sp, P.addressToU256(msg.caller)),
+                0x34 => sPush(stack, &sp, msg.value),
                 0x35 => {
-                    const off = f.top().*;
+                    const off = sTop(stack, sp).*;
                     var buf: [32]u8 = @splat(0);
                     copyPadded(&buf, msg.input, off);
-                    f.top().* = P.u256FromBytes(&buf);
+                    sTop(stack, sp).* = P.u256FromBytes(&buf);
                 },
-                0x36 => f.push(msg.input.len),
+                0x36 => sPush(stack, &sp, msg.input.len),
                 0x37, 0x39, 0x3e => {
-                    const dst = f.pop();
-                    const src = f.pop();
-                    const len = f.pop();
+                    const dst = sPop(stack, &sp);
+                    const src = sPop(stack, &sp);
+                    const len = sPop(stack, &sp);
                     if (op == 0x3e) {
-                        if (src > f.ret.items.len or len > f.ret.items.len - src) return error.ReturnDataOutOfBounds;
+                        if (src > f.ret.len or len > f.ret.len - src) return error.ReturnDataOutOfBounds;
                     }
-                    const d = try f.expand(dst, len);
+                    const d = try f.expandG(&gas, dst, len);
                     const l: usize = @intCast(len);
-                    try f.useGas(3 * words(l));
+                    try chargeGas(&gas, 3 * words(l));
                     const source = switch (op) {
                         0x37 => msg.input,
                         0x39 => code,
-                        else => f.ret.items,
+                        else => f.ret,
                     };
                     if (l > 0) copyPadded(f.mem.items[d..][0..l], source, src);
                 },
-                0x38 => f.push(code.len),
-                0x3a => f.push(evm.tx.gas_price),
+                0x38 => sPush(stack, &sp, code.len),
+                0x3a => sPush(stack, &sp, evm.tx.gas_price),
                 0x3b => {
-                    const a = P.u256ToAddress(f.top().*);
-                    try f.useGas(try f.accessCost(a));
-                    f.top().* = st.code(a).len;
+                    const a = P.u256ToAddress(sTop(stack, sp).*);
+                    try chargeGas(&gas, try f.accessCost(a));
+                    sTop(stack, sp).* = st.code(a).len;
                 },
                 0x3c => {
-                    const a = P.u256ToAddress(f.pop());
-                    const dst = f.pop();
-                    const src = f.pop();
-                    const len = f.pop();
-                    try f.useGas(try f.accessCost(a));
-                    const d = try f.expand(dst, len);
+                    const a = P.u256ToAddress(sPop(stack, &sp));
+                    const dst = sPop(stack, &sp);
+                    const src = sPop(stack, &sp);
+                    const len = sPop(stack, &sp);
+                    try chargeGas(&gas, try f.accessCost(a));
+                    const d = try f.expandG(&gas, dst, len);
                     const l: usize = @intCast(len);
-                    try f.useGas(3 * words(l));
+                    try chargeGas(&gas, 3 * words(l));
                     if (l > 0) copyPadded(f.mem.items[d..][0..l], st.code(a), src);
                 },
-                0x3d => f.push(f.ret.items.len),
+                0x3d => sPush(stack, &sp, f.ret.len),
                 0x3f => {
-                    const a = P.u256ToAddress(f.top().*);
-                    try f.useGas(try f.accessCost(a));
-                    f.top().* = P.u256FromBytes(&st.codeHash(a));
+                    const a = P.u256ToAddress(sTop(stack, sp).*);
+                    try chargeGas(&gas, try f.accessCost(a));
+                    sTop(stack, sp).* = P.u256FromBytes(&st.codeHash(a));
                 },
                 0x40 => {
-                    const n = f.top().*;
+                    const n = sTop(stack, sp).*;
                     const cur = evm.block.number;
                     if (n >= cur or cur - n > 256) {
-                        f.top().* = 0;
+                        sTop(stack, sp).* = 0;
                     } else if (evm.block.block_hashes) |hs| {
                         const base = evm.block.block_hashes_base;
-                        f.top().* = if (n >= base and n - base < hs.len) P.u256FromBytes(&hs[@intCast(n - base)]) else 0;
+                        sTop(stack, sp).* = if (n >= base and n - base < hs.len) P.u256FromBytes(&hs[@intCast(n - base)]) else 0;
                     } else {
                         // State tests define BLOCKHASH(n) = keccak256(decimal(n)).
                         var nb: [24]u8 = undefined;
                         const s = std.fmt.bufPrint(&nb, "{d}", .{@as(u64, @intCast(n))}) catch unreachable;
-                        f.top().* = P.u256FromBytes(&P.keccak(s));
+                        sTop(stack, sp).* = P.u256FromBytes(&P.keccak(s));
                     }
                 },
-                0x41 => f.push(P.addressToU256(evm.block.coinbase)),
-                0x42 => f.push(evm.block.timestamp),
-                0x43 => f.push(evm.block.number),
-                0x44 => f.push(P.u256FromBytes(&evm.block.prevrandao)),
-                0x45 => f.push(evm.block.gas_limit),
-                0x46 => f.push(evm.block.chain_id),
-                0x47 => f.push(st.balance(self)),
-                0x48 => f.push(evm.block.base_fee),
+                0x41 => sPush(stack, &sp, P.addressToU256(evm.block.coinbase)),
+                0x42 => sPush(stack, &sp, evm.block.timestamp),
+                0x43 => sPush(stack, &sp, evm.block.number),
+                0x44 => sPush(stack, &sp, P.u256FromBytes(&evm.block.prevrandao)),
+                0x45 => sPush(stack, &sp, evm.block.gas_limit),
+                0x46 => sPush(stack, &sp, evm.block.chain_id),
+                0x47 => sPush(stack, &sp, st.balance(self)),
+                0x48 => sPush(stack, &sp, evm.block.base_fee),
                 0x49 => {
-                    const i = f.top().*;
+                    const i = sTop(stack, sp).*;
                     const hs = evm.tx.blob_hashes;
-                    f.top().* = if (i < hs.len) P.u256FromBytes(&hs[@intCast(i)]) else 0;
+                    sTop(stack, sp).* = if (i < hs.len) P.u256FromBytes(&hs[@intCast(i)]) else 0;
                 },
-                0x4a => f.push(evm.block.blob_base_fee),
-                0x50 => _ = f.pop(),
+                0x4a => sPush(stack, &sp, evm.block.blob_base_fee),
+                0x50 => _ = sPop(stack, &sp),
                 0x51 => {
-                    const o = try f.expand(f.top().*, 32);
-                    f.top().* = P.u256FromBytes(f.mem.items[o..][0..32]);
+                    const o = try f.memAtG(&gas, sTop(stack, sp).*, 32);
+                    sTop(stack, sp).* = P.u256FromBytes(f.mem.items[o..][0..32]);
                 },
                 0x52 => {
-                    const off = f.pop();
-                    const v = f.pop();
-                    const o = try f.expand(off, 32);
+                    const off = sPop(stack, &sp);
+                    const v = sPop(stack, &sp);
+                    const o = try f.memAtG(&gas, off, 32);
                     f.mem.items[o..][0..32].* = P.u256ToBytes(v);
                 },
                 0x53 => {
-                    const off = f.pop();
-                    const v = f.pop();
-                    const o = try f.expand(off, 1);
+                    const off = sPop(stack, &sp);
+                    const v = sPop(stack, &sp);
+                    const o = try f.memAtG(&gas, off, 1);
                     f.mem.items[o] = @truncate(v);
                 },
                 0x54 => {
-                    const key = f.top().*;
-                    try f.useGas(if (try st.warmSlot(self, key)) 100 else 2100);
-                    f.top().* = st.sload(self, key);
+                    const key = sTop(stack, sp).*;
+                    try chargeGas(&gas, if (try st.warmSlot(self, key)) 100 else 2100);
+                    sTop(stack, sp).* = st.sload(self, key);
                 },
-                0x55 => try f.sstore(),
+                0x55 => {
+                    f.sp = sp;
+                    f.gas = gas;
+                    try f.sstore();
+                    sp = f.sp;
+                    gas = f.gas;
+                },
                 0x56 => {
-                    const dest = f.pop();
+                    const dest = sPop(stack, &sp);
                     if (!f.isJumpdest(dest)) return error.InvalidJump;
-                    pc = @intCast(dest);
+                    ip = code0 + @as(usize, @intCast(dest));
                     continue;
                 },
                 0x57 => {
-                    const dest = f.pop();
-                    const cond = f.pop();
+                    const dest = sPop(stack, &sp);
+                    const cond = sPop(stack, &sp);
                     if (cond != 0) {
                         if (!f.isJumpdest(dest)) return error.InvalidJump;
-                        pc = @intCast(dest);
+                        ip = code0 + @as(usize, @intCast(dest));
                         continue;
                     }
                 },
-                0x58 => f.push(pc),
-                0x59 => f.push(f.mem.items.len),
-                0x5a => f.push(f.gas),
+                0x58 => sPush(stack, &sp, @intFromPtr(ip) - @intFromPtr(code0)),
+                0x59 => sPush(stack, &sp, f.mem.items.len),
+                0x5a => sPush(stack, &sp, gas),
                 0x5b => {},
-                0x5c => f.top().* = st.tload(self, f.top().*),
+                0x5c => sTop(stack, sp).* = st.tload(self, sTop(stack, sp).*),
                 0x5d => {
                     if (msg.is_static) return error.StaticViolation;
-                    const key = f.pop();
-                    const v = f.pop();
+                    const key = sPop(stack, &sp);
+                    const v = sPop(stack, &sp);
                     try st.tstore(self, key, v);
                 },
                 0x5e => {
-                    const dst = f.pop();
-                    const src = f.pop();
-                    const len = f.pop();
+                    const dst = sPop(stack, &sp);
+                    const src = sPop(stack, &sp);
+                    const len = sPop(stack, &sp);
                     if (len != 0) {
                         const hi = if (dst > src) dst else src;
-                        _ = try f.expand(hi, len);
+                        _ = try f.expandG(&gas, hi, len);
                         const l: usize = @intCast(len);
-                        try f.useGas(3 * words(l));
+                        try chargeGas(&gas, 3 * words(l));
                         const d: usize = @intCast(dst);
                         const s: usize = @intCast(src);
                         const m = f.mem.items;
                         if (d < s) std.mem.copyForwards(u8, m[d..][0..l], m[s..][0..l]) else std.mem.copyBackwards(u8, m[d..][0..l], m[s..][0..l]);
                     }
                 },
-                0x5f => f.push(0),
+                0x5f => sPush(stack, &sp, 0),
                 inline 0x60...0x7f => |o| {
                     const n: usize = o - 0x5f;
-                    const start = pc + 1;
-                    if (start + n <= code.len) {
-                        f.push(std.mem.readInt(@Int(.unsigned, n * 8), code[start..][0..n], .big));
-                    } else {
-                        // Truncated at the end of the code: missing bytes are zero.
-                        var buf: [32]u8 = @splat(0);
-                        if (start < code.len) {
-                            const avail = code.len - start;
-                            @memcpy(buf[32 - n ..][0..avail], code[start..][0..avail]);
-                        }
-                        f.push(P.u256FromBytes(&buf));
-                    }
-                    pc += n;
+                    sPush(stack, &sp, std.mem.readInt(@Int(.unsigned, n * 8), ip[1..][0..n], .big));
+                    ip += n;
                 },
                 inline 0x80...0x8f => |o| {
                     const n: usize = o - 0x7f;
-                    f.push(f.stack[f.sp - n]);
+                    sPush(stack, &sp, stack[sp - n]);
                 },
                 inline 0x90...0x9f => |o| {
                     const n: usize = o - 0x8f;
-                    std.mem.swap(u256, &f.stack[f.sp - 1], &f.stack[f.sp - 1 - n]);
+                    // Not std.mem.swap: LLVM keeps that out of line here.
+                    const t = stack[sp - 1];
+                    stack[sp - 1] = stack[sp - 1 - n];
+                    stack[sp - 1 - n] = t;
                 },
                 0xa0...0xa4 => {
-                    if (msg.is_static) return error.StaticViolation;
-                    const ntopics: usize = op - 0xa0;
-                    const off = f.pop();
-                    const len = f.pop();
-                    var topics: [4]Hash = undefined;
-                    for (0..ntopics) |i| topics[i] = P.u256ToBytes(f.pop());
-                    const o = try f.expand(off, len);
-                    const l: usize = @intCast(len);
-                    try f.useGas(375 * @as(u64, ntopics) + 8 * @as(u64, l));
-                    try st.addLog(self, topics[0..ntopics], f.mem.items[o..][0..l]);
+                    f.sp = sp;
+                    f.gas = gas;
+                    try f.opLog(op - 0xa0);
+                    sp = f.sp;
+                    gas = f.gas;
                 },
-                0xf0, 0xf5 => try f.opCreate(op == 0xf5),
-                0xf1 => try f.opCall(.call),
-                0xf2 => try f.opCall(.callcode),
-                0xf4 => try f.opCall(.delegatecall),
-                0xfa => try f.opCall(.staticcall),
+                0xf0, 0xf5 => {
+                    f.sp = sp;
+                    f.gas = gas;
+                    try f.opCreate(op == 0xf5);
+                    sp = f.sp;
+                    gas = f.gas;
+                },
+                0xf1 => {
+                    f.sp = sp;
+                    f.gas = gas;
+                    try f.opCall(.call);
+                    sp = f.sp;
+                    gas = f.gas;
+                },
+                0xf2 => {
+                    f.sp = sp;
+                    f.gas = gas;
+                    try f.opCall(.callcode);
+                    sp = f.sp;
+                    gas = f.gas;
+                },
+                0xf4 => {
+                    f.sp = sp;
+                    f.gas = gas;
+                    try f.opCall(.delegatecall);
+                    sp = f.sp;
+                    gas = f.gas;
+                },
+                0xfa => {
+                    f.sp = sp;
+                    f.gas = gas;
+                    try f.opCall(.staticcall);
+                    sp = f.sp;
+                    gas = f.gas;
+                },
                 0xf3, 0xfd => {
-                    const off = f.pop();
-                    const len = f.pop();
-                    const o = try f.expand(off, len);
+                    const off = sPop(stack, &sp);
+                    const len = sPop(stack, &sp);
+                    const o = try f.expandG(&gas, off, len);
                     const l: usize = @intCast(len);
                     return .{
                         .status = if (op == 0xf3) .success else .revert,
-                        .gas_left = f.gas,
+                        .gas_left = gas,
                         .output = f.mem.items[o..][0..l],
                     };
                 },
                 0xff => {
                     if (msg.is_static) return error.StaticViolation;
-                    const ben = P.u256ToAddress(f.pop());
-                    if (!(try st.warmAddress(ben))) try f.useGas(2600);
+                    const ben = P.u256ToAddress(sPop(stack, &sp));
+                    if (!(try st.warmAddress(ben))) try chargeGas(&gas, 2600);
                     const bal = st.balance(self);
-                    if (bal != 0 and st.isDead(ben)) try f.useGas(25000);
+                    if (bal != 0 and st.isDead(ben)) try chargeGas(&gas, 25000);
                     try st.subBalance(self, bal);
                     try st.addBalance(ben, bal);
                     // EIP-6780: only accounts created in this tx are destroyed.
@@ -937,12 +1046,24 @@ const Frame = struct {
                         // Balance sent to self is burned.
                         if (std.mem.eql(u8, &ben, &self)) try st.subBalance(self, st.balance(self));
                     }
-                    return .{ .status = .success, .gas_left = f.gas };
+                    return .{ .status = .success, .gas_left = gas };
                 },
                 else => return error.InvalidOpcode,
             }
-            pc += 1;
+            ip += 1;
         }
+    }
+
+    fn opLog(f: *Frame, ntopics: usize) RunError!void {
+        if (f.msg.is_static) return error.StaticViolation;
+        const off = f.pop();
+        const len = f.pop();
+        var topics: [4]Hash = undefined;
+        for (0..ntopics) |i| topics[i] = P.u256ToBytes(f.pop());
+        const o = try f.expand(off, len);
+        const l: usize = @intCast(len);
+        try f.useGas(375 * @as(u64, ntopics) + 8 * @as(u64, l));
+        try f.evm.state.addLog(f.msg.target, topics[0..ntopics], f.mem.items[o..][0..l]);
     }
 
     fn sstore(f: *Frame) RunError!void {
@@ -992,7 +1113,7 @@ const Frame = struct {
         const o = try f.expand(off, len);
         const l: usize = @intCast(len);
         try f.useGas((if (is_create2) @as(u64, 8) else 2) * words(l));
-        f.ret.clearRetainingCapacity();
+        f.ret = "";
 
         const child_gas = f.gas - f.gas / 64;
         if (f.msg.depth + 1 > max_depth or st.balance(f.msg.target) < value or st.nonce(f.msg.target) == std.math.maxInt(u64)) {
@@ -1002,7 +1123,7 @@ const Frame = struct {
         f.gas -= child_gas;
         const r = try evm.create(f.msg.target, value, f.mem.items[o..][0..l], child_gas, f.msg.depth + 1, salt);
         f.gas += r.gas_left;
-        if (r.status == .revert) try f.ret.appendSlice(evm.gpa, r.output);
+        if (r.status == .revert) f.ret = r.output;
         f.push(if (r.status == .success) P.addressToU256(r.created) else 0);
     }
 
@@ -1041,7 +1162,7 @@ const Frame = struct {
         f.gas -= child_gas;
         if (value != 0) child_gas += 2300;
 
-        f.ret.clearRetainingCapacity();
+        f.ret = "";
         if (f.msg.depth + 1 > max_depth or (value != 0 and st.balance(self) < value)) {
             f.gas += child_gas;
             f.push(0);
@@ -1064,7 +1185,7 @@ const Frame = struct {
         };
         const r = try evm.call(msg);
         f.gas += r.gas_left;
-        try f.ret.appendSlice(evm.gpa, r.output);
+        f.ret = r.output;
         const n = @min(@as(usize, @intCast(out_len)), r.output.len);
         if (n > 0) @memcpy(f.mem.items[o..][0..n], r.output[0..n]);
         f.push(@intFromBool(r.status == .success));
@@ -1085,4 +1206,122 @@ fn copyPadded(dst: []u8, src: []const u8, off: u256) void {
 
 test {
     _ = bigint;
+}
+
+const Expansion = union(enum) { ok: struct { off: usize, gas: u64, mem_len: usize }, err: anyerror };
+
+fn expansionVia(fast: bool, mem0: []const u8, gas0: u64, off: u256, comptime n: usize) !Expansion {
+    const gpa = std.testing.allocator;
+    var mem: std.ArrayList(u8) = .empty;
+    defer mem.deinit(gpa);
+    try mem.appendSlice(gpa, mem0);
+    var evm: Evm = .{ .gpa = gpa, .state = undefined, .block = undefined, .tx = undefined };
+    var f: Frame = .{ .evm = &evm, .msg = undefined, .code = "", .padded = undefined, .jumpdests = &.{}, .stack = undefined, .mem = &mem, .gas = 0 };
+    var gas = gas0;
+    const o = (if (fast) f.memAtG(&gas, off, n) else f.expandG(&gas, off, n)) catch |e| return .{ .err = e };
+    return .{ .ok = .{ .off = o, .gas = gas, .mem_len = mem.items.len } };
+}
+
+test "memAtG (inline in-bounds path) agrees with expandMem" {
+    var prng = std.Random.DefaultPrng.init(0x6d656d);
+    const rng = prng.random();
+    var buf: [8 * 32]u8 = @splat(0);
+    var fast_hits: usize = 0;
+    for (0..20_000) |_| {
+        const len = 32 * rng.uintAtMost(usize, 8);
+        const big = [_]u256{ max_mem - 1, max_mem, max_mem + 1, 1 << 64, (1 << 64) - 1, std.math.maxInt(u256), 1 << 255 };
+        const off: u256 = switch (rng.uintLessThan(u8, 5)) {
+            // Around the current end and word boundaries (len - 32, len - 1, len, ...).
+            0 => @as(u256, len) +% @as(u256, @bitCast(@as(i256, rng.intRangeAtMost(i8, -40, 40)))),
+            1 => 32 * @as(u256, rng.uintAtMost(u8, 9)) +% @as(u256, @bitCast(@as(i256, rng.intRangeAtMost(i8, -2, 2)))),
+            2 => rng.uintAtMost(u256, 300),
+            3 => big[rng.uintLessThan(usize, big.len)],
+            else => rng.int(u256),
+        };
+        const gas: u64 = switch (rng.uintLessThan(u8, 3)) {
+            0 => rng.uintAtMost(u64, 40),
+            // Bounded so expansions stay small (≤ ~700 KB at 1M gas).
+            1 => rng.uintAtMost(u64, 100_000),
+            else => 1_000_000,
+        };
+        inline for (.{ 1, 32 }) |n| {
+            const slow = try expansionVia(false, buf[0..len], gas, off, n);
+            const fast = try expansionVia(true, buf[0..len], gas, off, n);
+            try std.testing.expectEqualDeep(slow, fast);
+            if (slow == .ok and slow.ok.mem_len == len) fast_hits += 1;
+        }
+    }
+    try std.testing.expect(fast_hits > 5_000);
+}
+
+const TestRun = struct { status: Status, gas_used: u64, output: []const u8 };
+
+/// Run `code` as the code of a called account, analysed through the hash
+/// cache (`hashed`) or as unhashed code (initcode path). Output is copied
+/// into `out`.
+fn testRun(code: []const u8, hashed: bool, out: []u8) !TestRun {
+    const gpa = std.testing.allocator;
+    var st = State.init(gpa);
+    defer st.deinit();
+    const target: Address = @splat(0xcc);
+    _ = try st.getOrCreate(target);
+    var evm = Evm.init(gpa, &st, .{
+        .coinbase = @splat(0),
+        .number = 1,
+        .timestamp = 1,
+        .gas_limit = 30_000_000,
+        .prevrandao = @splat(0),
+        .base_fee = 0,
+        .blob_base_fee = 1,
+        .chain_id = 1,
+    }, .{ .origin = @splat(0xaa), .gas_price = 0 });
+    defer evm.deinit();
+    const gas = 100_000;
+    const r = try evm.call(.{
+        .kind = .call,
+        .caller = @splat(0xaa),
+        .target = target,
+        .code = code,
+        .code_hash = if (hashed) P.keccak(code) else null,
+        .value = 0,
+        .input = "",
+        .gas = gas,
+        .depth = 0,
+        .is_static = false,
+    });
+    @memcpy(out[0..r.output.len], r.output);
+    return .{ .status = r.status, .gas_used = gas - r.gas_left, .output = out[0..r.output.len] };
+}
+
+test "run: end of code, truncated PUSH, jumps and PC on padded code" {
+    const Case = struct { code: []const u8, status: Status, gas: u64, out: ?u256 = null };
+    const cases = [_]Case{
+        // PUSH1 42 PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN
+        .{ .code = &.{ 0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 }, .status = .success, .gas = 18, .out = 42 },
+        // Running off the end is STOP.
+        .{ .code = &.{ 0x60, 0x01 }, .status = .success, .gas = 3 },
+        // Truncated PUSH32 / PUSH2 at the end: missing bytes are zero, then STOP.
+        .{ .code = &.{ 0x7f, 0x01 }, .status = .success, .gas = 3 },
+        .{ .code = &.{0x61}, .status = .success, .gas = 3 },
+        .{ .code = &.{ 0x61, 0x01 }, .status = .success, .gas = 3 },
+        // PUSH1 3 JUMP JUMPDEST (the last byte).
+        .{ .code = &.{ 0x60, 0x03, 0x56, 0x5b }, .status = .success, .gas = 12 },
+        // PUSH1 4 JUMP JUMPDEST: destination = code length (padding) is invalid.
+        .{ .code = &.{ 0x60, 0x04, 0x56, 0x5b }, .status = .failure, .gas = 100_000 },
+        // PUSH1 4 JUMP PUSH1 0x5b: 0x5b inside PUSH data is not a JUMPDEST.
+        .{ .code = &.{ 0x60, 0x04, 0x56, 0x60, 0x5b }, .status = .failure, .gas = 100_000 },
+        // JUMPDEST PC PC ADD PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN → 1 + 2.
+        .{ .code = &.{ 0x5b, 0x58, 0x58, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 }, .status = .success, .gas = 1 + 2 + 2 + 3 + 3 + 3 + 3 + 3 + 3, .out = 3 },
+        // PUSH1 1 PUSH1 2 SWAP1 SUB (top − next = 1 − 2) PUSH1 0 MSTORE ... RETURN.
+        .{ .code = &.{ 0x60, 0x01, 0x60, 0x02, 0x90, 0x03, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 }, .status = .success, .gas = 27, .out = std.math.maxInt(u256) },
+        // MSTORE8 0xff at 31 (expands), MLOAD 0 and MSTORE 0 (in bounds) → 0xff.
+        .{ .code = &.{ 0x60, 0xff, 0x60, 0x1f, 0x53, 0x60, 0x00, 0x51, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 }, .status = .success, .gas = 30, .out = 0xff },
+    };
+    var out: [64]u8 = undefined;
+    for (cases) |c| for ([_]bool{ false, true }) |hashed| {
+        const r = try testRun(c.code, hashed, &out);
+        try std.testing.expectEqual(c.status, r.status);
+        try std.testing.expectEqual(c.gas, r.gas_used);
+        if (c.out) |v| try std.testing.expectEqual(v, P.u256FromBytes(r.output[0..32]));
+    };
 }

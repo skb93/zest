@@ -21,6 +21,41 @@ inline fn fromLimbs(l: [4]u64) u256 {
     return @bitCast(l);
 }
 
+const QR = struct { q: u64, r: u64 };
+
+/// (hi·2^64 + lo) divided by d, for hi < d (so the quotient fits in 64
+/// bits). One `div` instruction on x86-64; a u128 division (a compiler_rt
+/// call: LLVM cannot prove the quotient fits) elsewhere.
+inline fn div128(hi: u64, lo: u64, d: u64) QR {
+    std.debug.assert(hi < d);
+    if (builtin.cpu.arch == .x86_64 and !@inComptime()) {
+        var q: u64 = undefined;
+        var r: u64 = undefined;
+        asm ("divq %[d]"
+            : [q] "={rax}" (q),
+              [r] "={rdx}" (r),
+            : [d] "r" (d),
+              [lo] "{rax}" (lo),
+              [hi] "{rdx}" (hi),
+            : .{ .cc = true });
+        return .{ .q = q, .r = r };
+    }
+    const n = (@as(u128, hi) << 64) | lo;
+    return .{ .q = @truncate(n / d), .r = @truncate(n % d) };
+}
+
+/// u128 / u128 and remainder (b != 0), via `div128` when b fits in 64 bits.
+inline fn divRem128(a: u128, b: u128) struct { q: u128, r: u128 } {
+    if (b >> 64 == 0) {
+        const d: u64 = @truncate(b);
+        const hi: u64 = @truncate(a >> 64);
+        const q1 = hi / d;
+        const x = div128(hi % d, @truncate(a), d);
+        return .{ .q = (@as(u128, q1) << 64) | x.q, .r = x.r };
+    }
+    return .{ .q = a / b, .r = a % b };
+}
+
 /// q = u / v and r = u % v for little-endian limbs; v != 0.
 /// q has the length of u; r has 4 limbs.
 fn divRem(comptime m: usize, u: *const [m]u64, v: *const [4]u64, q: *[m]u64, r: *[4]u64) void {
@@ -34,9 +69,9 @@ fn divRem(comptime m: usize, u: *const [m]u64, v: *const [4]u64, q: *[m]u64, r: 
         var i: usize = m;
         while (i > 0) {
             i -= 1;
-            const cur = (@as(u128, rem) << 64) | u[i];
-            q[i] = @truncate(cur / d);
-            rem = @truncate(cur % d);
+            const x = div128(rem, u[i], d); // rem < d
+            q[i] = x.q;
+            rem = x.r;
         }
         r.* = .{ rem, 0, 0, 0 };
         return;
@@ -67,8 +102,17 @@ fn divRem(comptime m: usize, u: *const [m]u64, v: *const [4]u64, q: *[m]u64, r: 
     while (j > 0) {
         j -= 1;
         const num = (@as(u128, un[j + n]) << 64) | un[j + n - 1];
-        var qhat: u128 = num / vn[n - 1];
-        var rhat: u128 = num - qhat * vn[n - 1];
+        // un[j + n] <= vn[n - 1]; only equality gives a quotient >= 2^64.
+        var qhat: u128 = undefined;
+        var rhat: u128 = undefined;
+        if (un[j + n] < vn[n - 1]) {
+            const x = div128(un[j + n], un[j + n - 1], vn[n - 1]);
+            qhat = x.q;
+            rhat = x.r;
+        } else {
+            qhat = num / vn[n - 1];
+            rhat = num - qhat * vn[n - 1];
+        }
         while (qhat >= b or qhat * vn[n - 2] > ((rhat << 64) | un[j + n - 2])) {
             qhat -= 1;
             rhat += vn[n - 1];
@@ -114,7 +158,7 @@ fn divRem(comptime m: usize, u: *const [m]u64, v: *const [4]u64, q: *[m]u64, r: 
 pub fn div(a: u256, b: u256) u256 {
     if (b == 0 or b > a) return 0;
     if (a >> 64 == 0) return @as(u64, @truncate(a)) / @as(u64, @truncate(b));
-    if (a >> 128 == 0) return @as(u128, @truncate(a)) / @as(u128, @truncate(b));
+    if (a >> 128 == 0) return divRem128(@truncate(a), @truncate(b)).q;
     var q: [4]u64 = undefined;
     var r: [4]u64 = undefined;
     divRem(4, &limbs(a), &limbs(b), &q, &r);
@@ -126,7 +170,7 @@ pub fn mod(a: u256, b: u256) u256 {
     if (b == 0) return 0;
     if (b > a) return a;
     if (a >> 64 == 0) return @as(u64, @truncate(a)) % @as(u64, @truncate(b));
-    if (a >> 128 == 0) return @as(u128, @truncate(a)) % @as(u128, @truncate(b));
+    if (a >> 128 == 0) return divRem128(@truncate(a), @truncate(b)).r;
     var q: [4]u64 = undefined;
     var r: [4]u64 = undefined;
     divRem(4, &limbs(a), &limbs(b), &q, &r);
