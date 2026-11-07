@@ -15,7 +15,7 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 > 0 failures. Osaka includes the fork-transition tests `PragueToOsakaAtTime15k` and the blob-parameter-only
 > transitions `OsakaToBPO1` … `BPO3ToBPO4` (fork picked per block by timestamp). Only transitions from forks
 > zest does not implement (98 `CancunToPragueAtTime15k` cases, in both suites) are reported as unsupported. Not a networked
-> node yet (no p2p).
+> node yet (devp2p groundwork only: RLPx + Hello + eth Status, see roadmap 6).
 
 ## Why Zig / why combined
 
@@ -37,7 +37,7 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 | Beacon side | Finalized state + recent blocks only; blobs pruned at the 4096-epoch retention boundary |
 | Sync | Checkpoint sync (CL) + snap-style state download (EL) — never full replay from genesis |
 | Execution | Interpreter with per-fork comptime jump tables, stack on a fixed array, gas checked per basic block |
-| Crypto | blst v0.3.17 (hash-pinned Zig package) for BLS12-381; c-kzg-4844 v2.1.8 (vendored, see `vendor/`) for KZG; libsecp256k1 v0.6.0 (vendored) for ecrecover, pure-Zig secp256k1 kept as its test oracle; BN254, RIPEMD-160, BLAKE2f in Zig; Keccak from Zig std (to benchmark vs XKCP) |
+| Crypto | blst v0.3.17 (hash-pinned Zig package) for BLS12-381; c-kzg-4844 v2.1.8 (vendored, see `vendor/`) for KZG; libsecp256k1 v0.6.0 (vendored) for ecrecover and devp2p (ECDH, signing), pure-Zig secp256k1 kept as its test oracle; BN254, RIPEMD-160, BLAKE2f in Zig; Keccak from Zig std (to benchmark vs XKCP) |
 
 ## Roadmap
 
@@ -66,7 +66,15 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    checks → the same validation/execution as RLP import; VALID / INVALID (state rolled back) / -32602 / -38005.
    No JSON-RPC server yet.
    Next: 5b full-state import into the disk store (needs a state bootstrap: snap or a reth export).
-6. **devp2p / snap** — RLPx, discv4/discv5, eth/68+ and snap sync.
+6. 🚧 **devp2p / snap** — ✅ **RLPx groundwork** (`src/p2p/`): secp256k1 node keys, ECDH and recoverable
+   signatures (libsecp256k1 `ecdh` + `recovery`), RLPx ECIES (concat KDF/SHA-256, AES-128-CTR,
+   HMAC-SHA256), the EIP-8 auth/ack handshake (pre-EIP-8 packets decoded too), the frame codec
+   (AES-256-CTR, keccak MAC states), Snappy block (de)compression (own code), p2p Hello / Disconnect /
+   Ping-Pong, eth/68 + eth/69 Status, EIP-2124 ForkID (creation + validation). Tested against the
+   EIP-8 handshake vectors (Auth₁₋₃, Ack₁₋₃, derived aes/mac secrets, ingress-MAC("foo")), the EIP-8
+   Hello vector, go-ethereum's frame golden vector and fork-id tables, and libsnappy-made Snappy data.
+   `zest-p2p-probe` completes RLPx + Hello + Status with the local reth (mainnet ForkID `0x07c9462e`
+   computed = announced). Next: discv4, eth/68 GetBlockHeaders/Bodies, snap/1, sync.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first.
 

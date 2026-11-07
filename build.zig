@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
     zest.addCSourceFiles(.{
         .root = b.path("vendor/libsecp256k1/src"),
         .files = &.{ "secp256k1.c", "precomputed_ecmult.c", "precomputed_ecmult_gen.c" },
-        .flags = &.{ "-O2", "-DENABLE_MODULE_RECOVERY=1", "-mno-avx512f", "-fno-sanitize=undefined" },
+        .flags = &.{ "-O2", "-DENABLE_MODULE_RECOVERY=1", "-DENABLE_MODULE_ECDH=1", "-mno-avx512f", "-fno-sanitize=undefined" },
     });
     // --- LMDB 0.9.33 (state store) ---
     const lmdb = b.dependency("lmdb", .{});
@@ -103,6 +103,17 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(import_tool);
+
+    const p2p_probe = b.addExecutable(.{
+        .name = "zest-p2p-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/p2p_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(p2p_probe);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

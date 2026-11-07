@@ -11,7 +11,8 @@ State as of 2026-11-07 (commit after this file lands). Read `README.md` first.
 | `src/chain/` | tx decoding + sender recovery (`tx.zig`), header/body decode, validation, block execution (`block.zig`) |
 | `src/db/` | LMDB binding (`lmdb.zig`), stream trie builder with opaque subtrees (`builder.zig`), disk state store (`statedb.zig`) |
 | `src/chain/payload.zig` | Engine API `engine_newPayloadV4`: JSON params → payload, payload → block (blockHash + blob versioned hashes), VALID / INVALID / -32602 / -38005 |
-| `tools/` | `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`; `fixture.zig` = shared runner pieces (Network/fork choice, hex, pre-state, totals) |
+| `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn` (see known gaps 7) |
+| `tools/` | `zest-p2p-probe`, `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`; `fixture.zig` = shared runner pieces (Network/fork choice, hex, pre-state, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -98,6 +99,38 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    `getPayload`, `exchangeCapabilities`), side chains / SYNCING handling, a chain-spec fork schedule in
    `src/` instead of the runner's `Schedule`, `--db` mode in zest-enginetest.
 6. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
+
+7. **devp2p groundwork (M6, 11-07)** — `src/p2p/` (exported as `zest.p2p`), nothing else touched:
+   | file | what |
+   |---|---|
+   | `secp.zig` | node keys, ECDH (raw x via a hash callback), RFC 6979 recoverable sign / recover (libsecp256k1 `ecdh` + `recovery`; one lazily created signing context, the static context for the rest) |
+   | `ecies.zig` | RLPx ECIES: concat KDF (SHA-256, counter 1), AES-128-CTR, HMAC-SHA256(sha256(kM), iv‖c‖auth_data) |
+   | `rlpx.zig` | `Handshake` (EIP-8 auth/ack with 100–199 B random padding; pre-EIP-8 307/210-byte packets decoded, detected by first byte 0x04), `secrets`, `Session(Mac)` frame codec (generic over the MAC so geth's fake-hash golden frame runs) |
+   | `snappy.zig` | Snappy block format, own code: strict decoder (limit checked before allocation), greedy hash-table encoder (64 KiB window) |
+   | `proto.zig` | p2p Hello / Disconnect / Ping-Pong payloads, capability negotiation, eth Status (eth/68 and eth/69 layouts) |
+   | `forkid.zig` | EIP-2124 fork id + validation (geth semantics incl. `timestampThreshold`), mainnet schedule |
+   | `conn.zig` | `Conn` over any `std.Io.Reader`/`Writer`: `initiate`/`accept`, `write`/`read` (msg-id RLP ‖ payload, Snappy after Hello) |
+   | `tools/p2p_probe.zig` | `zest-p2p-probe enode://…` / `<ip:port> --pubkey <hex>`: RLPx → Hello → Status → Disconnect, prints the peer |
+   | `tools/reth-enode.py` | `sudo python3 -I tools/reth-enode.py`: one read-only `admin_nodeInfo` over reth's IPC socket |
+   | `tools/rlpx-testpeer.py` | independent Python RLPx recipient (own Keccak/RLP/ECDSA recovery/Snappy, `cryptography` for ECDH/AES/HMAC), 127.0.0.1 only, one connection: `python3 -I tools/rlpx-testpeer.py 30399` prints its enode, then run the probe against it |
+
+   Vectors in unit tests: EIP-8 Auth₁/₂/₃ + Ack₁/₂/₃ (decrypted with keys A/B: pubkey, nonce, version, extra
+   elements), the (Auth₂, Ack₂) secrets from both sides (aes, mac, ingress-mac("foo")), EIP-8 Hello packet,
+   go-ethereum `TestFrameReadWrite` golden frame, go-ethereum `TestCreation` mainnet fork ids (38 cases, up
+   to BPO2 `0x07c9462e`) + 29 `TestValidation`-style cases, two libsnappy 1.2.2 compressed blobs. The vectors'
+   auth signature was not made with RFC 6979, so zest's own signature differs; the test checks it recovers
+   to the same ephemeral key instead. Snappy encoder output was cross-checked once against libsnappy
+   (126 inputs, 0 rejected; a wrong literal-length mutation → 35 rejected): harness in the agent scratch
+   dir (`snap/gen.py` ctypes + `snap/enc.zig`), not in the repo since libsnappy has no headers here.
+   Mutations caught by the unit tests: a flipped header-MAC / header-ct / frame-MAC / frame-ct byte
+   (BadMac), a flipped handshake ciphertext byte or the wrong static key (BadHandshake), a changed nonce or
+   auth byte (secrets / MAC init differ).
+   Probe status: zest's own Status claims a genesis-only node (eth/69: blocks 0..0; eth/68: td 2^34) with the
+   Frontier fork id `0xfc64ec04`/1150000, which an up-to-date peer accepts as syncing (EIP-2124 rule 2). The
+   probe never answers Ping and sends nothing after Status except Disconnect.
+   Open: discv4 (and v5), a listener (`Conn.accept` exists, untested on a socket), Ping/Pong handling in a
+   long-lived session, eth/68 GetBlockHeaders/GetBlockBodies/Receipts, snap/1, peer management, read
+   timeouts via `std.Io` (the probe uses SO_RCVTIMEO).
 
 ## Runner invariants (don't weaken)
 * Every block test ends with: head == `lastblockhash` AND from-scratch root of the final state == head

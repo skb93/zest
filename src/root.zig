@@ -24,6 +24,7 @@ pub const db = struct {
     pub const builder = @import("db/builder.zig");
     pub const statedb = @import("db/statedb.zig");
 };
+pub const p2p = @import("p2p/p2p.zig");
 pub const evm = struct {
     pub const state = @import("evm/state.zig");
     pub const State = state.State;
@@ -39,4 +40,5 @@ test {
     std.testing.refAllDecls(crypto);
     std.testing.refAllDecls(chain);
     std.testing.refAllDecls(db);
+    std.testing.refAllDecls(p2p);
 }
