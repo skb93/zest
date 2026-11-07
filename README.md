@@ -65,6 +65,10 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    params → header (tx/withdrawals roots, requests hash recomputed) → `blockHash` and blob versioned-hash
    checks → the same validation/execution as RLP import; VALID / INVALID (state rolled back) / -32602 / -38005.
    No JSON-RPC server yet.
+   ✅ **Chain spec** (`src/chain/spec.zig`): fork schedule by timestamp, built-in mainnet (Prague, Osaka, BPO1, BPO2;
+   checked against reth's `eth_config` fork id), EIP-2124 fork id; all runners and `zest-import` choose each block's
+   rules from it. ✅ **Block tree** (`src/chain/tree.zig`): side chains and reorgs in memory (snapshots +
+   re-execution); disk reorgs need changesets (open).
    Next: 5b full-state import into the disk store (needs a state bootstrap: snap or a reth export).
 6. **devp2p / snap** — RLPx, discv4/discv5, eth/68+ and snap sync.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).

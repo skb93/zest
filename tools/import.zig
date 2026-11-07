@@ -1,6 +1,8 @@
 //! zest-import: execute real mainnet blocks statelessly from execution witnesses
 //! (milestone 5a). Input: files written by `tools/fetch-witness.py` from a local
 //! reth (read-only), plus that directory's `config.json` (`eth_config`).
+//! Each block's rules come from the built-in `chain.spec.mainnet` by its
+//! timestamp; `config.json` is only a cross-check of that spec (`checkEthConfig`).
 //!
 //!   zest-import [--verbose] [--repeat N] [--check-preload] <dir-or-file.json>...
 //!
@@ -66,7 +68,10 @@ pub fn main(init: std.process.Init) !void {
             return std.mem.order(u8, std.fs.path.basename(x), std.fs.path.basename(y)) == .lt;
         }
     }.f);
-    const cfg = try loadConfig(init.io, arena, config_path orelse return error.NoInput);
+    // The fork of each block comes from the built-in mainnet spec (by timestamp);
+    // the directory's eth_config result only cross-checks it.
+    const spec = &zest.chain.spec.mainnet;
+    try checkEthConfig(init.io, arena, config_path orelse return error.NoInput, spec);
 
     var buf: [4096]u8 = undefined;
     var w: std.Io.File.Writer = .init(.stdout(), init.io, &buf);
@@ -83,7 +88,7 @@ pub fn main(init: std.process.Init) !void {
     defer case_arena.deinit();
     for (files.items) |path| {
         defer _ = case_arena.reset(.retain_capacity);
-        const r = runBlock(init.io, case_arena.allocator(), &cfg, path, repeat) catch |e| Result{ .number = 0, .err = @errorName(e) };
+        const r = runBlock(init.io, case_arena.allocator(), spec, path, repeat) catch |e| Result{ .number = 0, .err = @errorName(e) };
         if (r.err) |e| {
             fail += 1;
             try out.print("{s:<14} FAIL  {s}\n", .{ std.fs.path.basename(path), e });
@@ -116,23 +121,40 @@ fn ms(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e6;
 }
 
-/// Current fork from `eth_config`: zest implements Osaka (+ BPO blob schedules) only.
-fn loadConfig(io: std.Io, ar: Allocator, path: []const u8) !blk.Config {
+/// Cross-check the built-in mainnet spec against reth's `eth_config` (EIP-7910)
+/// saved by fetch-witness.py: every fork it reports (`current`, `next`, `last`)
+/// must be in the spec with the same activation time, chain id, blob schedule
+/// and fork id, and its rules must match the precompile set (P256VERIFY, EIP-7951,
+/// exists from Osaka).
+fn checkEthConfig(io: std.Io, ar: Allocator, path: []const u8, spec: *const zest.chain.spec.ChainSpec) !void {
     const src = try std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 24));
     const root = try json.parseFromSliceLeaky(json.Value, ar, src, .{});
-    const cur = root.object.get("current").?.object;
-    // Osaka marker: the P256VERIFY precompile (EIP-7951) exists only from Osaka.
-    if (cur.get("precompiles").?.object.get("P256VERIFY") == null) return error.UnsupportedFork;
-    const bs = cur.get("blobSchedule").?.object;
-    return .{
-        .fork = .osaka,
-        .chain_id = try std.fmt.parseInt(u256, cur.get("chainId").?.string[2..], 16),
-        .blobs = .{
-            .target = @intCast(bs.get("target").?.integer),
-            .max = @intCast(bs.get("max").?.integer),
-            .update_fraction = @intCast(bs.get("baseFeeUpdateFraction").?.integer),
-        },
-    };
+    for ([_][]const u8{ "current", "next", "last" }) |which| {
+        const v = root.object.get(which) orelse continue;
+        if (v != .object) continue; // null: no such fork
+        const c = v.object;
+        const time: u64 = @intCast(c.get("activationTime").?.integer);
+        const a = spec.activationAt(time) orelse return mismatch(which, "fork not in the chain spec");
+        if (a.time != time) return mismatch(which, "activation time");
+        const cfg = spec.configAt(time) orelse return mismatch(which, "fork not implemented by zest");
+        if (cfg.chain_id != try std.fmt.parseInt(u256, c.get("chainId").?.string[2..], 16)) return mismatch(which, "chain id");
+        const bs = c.get("blobSchedule").?.object;
+        if (cfg.blobs.target != bs.get("target").?.integer or cfg.blobs.max != bs.get("max").?.integer or
+            cfg.blobs.update_fraction != bs.get("baseFeeUpdateFraction").?.integer) return mismatch(which, "blob schedule");
+        const has_p256 = c.get("precompiles").?.object.get("P256VERIFY") != null;
+        if (has_p256 != cfg.fork.atLeast(.osaka)) return mismatch(which, "rules (P256VERIFY precompile)");
+        if (c.get("forkId")) |fid| {
+            const want = try std.fmt.parseInt(u32, fid.string[2..], 16);
+            // The fork id at the fork's own activation (block number only matters pre-merge).
+            const id = try spec.forkId(std.math.maxInt(u64), time);
+            if (std.mem.readInt(u32, &id.hash, .big) != want) return mismatch(which, "fork id");
+        }
+    }
+}
+
+fn mismatch(which: []const u8, what: []const u8) error{ChainSpecMismatch} {
+    std.debug.print("config.json `{s}` disagrees with the built-in mainnet spec: {s}\n", .{ which, what });
+    return error.ChainSpecMismatch;
 }
 
 const Result = struct {
@@ -583,14 +605,16 @@ fn checkPreload(ar: Allocator, nodes: *const mpt.NodeMap, codes: *const zest.evm
     return cs;
 }
 
-fn runBlock(io: std.Io, ar: Allocator, cfg: *const blk.Config, path: []const u8, repeat: usize) !Result {
+fn runBlock(io: std.Io, ar: Allocator, spec: *const zest.chain.spec.ChainSpec, path: []const u8, repeat: usize) !Result {
     const gpa = std.heap.smp_allocator;
     const t_parse = std.Io.Clock.awake.now(io);
     const src = try std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 31));
     const wf = try parseWitnessFile(ar, src);
     const raw = wf.block;
     const t_dec = std.Io.Clock.awake.now(io);
-    const block = try blk.decodeBlock(ar, raw, cfg.chain_id);
+    const block = try blk.decodeBlock(ar, raw, spec.chain_id);
+    const cfg_v = spec.configAt(block.header.timestamp) orelse return error.UnsupportedFork;
+    const cfg = &cfg_v;
     var r: Result = .{ .number = block.header.number, .txs = block.txs.len, .gas = block.header.gas_used };
     r.parse_ns = @intCast(t_parse.durationTo(t_dec).toNanoseconds());
     r.decode_ns = @intCast(t_dec.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());

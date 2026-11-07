@@ -90,6 +90,8 @@ pub const Result = struct {
     /// `valid` only: the imported block. Its state changes are still applied
     /// to the State and not yet finalized (`finalizeBlock` / `rollbackBlock`).
     block: ?blk.Block = null,
+    /// `valid` only: RLP size of the block (EIP-7934), for re-execution.
+    rlp_len: usize = 0,
 
     /// JSON-RPC error code, for the statuses that are errors rather than a PayloadStatus.
     pub fn errorCode(r: Result) ?i32 {
@@ -388,7 +390,7 @@ pub fn newPayload(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
         };
         return .{ .status = .invalid, .err = e };
     };
-    return .{ .status = .valid, .block = built.block };
+    return .{ .status = .valid, .block = built.block, .rlp_len = built.rlp_len };
 }
 
 // ---------------------------------------------------------------------------

@@ -5,7 +5,8 @@
 //!
 //! For each test: load the pre-state, rebuild the genesis header from its JSON
 //! (its RLP hash must equal the fixture's `hash`), then process every payload
-//! with `chain.payload.newPayload` against the current head:
+//! with `chain.payload.newPayload` against its parent (any VALID payload so far,
+//! `chain.tree`; the state is moved there first; an unknown parent is SYNCING):
 //!   * `errorCode` in the fixture → the call must fail with that JSON-RPC error
 //!     (-32602 invalid params / -38005 unsupported fork) and change nothing;
 //!   * `validationError` → status INVALID, state rolled back to the head;
@@ -35,7 +36,6 @@ const json = std.json;
 const Allocator = std.mem.Allocator;
 const fx = @import("fixture.zig");
 const Stats = fx.Stats;
-const Network = fx.Network;
 
 const Ctx = struct {
     io: std.Io,
@@ -114,21 +114,22 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     var it = root.object.iterator();
     while (it.next()) |kv| {
         const t = kv.value_ptr.object;
-        const network = t.get("network").?.string;
-        const net = Network.parse(network);
-        const to_f = net.supported() orelse {
-            if (std.mem.indexOf(u8, network, ctx.fork) != null) stats.unsupported += 1;
-            continue;
+        var case_arena = std.heap.ArenaAllocator.init(gpa);
+        defer case_arena.deinit();
+        const spec = switch (try fx.caseSpec(case_arena.allocator(), t, ctx.fork, ctx.fork_id)) {
+            .run => |s| s,
+            .unsupported => {
+                stats.unsupported += 1;
+                continue;
+            },
+            .other => continue,
         };
-        if (to_f != ctx.fork_id) continue; // a transition runs under the fork it ends in
         if (unsupportedVersion(t)) |v| {
             stats.unsupported += 1;
             if (ctx.verbose) std.debug.print("UNSUPPORTED {s}\n     {s}\n     engine_newPayloadV{s}\n", .{ path, kv.key_ptr.*, v });
             continue;
         }
-        var case_arena = std.heap.ArenaAllocator.init(gpa);
-        defer case_arena.deinit();
-        if (try runCase(ctx, case_arena.allocator(), t, net)) |reason| {
+        if (try runCase(ctx, case_arena.allocator(), t, &spec)) |reason| {
             stats.fail += 1;
             if (ctx.verbose or ctx.printed.fetchAdd(1, .monotonic) < 40)
                 std.debug.print("FAIL {s}\n     {s}\n     {s}\n", .{ path, kv.key_ptr.*, reason });
@@ -189,7 +190,7 @@ fn describe(ar: Allocator, r: pl.Result) ![]const u8 {
 
 /// `--negative`: corrupted copies of a VALID payload must all be INVALID and
 /// leave the state untouched. Returns the first copy that was not rejected.
-fn negatives(ctx: *Ctx, ar: Allocator, cfg: *const blk.Config, st: *State, head: *const blk.Header, np: *const pl.NewPayload, hashes: []const P.Hash) !?[]const u8 {
+fn negatives(ctx: *Ctx, ar: Allocator, cfg: *const blk.Config, st: *State, head: *const blk.Header, np: *const pl.NewPayload, hashes: []const P.Hash, hashes_base: u64) !?[]const u8 {
     const gpa = std.heap.smp_allocator;
     const pre = try st.commitRoot();
     const vh = np.versioned_hashes.?;
@@ -222,7 +223,7 @@ fn negatives(ctx: *Ctx, ar: Allocator, cfg: *const blk.Config, st: *State, head:
         n += 1;
     }
     for (copies[0..n], names[0..n]) |*c, name| {
-        const r = try pl.newPayload(gpa, ar, cfg, st, head, c, hashes, 0);
+        const r = try pl.newPayload(gpa, ar, cfg, st, head, c, hashes, hashes_base);
         if (r.status != .invalid) return name;
         if (!std.mem.eql(u8, &(try st.commitRoot()), &pre)) return try std.fmt.allocPrint(ar, "{s}: state changed", .{name});
         _ = ctx.n_negative.fetchAdd(1, .monotonic);
@@ -230,21 +231,21 @@ fn negatives(ctx: *Ctx, ar: Allocator, cfg: *const blk.Config, st: *State, head:
     return null;
 }
 
-fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, net: Network) !?[]const u8 {
+fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpec) !?[]const u8 {
     const gpa = std.heap.smp_allocator;
-    const sched = try fx.Schedule.init(t.get("config").?.object, net);
 
     var st = State.init(gpa);
     defer st.deinit();
     try fx.loadAlloc(gpa, ar, &st, t.get("pre").?.object);
 
-    var head = genesisHeader(ar, t.get("genesisBlockHeader").?.object) catch |e|
+    const genesis = genesisHeader(ar, t.get("genesisBlockHeader").?.object) catch |e|
         return try std.fmt.allocPrint(ar, "genesis header: {t}", .{e});
-    if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &head.state_root)) return "genesis state root mismatch";
+    if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &genesis.state_root)) return "genesis state root mismatch";
 
-    var hashes: std.ArrayList(P.Hash) = .empty;
-    try hashes.append(ar, head.hash);
     try st.enableTracking();
+    // Every VALID payload by hash: a payload may extend any of them (side chains).
+    var tree = try zest.chain.tree.Tree.init(gpa, spec, &st, genesis, 32);
+    defer tree.deinit();
 
     for (t.get("engineNewPayloads").?.array.items, 0..) |pj, pi| {
         const p = pj.object;
@@ -253,12 +254,18 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, net: Network) !?[]const 
         const expect_invalid = p.get("validationError") != null;
 
         const r: pl.Result = if (pl.fromJson(ar, version, p.get("params").?.array.items)) |np| r: {
-            const cfg = sched.at(np.payload.timestamp);
+            const cfg = spec.configAt(np.payload.timestamp) orelse
+                return try std.fmt.allocPrint(ar, "payload {d}: no implemented fork at timestamp {d}", .{ pi, np.payload.timestamp });
+            // A known parent off the working state: move the state there first.
+            // An unknown parent is passed as the head: newPayload answers SYNCING.
+            const parent = (tree.header(np.payload.parent_hash) orelse tree.header(tree.head).?).*;
+            tree.checkout(parent.hash) catch |e| return try std.fmt.allocPrint(ar, "payload {d}: side chain off block {d}: {t}", .{ pi, parent.number, e });
+            const anc = try tree.ancestry(ar, parent.hash);
             if (ctx.negative and expect_code == null and !expect_invalid) {
-                if (try negatives(ctx, ar, cfg, &st, &head, &np, hashes.items)) |why|
+                if (try negatives(ctx, ar, &cfg, &st, &parent, &np, anc.hashes, anc.base)) |why|
                     return try std.fmt.allocPrint(ar, "payload {d}: negative copy ({s}) was not rejected", .{ pi, why });
             }
-            break :r pl.newPayload(gpa, ar, cfg, &st, &head, &np, hashes.items, 0) catch |e| switch (e) {
+            break :r pl.newPayload(gpa, ar, &cfg, &st, &parent, &np, anc.hashes, anc.base) catch |e| switch (e) {
                 error.StateStore => return "state store failure",
                 else => |x| return x,
             };
@@ -281,8 +288,10 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, net: Network) !?[]const 
                     return try std.fmt.allocPrint(ar, "payload {d}: incremental root != from-scratch root", .{pi});
                 try st.finalizeBlock();
                 _ = ctx.n_valid.fetchAdd(1, .monotonic);
-                head = r.block.?.header;
-                try hashes.append(ar, head.hash);
+                const blk_ = try ar.create(blk.Block);
+                blk_.* = r.block.?;
+                try tree.add(blk_, r.rlp_len);
+                try tree.setHead(blk_.header.hash); // the implicit forkchoiceUpdated
             },
             .invalid => {
                 if (!expect_invalid)
@@ -295,7 +304,9 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, net: Network) !?[]const 
         }
     }
 
-    if (!std.mem.eql(u8, &head.hash, &(try fx.hexHash(t.get("lastblockhash").?.string)))) return "final head != lastblockhash";
+    if (!std.mem.eql(u8, &tree.head, &(try fx.hexHash(t.get("lastblockhash").?.string)))) return "final head != lastblockhash";
+    const head = tree.header(tree.head).?.*;
+    tree.checkout(head.hash) catch |e| return try std.fmt.allocPrint(ar, "checkout of the head: {t}", .{e});
     // The final state (after any rolled-back invalid payloads) must be exactly the head's state.
     if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &head.state_root)) return "final state != head state root (bad rollback?)";
     var post = State.init(gpa);

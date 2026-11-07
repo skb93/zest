@@ -136,61 +136,26 @@ pub fn loadAlloc(gpa: Allocator, ar: Allocator, st: *State, alloc: json.ObjectMa
 
 // --- networks and fork choice ---
 
-/// `<A>To<B>AtTime15k` or a single fork name.
-pub const Network = struct {
-    from: []const u8,
-    to: ?[]const u8 = null,
+pub const ChainSpec = zest.chain.spec.ChainSpec;
 
-    pub const switch_time: u64 = 15_000;
-    const suffix = "AtTime15k";
-
-    pub fn parse(s: []const u8) Network {
-        if (std.mem.endsWith(u8, s, suffix)) {
-            if (std.mem.indexOf(u8, s, "To")) |i| return .{ .from = s[0..i], .to = s[i + 2 .. s.len - suffix.len] };
-        }
-        return .{ .from = s };
-    }
-
-    /// Both sides implemented by zest, and the fork the network ends in.
-    pub fn supported(n: Network) ?Fork {
-        _ = forkOf(n.from) orelse return null;
-        return forkOf(n.to orelse n.from);
-    }
+pub const CaseSpec = union(enum) {
+    /// Every fork of the network is implemented; the case runs under `--fork` of its last fork
+    /// (a transition `<A>To<B>AtTime15k` runs under B).
+    run: ChainSpec,
+    /// Some fork is not implemented (e.g. CancunToPragueAtTime15k): counted as unsupported
+    /// when the network names the selected fork.
+    unsupported,
+    /// A network of another fork: not counted.
+    other,
 };
 
-/// Execution rules for a fork name; BPO forks only change the blob schedule.
-pub fn forkOf(name: []const u8) ?Fork {
-    if (std.mem.eql(u8, name, "Prague")) return .prague;
-    if (std.mem.eql(u8, name, "Osaka")) return .osaka;
-    if (name.len == 4 and std.mem.startsWith(u8, name, "BPO") and std.ascii.isDigit(name[3])) return .osaka;
-    return null;
+/// The fork schedule of a fixture case (`network` + `config`): the same
+/// `chain.spec` code path the importer uses for mainnet.
+pub fn caseSpec(ar: Allocator, t: json.ObjectMap, fork: []const u8, fork_id: Fork) !CaseSpec {
+    const network = t.get("network").?.string;
+    const spec = try zest.chain.spec.fromFixture(ar, network, t.get("config").?.object);
+    if (!spec.supportsAll()) return if (std.mem.indexOf(u8, network, fork) != null) .unsupported else .other;
+    if (spec.finalRules().? != fork_id) return .other;
+    return .{ .run = spec };
 }
 
-pub fn forkConfig(cfg_j: json.ObjectMap, name: []const u8) !blk.Config {
-    const sched = (cfg_j.get("blobSchedule").?.object.get(name) orelse return error.MissingBlobSchedule).object;
-    return .{
-        .fork = forkOf(name).?,
-        .chain_id = try hexU256(cfg_j.get("chainid").?.string),
-        .blobs = .{
-            .target = try hexU64(sched.get("target").?.string),
-            .max = try hexU64(sched.get("max").?.string),
-            .update_fraction = try hexU64(sched.get("baseFeeUpdateFraction").?.string),
-        },
-    };
-}
-
-/// The two configurations of a (possibly transition) network.
-pub const Schedule = struct {
-    from: blk.Config,
-    to: blk.Config,
-
-    pub fn init(cfg_j: json.ObjectMap, net: Network) !Schedule {
-        const from = try forkConfig(cfg_j, net.from);
-        return .{ .from = from, .to = if (net.to) |name| try forkConfig(cfg_j, name) else from };
-    }
-
-    /// The fork is chosen by the block's own timestamp; its parent may still be on the old fork.
-    pub fn at(s: *const Schedule, timestamp: u64) *const blk.Config {
-        return if (timestamp >= Network.switch_time) &s.to else &s.from;
-    }
-};
