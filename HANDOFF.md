@@ -10,7 +10,8 @@ State as of 2026-11-07 (commit after this file lands). Read `README.md` first.
 | `src/crypto/` | BN254 (generic tower; `reference` oracle + `fast`), BLS12-381 (blst), KZG (c-kzg shim), P-256 |
 | `src/chain/` | tx decoding + sender recovery (`tx.zig`), header/body decode, validation, block execution (`block.zig`) |
 | `src/db/` | LMDB binding (`lmdb.zig`), stream trie builder with opaque subtrees (`builder.zig`), disk state store (`statedb.zig`) |
-| `tools/` | `zest-statetest`, `zest-blocktest`, `zest-bench` |
+| `src/chain/payload.zig` | Engine API `engine_newPayloadV4`: JSON params → payload, payload → block (blockHash + blob versioned hashes), VALID / INVALID / -32602 / -38005 |
+| `tools/` | `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`; `fixture.zig` = shared runner pieces (Network/fork choice, hex, pre-state, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -27,8 +28,12 @@ cd ../zest-vectors/eest-develop/fixtures/blockchain_tests && ../../../../zest/zi
 zest-blocktest --fork Osaka --db /tmp/zbt --cold --verify-root .     # all reads hit LMDB
 zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --verify-root .  # exercises branch records
 zest-blocktest --fork Osaka --witness .                                   # every block again on partial tries
+# engine tests (the same chains fed as engine_newPayloadV4 calls)
+cd ../zest-vectors/eest/fixtures/blockchain_tests_engine         && ../../../../zest/zig-out/bin/zest-enginetest --fork Prague --verify-root --negative .
+cd ../zest-vectors/eest-develop/fixtures/blockchain_tests_engine && ../../../../zest/zig-out/bin/zest-enginetest --fork Osaka --verify-root --negative .
 ```
-Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (state + blockchain tests only).
+Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`state_tests`, `blockchain_tests`,
+`blockchain_tests_engine` only).
 
 ## Known gaps / next steps (in order)
 1. ✅ **Fork transitions** (11-07): the runner picks the fork per block by timestamp (`Network` in
@@ -61,7 +66,19 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (s
    Full review: /home/eth/zest-vectors/review-argon-2026-11-07.md (outside the repo).
 4. **Disk-store speed** (~180 ms/block on the synthetic bench vs 44 ms in RAM; breakdown in README):
    parallel storage-root computation, multi-lane Keccak, record size, overlapped commit.
-5. **Engine API payload import** (`blockchain_tests_engine` fixtures) as the CL-facing path.
+5. ✅ **Engine API payload import** (11-07): `src/chain/payload.zig` (`fromJson` → `checkParams` → `toBlock` →
+   `newPayload`) + `zest-enginetest`. Osaka 21,686 / Prague 20,878 pass (98 `CancunToPragueAtTime15k` unsupported:
+   Cancun not implemented; their first payloads are V3). Order of checks = Engine API: params structure
+   (-32602: missing V4 fields, EIP-7685 list not strictly ascending / empty `request_data`) → version vs fork
+   (-38005) → `blockHash` (INVALID) → tx decode + blob versioned hashes (INVALID) → parent (SYNCING) →
+   `validateHeader`/`execute` (INVALID ⇒ `rollbackBlock`). The fixture's `validationError` kind is not compared
+   (same as zest-blocktest); `errorCode` is. Mutations: no blockHash check → 3 fixture failures per fork
+   (`test_withdrawals_root` only; the requests+hash cases hit -32602 first), 20,410 Osaka with `--negative`;
+   no versioned-hash check → **0 fixture failures** (v5.4.0 has no mismatch case; verified by decoding every
+   blob tx), 20,407 with `--negative` + unit test; no -32602 requests check → 20 per fork; no rollback → 1,178 Osaka.
+   Open: a real `engine_*` JSON-RPC server (JWT auth, `forkchoiceUpdated` with payload building,
+   `getPayload`, `exchangeCapabilities`), side chains / SYNCING handling, a chain-spec fork schedule in
+   `src/` instead of the runner's `Schedule`, `--db` mode in zest-enginetest.
 6. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
 
 ## Runner invariants (don't weaken)

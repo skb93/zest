@@ -10,10 +10,11 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 > |---|---|---|
 > | state tests | 19,517 / 19,517 | 18,869 / 18,869 |
 > | blockchain tests | 21,667 / 21,667 | 20,859 / 20,859 |
+> | blockchain tests (engine: `engine_newPayloadV4`) | 21,686 / 21,686 | 20,878 / 20,878 |
 >
 > 0 failures. Osaka includes the fork-transition tests `PragueToOsakaAtTime15k` and the blob-parameter-only
 > transitions `OsakaToBPO1` … `BPO3ToBPO4` (fork picked per block by timestamp). Only transitions from forks
-> zest does not implement (98 `CancunToPragueAtTime15k` cases) are reported as unsupported. Not a networked
+> zest does not implement (98 `CancunToPragueAtTime15k` cases, in both suites) are reported as unsupported. Not a networked
 > node yet (no p2p).
 
 ## Why Zig / why combined
@@ -58,6 +59,10 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    executed from reth execution witnesses (fetched read-only over reth's IPC socket by
    `tools/fetch-witness.py`) on *partial* tries (`mpt.Trie.fromRoot`: unknown subtrees stay as hashes
    and expand on demand), every header commitment incl. the exact mainnet state root reproduced.
+   ✅ **Engine API payload import** (`src/chain/payload.zig`, `zest-enginetest`): `engine_newPayloadV4`
+   params → header (tx/withdrawals roots, requests hash recomputed) → `blockHash` and blob versioned-hash
+   checks → the same validation/execution as RLP import; VALID / INVALID (state rolled back) / -32602 / -38005.
+   No JSON-RPC server yet.
    Next: 5b full-state import into the disk store (needs a state bootstrap: snap or a reth export).
 6. **devp2p / snap** — RLPx, discv4/discv5, eth/68+ and snap sync.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
@@ -140,6 +145,10 @@ cd ../zest-vectors/eest/fixtures/state_tests
 
 Blockchain tests: `zest-blocktest --fork Osaka|Prague [--verify-root] [--db <scratch> [--cold] [--record-min N]] <dir>`
 (`--db` runs on a fresh LMDB store per test; `--cold` drops the cache after every block).
+
+Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague [--verify-root] [--negative] <dir>`
+(`--negative` also submits corrupted copies of every valid payload — flipped `blockHash`, dropped / extra /
+reordered blob versioned hashes — which must all be INVALID with the state untouched).
 
 Osaka cases ship only in `fixtures_develop` (extracted to `../zest-vectors/eest-develop/fixtures`):
 `zest-statetest --fork Osaka .`
