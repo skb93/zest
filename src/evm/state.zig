@@ -908,6 +908,16 @@ pub const State = struct {
         s.clearUndo();
     }
 
+    /// Disk mode: undo committed blocks until block `to` is the head
+    /// (`statedb.Db.unwind`, e.g. for a reorg) and drop the cache, which may
+    /// hold their values. Call between blocks.
+    pub fn unwind(s: *State, to: u64) !void {
+        const db = s.backend orelse return error.NoBackend;
+        try db.unwind(to);
+        s.dropCache();
+        s.clearUndo();
+    }
+
     /// Reject the block: restore every account and slot to its block-start
     /// value (including any half-executed transaction) and resync the tries.
     pub fn rollbackBlock(s: *State) !void {

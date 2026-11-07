@@ -14,7 +14,11 @@
 //! `--db` runs every test against a fresh on-disk state database (LMDB)
 //! created under <scratch-dir> instead of the in-memory state; `--cold`
 //! additionally empties the state cache after every block; `--record-min N`
-//! sets the branch-record threshold (2 exercises the cache on tiny tries).
+//! sets the branch-record threshold (2 exercises the cache on tiny tries);
+//! `--unwind` finally undoes the chain block by block from its changesets
+//! (`Db.unwind`) and requires every earlier block's header state root (and
+//! the genesis root) from the from-scratch root of the flat tables, plus
+//! `checkRecords`, at each step.
 //!
 //! For each test: load the pre-state, then import every block in order. A
 //! block must be rejected iff the fixture says `expectException`. A valid
@@ -56,6 +60,7 @@ const Ctx = struct {
     witness_lazy: bool = false,
     db_dir: ?[]const u8 = null,
     cold: bool = false,
+    unwind: bool = false,
     record_min: u64 = 64,
     case_seq: std.atomic.Value(usize) = .init(0),
     per_file: []Stats,
@@ -72,6 +77,7 @@ pub fn main(init: std.process.Init) !void {
     var witness_lazy = false;
     var db_dir: ?[]const u8 = null;
     var cold = false;
+    var unwind = false;
     var record_min: u64 = 64;
     var files: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
@@ -93,6 +99,8 @@ pub fn main(init: std.process.Init) !void {
             record_min = try std.fmt.parseInt(u64, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--cold")) {
             cold = true;
+        } else if (std.mem.eql(u8, args[i], "--unwind")) {
+            unwind = true;
         } else if (std.mem.eql(u8, args[i], "--db")) {
             i += 1;
             db_dir = args[i];
@@ -103,7 +111,7 @@ pub fn main(init: std.process.Init) !void {
 
     const per_file = try arena.alloc(Stats, files.items.len);
     @memset(per_file, .{});
-    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .witness = witness, .witness_lazy = witness_lazy, .db_dir = db_dir, .cold = cold, .record_min = record_min, .per_file = per_file };
+    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .witness = witness, .witness_lazy = witness_lazy, .db_dir = db_dir, .cold = cold, .unwind = unwind, .record_min = record_min, .per_file = per_file };
     const n = @min(std.Thread.getCpuCount() catch 4, 32);
     const threads = try arena.alloc(std.Thread, n);
     for (threads) |*t| t.* = try std.Thread.spawn(.{ .stack_size = 256 << 20 }, worker, .{&ctx});
@@ -232,6 +240,11 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
     const genesis = try blk.decodeHeader((try git.next()).?);
     if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &genesis.state_root)) return "genesis state root mismatch";
 
+    // --unwind: state root of every committed block (the pre-state is block 0).
+    // Disk mode cannot fork (checkout off the current block needs changesets in
+    // the tree), so committed blocks are linear.
+    var roots: std.ArrayList(P.Hash) = .empty;
+    try roots.append(ar, genesis.state_root);
     // Incremental root + block undo log (no per-block state copies).
     if (db_path == null) try st.enableTracking();
     // Every imported block by hash; a block may extend any of them (side chains).
@@ -293,6 +306,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
         // Head while importing: a child of the head, or a longer side chain.
         if (std.mem.eql(u8, &parent.hash, &tree.head) or block.header.number > tree.header(tree.head).?.number)
             try tree.setHead(block.header.hash);
+        try roots.append(ar, block.header.state_root);
     }
 
     // Canonical head = the fixture's expectation. Without side chains it must be
@@ -305,6 +319,23 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
     tree.checkout(tree.head) catch |e| return try std.fmt.allocPrint(ar, "reorg to lastblockhash: {t}", .{e});
     // The final state (after any rolled-back invalid blocks) must be exactly the head's state.
     if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &tree.header(tree.head).?.state_root)) return "final state != head state root (bad rollback?)";
+    if (ctx.unwind and db_path != null) {
+        // Back through every block the changesets still cover. (An open
+        // transaction holds at most the empty re-apply after a rejected block.)
+        db.abort();
+        const top = (try db.getHead()).?.number;
+        if (top != roots.items.len - 1) return "store head number != committed blocks";
+        const lowest = top - @min(top, db.opts.history);
+        var n = top;
+        while (n > lowest) {
+            n -= 1;
+            try st.unwind(n);
+            if (!std.mem.eql(u8, &(try db.referenceRoot(gpa)), &roots.items[n]))
+                return try std.fmt.allocPrint(ar, "unwind to block {d}: state root mismatch", .{n});
+            _ = try db.checkRecords(gpa);
+            db.abort();
+        }
+    }
     return null;
 }
 

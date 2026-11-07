@@ -218,6 +218,11 @@ pub const Txn = struct {
         return found(mdb_del(t.txn, d, &k, null));
     }
 
+    /// Delete every entry of `d` (the database itself stays).
+    pub fn drop(t: Txn, d: Dbi) Error!void {
+        try check(mdb_drop(t.txn, d, 0));
+    }
+
     pub fn cursor(t: Txn, d: Dbi) Error!Cursor {
         var c: ?*MDB_cursor = null;
         try check(mdb_cursor_open(t.txn, d, &c));
@@ -253,3 +258,159 @@ pub const Cursor = struct {
         try check(mdb_cursor_del(c.cur, if (all_dups) flags.nodupdata else 0));
     }
 };
+
+// ---------------------------------------------------------------------------
+// Overlapped sync support (see statedb.zig, "Overlapped commit")
+// ---------------------------------------------------------------------------
+
+/// Layout of an LMDB 0.9 meta page (mdb.c: the MDB_page header, then
+/// MDB_meta), for 64-bit targets (8-byte pointers, size_t and txnid_t).
+/// Checked against a live environment by the test below.
+const meta_hdr = 16; // PAGEHDRSZ
+const meta_len = 136; // sizeof(MDB_meta)
+const off_flags = 10; // MDB_page.mp_flags
+const off_magic = meta_hdr + 0; // mm_magic
+const off_psize = meta_hdr + 24; // mm_dbs[FREE_DBI].md_pad = page size
+const off_txnid = meta_hdr + 128; // mm_txnid
+const p_meta: u16 = 0x08;
+const mdb_magic: u32 = 0xBEEFC0DE;
+
+pub const MetaError = error{ MetaIo, MetaCorrupt };
+
+const Meta = [meta_hdr + meta_len]u8;
+
+fn preadAll(fd: c_int, buf: []u8, off: u64) MetaError!void {
+    if (std.c.pread(fd, buf.ptr, buf.len, @intCast(off)) != @as(isize, @intCast(buf.len))) return error.MetaIo;
+}
+
+fn readMetas(fd: c_int, m: *[2]Meta) MetaError!u32 {
+    try preadAll(fd, &m[0], 0);
+    if (std.mem.readInt(u32, m[0][off_magic..][0..4], .little) != mdb_magic) return error.MetaCorrupt;
+    const psize = std.mem.readInt(u32, m[0][off_psize..][0..4], .little);
+    if (psize < 512 or psize > 65536 or psize & (psize - 1) != 0) return error.MetaCorrupt;
+    try preadAll(fd, &m[1], psize);
+    for (m) |*pg| {
+        if (std.mem.readInt(u16, pg[off_flags..][0..2], .little) & p_meta == 0) return error.MetaCorrupt;
+        if (std.mem.readInt(u32, pg[off_magic..][0..4], .little) != mdb_magic) return error.MetaCorrupt;
+    }
+    return psize;
+}
+
+fn txnIdOf(m: *const Meta) u64 {
+    return std.mem.readInt(u64, m[off_txnid..][0..8], .little);
+}
+
+fn dataPath(buf: []u8, dir: []const u8, name: []const u8) MetaError![:0]const u8 {
+    return std.fmt.bufPrintSentinel(buf, "{s}/{s}", .{ dir, name }, 0) catch error.MetaIo;
+}
+
+/// Transaction ids of the two meta pages of `dir/data.mdb` (null: no file).
+pub fn metaTxnIds(dir: []const u8) MetaError!?[2]u64 {
+    var pbuf: [4096]u8 = undefined;
+    const fd = std.c.open(try dataPath(&pbuf, dir, "data.mdb"), .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var m: [2]Meta = undefined;
+    _ = try readMetas(fd, &m);
+    return .{ txnIdOf(&m[0]), txnIdOf(&m[1]) };
+}
+
+/// Make LMDB open `dir/data.mdb` at its *previous* snapshot: the newer of
+/// the two meta pages is overwritten with the older one (both then name the
+/// same tree) and the file is synced. LMDB 0.9.33 has no MDB_PREVSNAPSHOT;
+/// this does what that flag does in later versions. Only while no process
+/// has the environment open. Returns the transaction id now current, or
+/// null if there is no data file or both metas already agree.
+pub fn rollbackToPreviousSnapshot(dir: []const u8) MetaError!?u64 {
+    var pbuf: [4096]u8 = undefined;
+    const fd = std.c.open(try dataPath(&pbuf, dir, "data.mdb"), .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var m: [2]Meta = undefined;
+    const psize = try readMetas(fd, &m);
+    const t0 = txnIdOf(&m[0]);
+    const t1 = txnIdOf(&m[1]);
+    if (t0 == t1) return null;
+    const newer: usize = if (t0 > t1) 0 else 1;
+    const src = m[1 - newer][meta_hdr..];
+    const off: u64 = @as(u64, if (newer == 0) 0 else psize) + meta_hdr;
+    if (std.c.pwrite(fd, src.ptr, meta_len, @intCast(off)) != meta_len) return error.MetaIo;
+    if (std.c.fsync(fd) != 0) return error.MetaIo;
+    return @min(t0, t1);
+}
+
+/// Create `dir/name` if missing and make its existence durable.
+pub fn createDurable(dir: []const u8, name: []const u8) MetaError!void {
+    var pbuf: [4096]u8 = undefined;
+    const fd = std.c.open(try dataPath(&pbuf, dir, name), .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, @as(c_uint, 0o644));
+    if (fd < 0) return error.MetaIo;
+    defer _ = std.c.close(fd);
+    if (std.c.fsync(fd) != 0) return error.MetaIo;
+    try syncDir(dir);
+}
+
+pub fn syncDir(dir: []const u8) MetaError!void {
+    var pbuf: [4096]u8 = undefined;
+    const p = std.fmt.bufPrintSentinel(&pbuf, "{s}", .{dir}, 0) catch return error.MetaIo;
+    const fd = std.c.open(p, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    if (fd < 0) return error.MetaIo;
+    defer _ = std.c.close(fd);
+    if (std.c.fsync(fd) != 0) return error.MetaIo;
+}
+
+pub fn fileExists(dir: []const u8, name: []const u8) bool {
+    var pbuf: [4096]u8 = undefined;
+    return std.c.access(dataPath(&pbuf, dir, name) catch return false, 0) == 0;
+}
+
+pub fn removeFile(dir: []const u8, name: []const u8) void {
+    var pbuf: [4096]u8 = undefined;
+    _ = std.c.unlink(dataPath(&pbuf, dir, name) catch return);
+}
+
+/// `mdb_env_sync(env, 1)` returning the raw code (for a background thread).
+pub fn syncRaw(e: Env) c_int {
+    return mdb_env_sync(e.env, 1);
+}
+
+pub fn checkCode(rc: c_int) Error!void {
+    return check(rc);
+}
+
+test "lmdb: meta layout and previous-snapshot rollback" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [128]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0) catch unreachable;
+    for (0..2) |write_map| {
+        {
+            const env = try Env.open(dir, .{ .map_size = 1 << 24, .no_sync = true, .write_map = write_map == 1 });
+            defer env.close();
+            for (0..3) |i| {
+                const t = try env.begin(false);
+                const d = try t.openDb("x", flags.create);
+                var v: [8]u8 = undefined;
+                std.mem.writeInt(u64, &v, i, .big);
+                try t.put(d, "k", &v, 0);
+                try t.commit();
+            }
+            try env.sync();
+            const ids = (try metaTxnIds(dir)).?;
+            try std.testing.expectEqual(env.info().last_txnid, @max(ids[0], ids[1]));
+            try std.testing.expectEqual(env.info().last_txnid - 1, @min(ids[0], ids[1]));
+        }
+        try std.testing.expect((try rollbackToPreviousSnapshot(dir)) != null);
+        try std.testing.expect((try rollbackToPreviousSnapshot(dir)) == null); // idempotent
+        const env = try Env.open(dir, .{ .map_size = 1 << 24, .no_sync = true, .write_map = write_map == 1 });
+        defer env.close();
+        const t = try env.begin(false);
+        const d = try t.openDb("x", 0);
+        const v = (try t.get(d, "k")).?;
+        try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, v[0..8], .big)); // the previous commit
+        // Writable again: the next commit lands on top of the restored snapshot.
+        var nv: [8]u8 = undefined;
+        std.mem.writeInt(u64, &nv, 2, .big);
+        try t.put(d, "k", &nv, 0);
+        try t.commit();
+    }
+}

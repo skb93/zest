@@ -2,8 +2,12 @@
 //! Reports median µs/op over several timed batches.
 //!
 //!   zest-bench                         precompiles, pairing parts, in-memory root
-//!   zest-bench --disk <dir> [record_min]  disk store footprint + block apply
-//!                                      (<dir> is created and deleted)
+//!   zest-bench --disk <dir> [record_min] [--overlap] [--exec-ms N]
+//!                                      disk store footprint + block apply
+//!                                      (<dir> is created and deleted);
+//!                                      --overlap: overlapped commit (sync in
+//!                                      the background); --exec-ms: sleep N ms
+//!                                      between blocks (stands in for execution)
 
 const std = @import("std");
 const zest = @import("zest");
@@ -43,8 +47,18 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len >= 3 and std.mem.eql(u8, args[1], "--disk")) {
-        const record_min = if (args.len >= 4) try std.fmt.parseInt(u64, args[3], 10) else 16;
-        return diskBench(gpa, io, out, args[2], record_min);
+        var record_min: u64 = 16;
+        var bo: DiskOpts = .{};
+        var i: usize = 3;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--overlap")) {
+                bo.overlap = true;
+            } else if (std.mem.eql(u8, args[i], "--exec-ms")) {
+                i += 1;
+                bo.exec_ms = try std.fmt.parseInt(u64, args[i], 10);
+            } else record_min = try std.fmt.parseInt(u64, args[i], 10);
+        }
+        return diskBench(gpa, io, out, args[2], record_min, bo);
     }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "keccak")) return keccakBench(io, out);
 
@@ -249,12 +263,15 @@ fn slotLess(_: void, a: sdb.SlotChange, b: sdb.SlotChange) bool {
 /// 1M EOAs, 10k small contracts × 10 slots, one big contract × 1M slots.
 /// Then 20 blocks, each: 1,000 balance changes, 2,000 big-contract slot
 /// writes, 100 small contracts × 3 slot writes.
-fn diskBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []const u8, record_min: u64) !void {
+const DiskOpts = struct { overlap: bool = false, exec_ms: u64 = 0 };
+
+fn diskBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []const u8, record_min: u64, bo: DiskOpts) !void {
     std.Io.Dir.cwd().deleteTree(io, dir) catch {};
     try std.Io.Dir.cwd().createDirPath(io, dir);
     const dirz = try gpa.dupeSentinel(u8, dir, 0);
     defer gpa.free(dirz);
     var db = try sdb.Db.open(gpa, dirz, .{ .record_min = record_min, .lmdb = .{ .no_sync = true } });
+    var base_no: u64 = 0;
     defer db.close();
     var prng = std.Random.DefaultPrng.init(11);
     const rnd = prng.random();
@@ -290,7 +307,8 @@ fn diskBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []con
             for (ch, eoa[i..][0..100_000]) |*c, k| c.* = .{ .key = k, .account = .{ .nonce = rnd.uintLessThan(u64, 500), .balance = rnd.int(u64) } };
             std.sort.pdq(sdb.AccountChange, ch, {}, keyLess);
             _ = try db.apply(ch);
-            try db.commit();
+            try db.commitBase(base_no, @splat(0)); // a state import: no changesets
+            base_no += 1;
         }
         const ch = try ar.alloc(sdb.AccountChange, n_small + 1);
         for (ch[0..n_small], small) |*c, k| {
@@ -306,7 +324,7 @@ fn diskBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []con
         ch[n_small] = .{ .key = big, .account = .{ .nonce = 1, .code_hash = code_hash }, .slots = bs, .code = code };
         std.sort.pdq(sdb.AccountChange, ch, {}, keyLess);
         _ = try db.apply(ch);
-        try db.commit();
+        try db.commitBase(base_no, @splat(0));
     }
     const load_ms = ms(io, t0);
 
@@ -330,7 +348,7 @@ fn diskBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []con
                 return @floatFromInt(x);
             }
         }.f;
-        const stor = total - fb(sz.bytes[0] + sz.bytes[1] + sz.bytes[3] + sz.bytes[4] + sz.bytes[5]);
+        const stor = total - fb(sz.bytes[0] + sz.bytes[1] + sz.bytes[3] + sz.bytes[4] + sz.bytes[5] + sz.bytes[6]);
         const tries = fb(sz.bytes[4] + sz.bytes[5]);
         try out.print("disk store (record_min {d}): {d} accounts, {d} slots, initial load {d:.0} ms\n", .{ record_min, sz.accounts, sz.slots, load_ms });
         try out.print("  compacted file            {d:>8.1} MB\n", .{total / 1e6});
@@ -343,6 +361,11 @@ fn diskBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []con
     std.Io.Dir.cwd().deleteTree(io, cdir) catch {};
 
     // Blocks.
+    if (bo.overlap) {
+        try db.env.sync(); // the load's pages: not part of the first block's sync
+        db.close();
+        db = try sdb.Db.open(gpa, dirz, .{ .record_min = record_min, .overlap_sync = true });
+    }
     db.timing = .{};
     var samples: [20]f64 = undefined;
     var commit_ms: [20]f64 = undefined;
@@ -381,14 +404,40 @@ fn diskBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []con
         sm.* = ms(io, t0);
         t0 = std.Io.Timestamp.now(io, .awake);
         try db.commit();
-        try db.env.sync();
+        if (!bo.overlap) try db.env.sync();
         cm.* = ms(io, t0);
+        if (bo.exec_ms > 0) {
+            const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(bo.exec_ms * std.time.ns_per_ms) };
+            _ = std.c.nanosleep(&ts, null);
+        }
     }
     std.sort.pdq(f64, &samples, {}, std.sort.asc(f64));
     std.sort.pdq(f64, &commit_ms, {}, std.sort.asc(f64));
     try out.print("block (1k accounts, ~2k big-contract slots, 100×3 small slots):\n", .{});
     try out.print("  apply + roots (median)    {d:>6.1} ms   (min {d:.1}, max {d:.1})\n", .{ samples[10], samples[0], samples[19] });
-    try out.print("  commit + fsync (median)   {d:>6.1} ms\n", .{commit_ms[10]});
+    if (bo.overlap) {
+        try out.print("  commit, sync in background (median) {d:>6.2} ms; first write waited for the previous sync {d:.1} ms/block (mean, inside apply){s}\n", .{ commit_ms[10], @as(f64, @floatFromInt(db.timing.sync_wait)) / 20e6, if (bo.exec_ms > 0) "" else " — no execution gap" });
+    } else try out.print("  commit + fsync (median)   {d:>6.1} ms   (incl. changeset encode + write)\n", .{commit_ms[10]});
+    {
+        // Changeset overhead of the 20 blocks.
+        const sz = try db.sizes();
+        const t = try db.tx();
+        const c = try t.cursor(db.undo);
+        defer c.close();
+        var total: usize = 0;
+        var it = try c.get(.first, null, null);
+        while (it) |kv| : (it = try c.get(.next, null, null)) total += kv.val.len;
+        try out.print("  changesets: {d} kept, {d:.1} kB/block encoded ({d:.1} kB/block in B-tree pages)\n", .{ sz.changesets, @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(sz.changesets)) / 1e3, @as(f64, @floatFromInt(sz.bytes[6])) / @as(f64, @floatFromInt(sz.changesets)) / 1e3 });
+        db.abort();
+        // Undo: one block, then five more in one call.
+        var u = std.Io.Timestamp.now(io, .awake);
+        const top = (try db.getHead()).?.number;
+        try db.unwind(top - 1);
+        const one = ms(io, u);
+        u = std.Io.Timestamp.now(io, .awake);
+        try db.unwind(top - 6);
+        try out.print("  unwind: 1 block {d:.1} ms, 5 blocks {d:.1} ms\n", .{ one, ms(io, u) });
+    }
     {
         const tm = db.timing;
         const avg = struct {

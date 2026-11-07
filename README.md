@@ -32,7 +32,7 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 | Area | Choice |
 |---|---|
 | State | LMDB: flat account/storage tables keyed by hashed address/slot (trie order = snap-sync order); slim account encoding; storage as DUPSORT under the account key; **no leaf nodes stored** |
-| State root | Incremental: only dirty paths re-hashed; branch records persisted only for subtrees with ≥ 64 leaves (3.5 B/leaf), smaller subtrees re-derived from the flat state by range scan; one LMDB write txn per block (abort = exact rollback) |
+| State root | Incremental: only dirty paths re-hashed; branch records persisted only for subtrees with ≥ 64 leaves (3.5 B/leaf), smaller subtrees re-derived from the flat state by range scan; one LMDB write txn per block (abort = exact rollback); per-block changesets for the last 128 blocks (`unwind` = reorg undo; branch records re-derived, not stored) |
 | History | EIP-4444 expiry: keep only recent blocks/receipts (configurable window); no tx-hash index by default |
 | Beacon side | Finalized state + recent blocks only; blobs pruned at the 4096-epoch retention boundary |
 | Sync | Checkpoint sync (CL) + snap-style state download (EL) — never full replay from genesis |
@@ -54,7 +54,10 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 4. ✅ **Flat state DB + incremental state root** — mutable in-memory MPT (`src/mpt.zig`) + block undo
    log; disk-backed store (`src/db/`: LMDB 0.9.33, hashed flat state, pruned branch records, stream
    builder with opaque subtrees). All blockchain tests pass on disk with a cold cache and a per-block
-   cross-check against a from-scratch root of the flat tables.
+   cross-check against a from-scratch root of the flat tables. Committed blocks can be undone
+   (`Db.unwind`, changesets for the last 128 blocks; `zest-blocktest --db … --unwind` undoes every EEST
+   chain block by block against the header roots). Opt-in overlapped commit (fsync in the background,
+   crash-consistent).
 5. 🚧 **Engine-side import** — ✅ **5a stateless mainnet import** (`zest-import`): real mainnet blocks
    executed from reth execution witnesses (fetched read-only over reth's IPC socket by
    `tools/fetch-witness.py`) on *partial* tries (`mpt.Trie.fromRoot`: unknown subtrees stay as hashes
@@ -149,15 +152,31 @@ within noise: the gain is the threads. The bench prints the split: storage roots
 flat writes, ~11 ms, run alongside on the calling thread), account root ~20 ms (account and
 storage-record writes alongside, ~8 ms), the rest ~6–9 ms (account-trie records, setup).
 
+Changesets (2026-11-07, format v2; `taskset -c 26,34`, base and new binaries alternated, 2 runs
+each, host noisy): **145.5 kB per bench block** (1k accounts + ~2.3k slots: ~47 B per changed
+account, ~41 B per changed slot; 147.7 kB in B-tree pages) → ~19 MB for the 128 kept blocks (the
+initial load uses `commitBase`: no changesets). Apply + roots 60–69 ms new vs 69–104 ms base, commit +
+fsync 17–20 ms vs 19–21 ms: no measurable cost (the pre-values are read where `writeFlat` already
+reads; the changeset is encoded at commit). Undo: 1 block 50–98 ms, 5 blocks 286–482 ms (each step
+is an `apply` of the inverse changes plus a commit).
+
+Overlapped commit (`Options.overlap_sync`, bench `--overlap`): commit 1.1–1.3 ms (the fsync runs on a
+thread; the next block's first write waits for it). With a 30 ms gap between blocks standing in for
+execution (`--exec-ms 30`): **wait 0.0 ms/block, apply 60.8 ms + commit 1.1 ms** vs 70.4 + 19.2 ms with
+the synchronous fsync — the ~19 ms fsync is fully hidden. Without a gap there is nothing to overlap
+with (the wait moves into `apply`: 19.7 ms/block; one noisy run measured 112.6 ms apply), so it is
+off by default; a node always executes between commits. Crash guarantee: some committed block ≤ 2
+behind the last commit (statedb header).
+
 How: roots are computed from the pre-block state (a read snapshot = the last commit) with the
 block's changes as an in-memory overlay, so walks never read the transaction's own writes and can
 run on worker threads with their own LMDB read transactions while the caller writes; storage tries
 are independent tasks and tries with ≥ 128 changed keys split into their 16 top-level subtrees.
 Blocks under 256 changed keys stay on the calling thread (EEST disk gates: same wall time).
-On-disk format unchanged. In the profile Keccak is now ~23% of block CPU (mostly unchanged leaf
+In the profile Keccak is now ~23% of block CPU (mostly unchanged leaf
 siblings, re-hashed as in reth), the rest spread over LMDB lookups/COW, walk and builder.
 Levers left: a multi-lane Keccak over each branch's leaf children, leaf refs in records
-(`ref_min` 1: no leaf re-hashing, ~+30 B/leaf), overlapped commit, more cores (threads default
+(`ref_min` 1: no leaf re-hashing, ~+30 B/leaf), more cores (threads default
 to the affinity mask, ≤ 8).
 
 Still open: cyclotomic squaring in the final exponentiation (~470 µs), endomorphism-based G2
@@ -184,7 +203,9 @@ cd ../zest-vectors/eest/fixtures/state_tests
 ```
 
 Blockchain tests: `zest-blocktest --fork Osaka|Prague [--verify-root] [--db <scratch> [--cold] [--record-min N]] <dir>`
-(`--db` runs on a fresh LMDB store per test; `--cold` drops the cache after every block).
+(`--db` runs on a fresh LMDB store per test; `--cold` drops the cache after every block; `--unwind`
+then undoes the chain block by block from its changesets, checking every earlier header state root).
+`zig build test -Dtest-filter=changesets` runs a subset of the unit tests.
 
 Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague [--verify-root] [--negative] <dir>`
 (`--negative` also submits corrupted copies of every valid payload — flipped `blockHash`, dropped / extra /
