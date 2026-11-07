@@ -2,6 +2,7 @@
 //! Goals: lowest possible block-processing latency, smallest possible disk footprint.
 
 pub const primitives = @import("primitives.zig");
+pub const keccak = @import("keccak.zig");
 pub const rlp = @import("rlp.zig");
 pub const trie = @import("trie.zig");
 pub const mpt = @import("mpt.zig");

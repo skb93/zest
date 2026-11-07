@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Keccak256 = std.crypto.hash.sha3.Keccak256;
+const keccak256 = @import("keccak.zig");
 const rlp = @import("rlp.zig");
 
 pub const Hash = [32]u8;
@@ -17,10 +17,8 @@ pub const Hash = [32]u8;
 /// keccak256(rlp("")) — root of the empty trie.
 pub const empty_root: Hash = hexHash("56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421");
 
-pub fn keccak(data: []const u8) Hash {
-    var h: Hash = undefined;
-    Keccak256.hash(data, &h, .{});
-    return h;
+pub inline fn keccak(data: []const u8) Hash {
+    return keccak256.hash(data);
 }
 
 fn hexHash(comptime s: []const u8) Hash {
@@ -53,7 +51,7 @@ pub const NodeRef = struct {
         } else {
             r.len = 32;
             r.is_hash = true;
-            Keccak256.hash(encoded, &r.buf, .{});
+            r.buf = keccak256.hash(encoded);
         }
         return r;
     }

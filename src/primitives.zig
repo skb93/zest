@@ -1,7 +1,7 @@
 //! Core value types shared by every layer.
 
 const std = @import("std");
-const Keccak256 = std.crypto.hash.sha3.Keccak256;
+const keccak256 = @import("keccak.zig");
 
 pub const Address = [20]u8;
 pub const Hash = [32]u8;
@@ -11,10 +11,8 @@ pub const zero_hash: Hash = @splat(0);
 /// keccak256("") — code hash of every account without code.
 pub const empty_code_hash: Hash = hexBytes(32, "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
 
-pub fn keccak(data: []const u8) Hash {
-    var h: Hash = undefined;
-    Keccak256.hash(data, &h, .{});
-    return h;
+pub inline fn keccak(data: []const u8) Hash {
+    return keccak256.hash(data);
 }
 
 pub fn hexBytes(comptime n: usize, comptime s: []const u8) [n]u8 {

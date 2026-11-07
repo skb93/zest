@@ -228,6 +228,8 @@ const gamma_canonical: [6][2]u256 = blk: {
 pub fn Bn254(comptime Fp: type, comptime fast_final_exp: bool) type {
     return struct {
         pub const F = Fp;
+        /// The fast instance multiplies with GLV; the reference keeps plain double-and-add.
+        const use_glv = fast_final_exp;
 
         pub const Fp2 = struct {
             c0: Fp,
@@ -382,6 +384,48 @@ pub fn Bn254(comptime Fp: type, comptime fast_final_exp: bool) type {
             pub fn isOne(a: Fp12) bool {
                 return a.eql(Fp12.one);
             }
+            /// Granger–Scott squaring, valid only in the cyclotomic subgroup
+            /// (f^(p^6+1)(p^2+1)… i.e. after the easy part of the final exponentiation):
+            /// 6 Fp2 multiplications instead of 12. Layout as in arkworks
+            /// `Fp12::cyclotomic_square` for the same 2-over-3-over-2 tower.
+            pub fn cyclotomicSqr(a: Fp12) Fp12 {
+                const r0 = a.c0.c0;
+                const r4 = a.c0.c1;
+                const r3 = a.c0.c2;
+                const r2 = a.c1.c0;
+                const r1 = a.c1.c1;
+                const r5 = a.c1.c2;
+                var tmp = r0.mul(r1);
+                const t0 = r0.add(r1).mul(r1.mulXi().add(r0)).sub(tmp).sub(tmp.mulXi());
+                const t1 = tmp.dbl();
+                tmp = r2.mul(r3);
+                const t2 = r2.add(r3).mul(r3.mulXi().add(r2)).sub(tmp).sub(tmp.mulXi());
+                const t3 = tmp.dbl();
+                tmp = r4.mul(r5);
+                const t4 = r4.add(r5).mul(r5.mulXi().add(r4)).sub(tmp).sub(tmp.mulXi());
+                const t5 = tmp.dbl();
+                const t5x = t5.mulXi();
+                // z0 = 3t0 − 2r0, z1 = 3t1 + 2r1, z2 = 3ξt5 + 2r2, z3 = 3t4 − 2r3, z4 = 3t2 − 2r4, z5 = 3t3 + 2r5
+                const z0 = t0.sub(r0).dbl().add(t0);
+                const z1 = t1.add(r1).dbl().add(t1);
+                const z2 = r2.add(t5x).dbl().add(t5x);
+                const z3 = t4.sub(r3).dbl().add(t4);
+                const z4 = t2.sub(r4).dbl().add(t2);
+                const z5 = r5.add(t3).dbl().add(t3);
+                return .{ .c0 = .{ .c0 = z0, .c1 = z4, .c2 = z3 }, .c1 = .{ .c0 = z2, .c1 = z1, .c2 = z5 } };
+            }
+            /// a^e for a in the cyclotomic subgroup (e > 0), cyclotomic squarings.
+            fn powU64Cyc(a: Fp12, comptime e: u64) Fp12 {
+                comptime std.debug.assert(e > 0);
+                var result = a;
+                var i: u6 = 63 - @clz(e);
+                while (i > 0) {
+                    i -= 1;
+                    result = result.cyclotomicSqr();
+                    if ((e >> i) & 1 == 1) result = result.mul(a);
+                }
+                return result;
+            }
             fn powU64(a: Fp12, e: u64) Fp12 {
                 var result = Fp12.one;
                 var i: u7 = 64;
@@ -482,6 +526,109 @@ pub fn Bn254(comptime Fp: type, comptime fast_final_exp: bool) type {
         const G1 = Jacobian(Fp);
         const G2 = Jacobian(Fp2);
 
+        // ---------------- G1 scalar multiplication (GLV) ----------------
+        //
+        // φ(x, y) = (β·x, y) is an endomorphism of E(Fp) with φ(P) = λ·P on G1
+        // (β³ = 1 in Fp, λ² + λ + 1 = 0 mod r; this (β, λ) pairing is checked by
+        // a unit test). k is split as k ≡ k1 + k2·λ (mod r) with |k1|, |k2| < 2^128
+        // using the short lattice basis (a1, b1), (a2, b2) of {(u, v) : u + v·λ ≡ 0},
+        // then k·P = k1·P + k2·φ(P) is evaluated with interleaved width-5 wNAF:
+        // 128 doublings instead of 254, and ~1/6 additions per bit per half.
+        // Every G1 point has order r (cofactor 1), so k need not be reduced first.
+
+        const glv_beta: Fp = Fp.fromInt(2203960485148121921418603742825762020974279258880205651966);
+        pub const glv_lambda: u256 = 4407920970296243842393367215006156084916469457145843978461;
+        const glv_a1: i512 = 9931322734385697763;
+        const glv_b1: i512 = -147946756881789319000765030803803410728;
+        const glv_a2: i512 = 147946756881789319010696353538189108491;
+        const glv_b2: i512 = 9931322734385697763;
+        /// floor(b2·2^256 / r) and floor(−b1·2^256 / r): c_i = (k·g_i) >> 256 is
+        /// round-ish(k·b2 / r) etc. The approximation only perturbs k1, k2 by a few
+        /// lattice units; the bound |k_i| < 2^128 is asserted.
+        const glv_g1: u512 = (@as(u512, @intCast(glv_b2)) << 256) / r;
+        const glv_g2: u512 = (@as(u512, @intCast(-glv_b1)) << 256) / r;
+
+        pub const GlvSplit = struct { k1: u128, neg1: bool, k2: u128, neg2: bool };
+
+        pub fn glvSplit(k: u256) GlvSplit {
+            const c1: i512 = @intCast((@as(u512, k) * glv_g1) >> 256);
+            const c2: i512 = @intCast((@as(u512, k) * glv_g2) >> 256);
+            const k1: i512 = @as(i512, k) - c1 * glv_a1 - c2 * glv_a2;
+            const k2: i512 = -c1 * glv_b1 - c2 * glv_b2;
+            const m1 = @abs(k1);
+            const m2 = @abs(k2);
+            std.debug.assert(m1 >> 128 == 0 and m2 >> 128 == 0);
+            return .{ .k1 = @intCast(m1), .neg1 = k1 < 0, .k2 = @intCast(m2), .neg2 = k2 < 0 };
+        }
+
+        const wnaf_w = 5;
+        const wnaf_len = 130;
+
+        /// Width-5 NAF digits of k (little-endian): odd values in [−15, 15] or 0,
+        /// at least 4 zeros after every non-zero digit.
+        fn wnaf(k: u128) [wnaf_len]i8 {
+            var d: [wnaf_len]i8 = @splat(0);
+            var v: u130 = k;
+            var i: usize = 0;
+            while (v != 0) : (i += 1) {
+                if (v & 1 == 1) {
+                    const m: i8 = @intCast(v & 31);
+                    const digit: i8 = if (m >= 16) m - 32 else m;
+                    d[i] = digit;
+                    if (digit > 0) v -= @intCast(digit) else v += @intCast(-digit);
+                }
+                v >>= 1;
+            }
+            return d;
+        }
+
+        fn g1Neg(a: G1) G1 {
+            return .{ .x = a.x, .y = a.y.neg(), .z = a.z };
+        }
+
+        pub fn g1MulGlv(a: G1, k: u256) G1 {
+            if (k == 0 or a.isInf()) return G1.inf;
+            const sp = glvSplit(k);
+            // Odd multiples P, 3P, …, 15P (and their φ images), signs folded in.
+            var t1: [8]G1 = undefined;
+            const base = if (sp.neg1) g1Neg(a) else a;
+            t1[0] = base;
+            const two = base.dbl();
+            for (1..8) |i| t1[i] = t1[i - 1].add(two);
+            var t2: [8]G1 = undefined;
+            for (&t2, t1) |*o, q| {
+                const phi: G1 = .{ .x = q.x.mul(glv_beta), .y = q.y, .z = q.z };
+                o.* = if (sp.neg1 != sp.neg2) g1Neg(phi) else phi;
+            }
+            const d1 = wnaf(sp.k1);
+            const d2 = wnaf(sp.k2);
+            var acc = G1.inf;
+            var i: usize = wnaf_len;
+            while (i > 0) {
+                i -= 1;
+                acc = acc.dbl();
+                inline for (.{ .{ &d1, &t1 }, .{ &d2, &t2 } }) |dt| {
+                    const dg = dt[0][i];
+                    if (dg > 0) acc = acc.add(dt[1][@intCast(dg >> 1)]);
+                    if (dg < 0) acc = acc.add(g1Neg(dt[1][@intCast((-dg) >> 1)]));
+                }
+            }
+            return acc;
+        }
+
+        /// Test helper: compare GLV against plain double-and-add on k·G1.
+        pub fn g1MulBoth(k: u256, x: Fp, y: Fp) struct { glv: struct { x: Fp, y: Fp, inf: bool }, plain: struct { x: Fp, y: Fp, inf: bool } } {
+            const pt = G1.fromAffine(x, y);
+            const a = g1MulGlv(pt, k);
+            const b = pt.mulScalar(k);
+            const aa = if (a.isInf()) null else a.toAffine();
+            const bb = if (b.isInf()) null else b.toAffine();
+            return .{
+                .glv = if (aa) |q| .{ .x = q.x, .y = q.y, .inf = false } else .{ .x = Fp.zero, .y = Fp.zero, .inf = true },
+                .plain = if (bb) |q| .{ .x = q.x, .y = q.y, .inf = false } else .{ .x = Fp.zero, .y = Fp.zero, .inf = true },
+            };
+        }
+
         /// 3 / ξ
         const twist_b: Fp2 = Fp2.fromInts(3, 0).mul(xi.inv());
 
@@ -511,7 +658,7 @@ pub fn Bn254(comptime Fp: type, comptime fast_final_exp: bool) type {
             const y: Fp2 = .{ .c1 = try readFp(b[64..96]), .c0 = try readFp(b[96..128]) };
             if (x.isZero() and y.isZero()) return .{ .x = x, .y = y, .inf = true };
             if (!y.sqr().eql(x.sqr().mul(x).add(twist_b))) return error.InvalidInput;
-            if (!G2.fromAffine(x, y).mulScalar(r).isInf()) return error.InvalidInput;
+            if (!g2InSubgroupJ(G2.fromAffine(x, y))) return error.InvalidInput;
             return .{ .x = x, .y = y, .inf = false };
         }
 
@@ -668,9 +815,10 @@ pub fn Bn254(comptime Fp: type, comptime fast_final_exp: bool) type {
             const fp = t1.frob();
             const fp2 = fp.frob();
             const fp3 = fp2.frob();
-            const fu = t1.powU64(bn_x);
-            const fu2 = fu.powU64(bn_x);
-            const fu3 = fu2.powU64(bn_x);
+            // Everything below lives in the cyclotomic subgroup.
+            const fu = t1.powU64Cyc(bn_x);
+            const fu2 = fu.powU64Cyc(bn_x);
+            const fu3 = fu2.powU64Cyc(bn_x);
             const y3 = fu.frob().conj();
             const fu2p = fu2.frob();
             const fu3p = fu3.frob();
@@ -682,13 +830,13 @@ pub fn Bn254(comptime Fp: type, comptime fast_final_exp: bool) type {
             const y4 = fu.mul(fu2p).conj();
             const y6 = fu3.mul(fu3p).conj();
 
-            var t0 = y6.sqr().mul(y4).mul(y5);
+            var t0 = y6.cyclotomicSqr().mul(y4).mul(y5);
             var u = y3.mul(y5).mul(t0);
             t0 = t0.mul(y2);
-            u = u.sqr().mul(t0).sqr();
+            u = u.cyclotomicSqr().mul(t0).cyclotomicSqr();
             t0 = u.mul(y1);
             u = u.mul(y0);
-            t0 = t0.sqr().mul(u);
+            t0 = t0.cyclotomicSqr().mul(u);
             return t0;
         }
 
@@ -720,7 +868,7 @@ pub fn Bn254(comptime Fp: type, comptime fast_final_exp: bool) type {
             const a = decodeG1(buf[0..64]) catch return null;
             const k = std.mem.readInt(u256, buf[64..96], .big);
             const ja = if (a.inf) G1.inf else G1.fromAffine(a.x, a.y);
-            encodeG1(try out.addManyAsArray(gpa, 64), ja.mulScalar(k));
+            encodeG1(try out.addManyAsArray(gpa, 64), if (use_glv) g1MulGlv(ja, k) else ja.mulScalar(k));
             return cost;
         }
 
@@ -743,9 +891,81 @@ pub fn Bn254(comptime Fp: type, comptime fast_final_exp: bool) type {
             return cost;
         }
 
+        /// ψ = untwist ∘ Frobenius ∘ twist on E'(Fp2), in Jacobian coordinates:
+        /// (X, Y, Z) ↦ (X̄·γ₂, Ȳ·γ₃, Z̄) (affine x = X/Z² so conjugating Z is consistent).
+        fn psi(a: G2) G2 {
+            return .{ .x = a.x.conj().mul(gamma[2]), .y = a.y.conj().mul(gamma[3]), .z = a.z.conj() };
+        }
+
+        /// Q ∈ G2 ⇔ [x+1]Q + ψ([x]Q) + ψ²([x]Q) = ψ³([2x]Q) for BN curves
+        /// (El Housni–Guillevic–Piellard, eprint 2022/348, §5.1; as in gnark-crypto).
+        /// One 63-bit scalar multiplication instead of the 254-bit [r]Q.
+        /// The reference instance keeps [r]Q = O; unit tests compare both on
+        /// subgroup points, random twist points and G2 + cofactor-torsion mixes.
+        fn g2InSubgroupJ(q: G2) bool {
+            if (!use_glv) return q.mulScalar(r).isInf();
+            if (q.isInf()) return true;
+            const xq = q.mulScalar(bn_x);
+            const lhs = xq.add(q).add(psi(xq)).add(psi(psi(xq)));
+            const rhs = psi(psi(psi(xq.dbl())));
+            return g2Eql(lhs, rhs);
+        }
+
+        /// Projective equality of Jacobian points (X1·Z2² = X2·Z1², Y1·Z2³ = Y2·Z1³).
+        fn g2Eql(a: G2, b: G2) bool {
+            if (a.isInf() or b.isInf()) return a.isInf() and b.isInf();
+            const z1z1 = a.z.sqr();
+            const z2z2 = b.z.sqr();
+            if (!a.x.mul(z2z2).eql(b.x.mul(z1z1))) return false;
+            return a.y.mul(z2z2.mul(b.z)).eql(b.y.mul(z1z1.mul(a.z)));
+        }
+
         /// Bench/test helper: the G2 subgroup check used by `decodeG2`.
         pub fn g2InSubgroup(q: TwistPt) bool {
+            return g2InSubgroupJ(G2.fromAffine(q.x, q.y));
+        }
+
+        /// Test helper: the plain [r]Q = O check.
+        pub fn g2InSubgroupPlain(q: TwistPt) bool {
             return G2.fromAffine(q.x, q.y).mulScalar(r).isInf();
+        }
+
+        /// Test helper: [k]Q (+ T) in affine, for building subgroup / non-subgroup points.
+        pub fn g2MulAdd(q: TwistPt, k: u256, t: ?TwistPt) ?TwistPt {
+            var acc = G2.fromAffine(q.x, q.y).mulScalar(k);
+            if (t) |tt| acc = acc.add(G2.fromAffine(tt.x, tt.y));
+            if (acc.isInf()) return null;
+            const a = acc.toAffine();
+            return .{ .x = a.x, .y = a.y };
+        }
+
+        /// Test helper: a point on the twist with the given x, if x³ + b' is a square
+        /// (Fp2 square root for p ≡ 3 mod 4, Adj–Rodríguez-Henríquez Alg. 9).
+        pub fn twistPointAt(x: Fp2) ?TwistPt {
+            const rhs = x.sqr().mul(x).add(twist_b);
+            const a1 = fp2Pow(rhs, (p - 3) / 4);
+            const alpha = a1.sqr().mul(rhs);
+            const a0 = alpha.conj().mul(alpha); // α^p · α
+            const minus_one = Fp2.one.neg();
+            if (a0.eql(minus_one)) return null;
+            const x0 = a1.mul(rhs);
+            const y = if (alpha.eql(minus_one))
+                Fp2.mul(.{ .c0 = Fp.zero, .c1 = Fp.one }, x0)
+            else
+                fp2Pow(Fp2.one.add(alpha), (p - 1) / 2).mul(x0);
+            if (!y.sqr().eql(rhs)) return null;
+            return .{ .x = x, .y = y };
+        }
+
+        fn fp2Pow(a: Fp2, e: u256) Fp2 {
+            var acc = Fp2.one;
+            var i: usize = 256;
+            while (i > 0) {
+                i -= 1;
+                acc = acc.sqr();
+                if ((e >> @intCast(i)) & 1 == 1) acc = acc.mul(a);
+            }
+            return acc;
         }
 
         /// Test helper: G1 and G2 generators.
@@ -842,4 +1062,125 @@ test "fast pairing (projective loop) equals affine reference, several points" {
         // Affine loop on the fast field must agree too (isolates field vs loop bugs).
         try expectSamePairing(e_ref, fast.finalExp(fast.millerLoopAffine(gf.g2, pf.x, pf.y)));
     }
+}
+
+test "GLV constants: beta is a cube root of unity, lambda a root of x^2+x+1, phi(G) = lambda*G" {
+    const P: comptime_int = p;
+    const R: comptime_int = r;
+    const beta: u512 = 2203960485148121921418603742825762020974279258880205651966;
+    try testing.expectEqual(@as(u512, 1), beta * beta % P * beta % P);
+    const lam: u512 = fast.glv_lambda;
+    try testing.expectEqual(@as(u512, 0), (lam * lam + lam + 1) % R);
+    // φ(G) = (β·1, 2) must equal λ·G (plain double-and-add on the reference field).
+    const lg = reference.g1Mul(fast.glv_lambda);
+    try testing.expectEqual(@as(u256, @intCast(beta)), lg.x.toInt());
+    try testing.expectEqual(@as(u256, 2), lg.y.toInt());
+}
+
+test "GLV split reconstructs k mod r with 128-bit halves" {
+    var prng = std.Random.DefaultPrng.init(0x61b);
+    const rnd = prng.random();
+    const R: i1024 = r;
+    const lam: i1024 = fast.glv_lambda;
+    var ks: [2006]u256 = undefined;
+    for (ks[0..2000]) |*k| k.* = rnd.int(u256);
+    ks[2000..].* = .{ 0, 1, r - 1, r, r + 1, std.math.maxInt(u256) };
+    for (ks) |k| {
+        const sp = fast.glvSplit(k);
+        const k1: i1024 = if (sp.neg1) -@as(i1024, sp.k1) else sp.k1;
+        const k2: i1024 = if (sp.neg2) -@as(i1024, sp.k2) else sp.k2;
+        try testing.expectEqual(@mod(@as(i1024, k), R), @mod(k1 + k2 * lam, R));
+    }
+}
+
+test "GLV ecMul equals plain double-and-add (fast field) and the reference" {
+    var prng = std.Random.DefaultPrng.init(0xec301);
+    const rnd = prng.random();
+    const g = fast.generators();
+    var ks: [310]u256 = undefined;
+    for (ks[0..300]) |*k| k.* = switch (rnd.uintLessThan(u8, 4)) {
+        0 => rnd.int(u256),
+        1 => rnd.int(u256) % r,
+        2 => rnd.int(u128),
+        else => rnd.int(u16),
+    };
+    ks[300..].* = .{ 0, 1, 2, 15, 16, r - 1, r, r + 1, fast.glv_lambda, std.math.maxInt(u256) };
+    // Base points: G and a few random multiples of it.
+    var bases: [4]struct { x: fast.F, y: fast.F } = undefined;
+    bases[0] = .{ .x = g.g1x, .y = g.g1y };
+    for (bases[1..]) |*b| {
+        const q = fast.g1Mul(rnd.int(u256) % r);
+        b.* = .{ .x = q.x, .y = q.y };
+    }
+    for (bases) |b| for (ks) |k| {
+        const res = fast.g1MulBoth(k, b.x, b.y);
+        try testing.expectEqual(res.plain.inf, res.glv.inf);
+        if (!res.plain.inf) {
+            try testing.expectEqual(res.plain.x.toInt(), res.glv.x.toInt());
+            try testing.expectEqual(res.plain.y.toInt(), res.glv.y.toInt());
+        }
+    };
+    // And one end-to-end check against the reference field for k·G.
+    for (ks[0..20]) |k| {
+        const a = fast.g1Mul(k);
+        const res = fast.g1MulBoth(k, g.g1x, g.g1y);
+        if (k % r == 0) continue;
+        const ref = reference.g1Mul(k);
+        try testing.expectEqual(ref.x.toInt(), res.glv.x.toInt());
+        try testing.expectEqual(ref.y.toInt(), res.glv.y.toInt());
+        try testing.expectEqual(a.x.toInt(), res.glv.x.toInt());
+    }
+}
+
+test "cyclotomic squaring equals Fp12 squaring in the cyclotomic subgroup; finalExp agrees" {
+    const B = fast;
+    var prng = std.Random.DefaultPrng.init(0xc1c10);
+    const rnd = prng.random();
+    const g = B.generators();
+    for (0..6) |_| {
+        const q = B.g1Mul(rnd.int(u256) % r);
+        const f = B.millerLoop(g.g2, q.x, q.y);
+        // Easy part: f^((p^6−1)(p^2+1)) is in the cyclotomic subgroup.
+        var c = f.conj().mul(f.inv());
+        c = c.frob().frob().mul(c);
+        var x = c;
+        for (0..5) |_| {
+            try testing.expect(x.cyclotomicSqr().eql(x.sqr()));
+            x = x.sqr().mul(c);
+        }
+        try testing.expect(B.finalExpFast(f).eql(B.finalExpPlain(f)));
+    }
+}
+
+test "G2 subgroup check (psi endomorphism) agrees with [r]Q = O" {
+    const B = fast;
+    var prng = std.Random.DefaultPrng.init(0x62);
+    const rnd = prng.random();
+    const g = B.generators();
+    // In G2: multiples of the generator.
+    for ([_]u256{ 1, 2, 3, r - 1, rnd.int(u256) % r, rnd.int(u256) % r }) |k| {
+        const q = B.g2MulAdd(g.g2, k, null).?;
+        try testing.expect(B.g2InSubgroupPlain(q));
+        try testing.expect(B.g2InSubgroup(q));
+    }
+    // Random twist points (almost surely outside G2), their cofactor-torsion parts
+    // T = [r]P, and mixes G2 + T: both checks must agree on every one.
+    var found: usize = 0;
+    var outside: usize = 0;
+    while (found < 24) {
+        const x = B.Fp2{ .c0 = B.F.fromInt(rnd.int(u256) % p), .c1 = B.F.fromInt(rnd.int(u256) % p) };
+        const pt = B.twistPointAt(x) orelse continue;
+        found += 1;
+        const plain = B.g2InSubgroupPlain(pt);
+        try testing.expectEqual(plain, B.g2InSubgroup(pt));
+        if (!plain) outside += 1;
+        if (B.g2MulAdd(pt, r, null)) |t| {
+            try testing.expectEqual(B.g2InSubgroupPlain(t), B.g2InSubgroup(t));
+            try testing.expect(!B.g2InSubgroup(t));
+            const mix = B.g2MulAdd(g.g2, rnd.int(u256) % r, t) orelse continue;
+            try testing.expect(!B.g2InSubgroupPlain(mix));
+            try testing.expect(!B.g2InSubgroup(mix));
+        }
+    }
+    try testing.expect(outside >= 20);
 }
