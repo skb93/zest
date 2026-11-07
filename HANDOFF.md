@@ -26,6 +26,7 @@ cd ../zest-vectors/eest-develop/fixtures/blockchain_tests && ../../../../zest/zi
 # disk-backed state (scratch dir on tmpfs is fine; per-test DBs are deleted)
 zest-blocktest --fork Osaka --db /tmp/zbt --cold --verify-root .     # all reads hit LMDB
 zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --verify-root .  # exercises branch records
+zest-blocktest --fork Osaka --witness .                                   # every block again on partial tries
 ```
 Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (state + blockchain tests only).
 
@@ -50,11 +51,13 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (s
    changesets for reorgs (today a committed block cannot be undone), cache eviction smarter than
    "drop everything above `cache_limit`".
 3b. **Speed round (11-07, 5 parallel agents + Gemini 4 Argon review)** — see README Benchmarks:
-   2.8× exec+root on mainnet-50. Open review items to do next (verified, not yet fixed):
-   `Account.isEmpty`/`Evm.create` use `code.len` (witness accounts with omitted code look empty →
-   use `code_hash`); `hasStorage` ignores `storage_root` when `backend == null` (EIP-7610 in witness
-   mode); `rollbackBlock` in witness mode (AccountPre lacks storage_root/fresh); `zest-blocktest
-   --witness` to run all EEST through partial tries; lazy on-miss witness reads in State.
+   2.8× exec+root on mainnet-50. Review consensus items FIXED (11-07, each with a unit test that fails
+   without it): emptiness by `code_hash` (witness accounts without bytecode), `hasStorage` in witness
+   mode (EIP-7610), witness rollback of a deleted account (AccountPre keeps storage_root/fresh).
+   **`zest-blocktest --witness`** runs every EEST block a second time on partial tries built from an
+   exported witness (same verdict required; rejected blocks must roll back to the exact pre-root):
+   Osaka 21,667 / Prague 20,859 pass; mutation (drop storage nodes) → 5,569 failures.
+   Still open: lazy on-miss witness reads in State (unprovable reads must hard-fail).
    Full review: /home/eth/zest-vectors/review-argon-2026-11-07.md (outside the repo).
 4. **Disk-store speed** (~180 ms/block on the synthetic bench vs 44 ms in RAM; breakdown in README):
    parallel storage-root computation, multi-lane Keccak, record size, overlapped commit.

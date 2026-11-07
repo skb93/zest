@@ -37,8 +37,10 @@ pub const Account = struct {
     /// Disk mode: storage root in the database when loaded.
     storage_root: Hash = trie.empty_root,
 
+    /// EIP-161 emptiness. Uses the code *hash*: a witness-loaded account may
+    /// carry its hash without its bytecode (witnesses omit code never loaded).
     pub fn isEmpty(a: *const Account) bool {
-        return a.nonce == 0 and a.balance == 0 and a.code.len == 0;
+        return a.nonce == 0 and a.balance == 0 and std.mem.eql(u8, &a.code_hash, &P.empty_code_hash);
     }
 };
 
@@ -74,6 +76,9 @@ const AccountPre = struct {
     balance: u256 = 0,
     code: []const u8 = "",
     code_hash: Hash = P.empty_code_hash,
+    /// Disk/witness modes: block-start storage root and `fresh` flag.
+    storage_root: Hash = trie.empty_root,
+    fresh: bool = true,
     /// Block-start storage of an account deleted during the block (owned here
     /// until the block is finalised or rolled back).
     moved_storage: ?Storage = null,
@@ -243,7 +248,9 @@ pub const State = struct {
         const a = s.get(addr) orelse return false;
         var it = a.storage.valueIterator();
         while (it.next()) |v| if (v.* != 0) return true;
-        if (s.backend == null or a.fresh) return false;
+        // In memory without a witness, `storage` is complete; disk and witness
+        // modes hold only cached slots, so the stored root decides (EIP-7610).
+        if ((s.backend == null and s.witness_nodes == null) or a.fresh) return false;
         return !std.mem.eql(u8, &a.storage_root, &trie.empty_root);
     }
 
@@ -516,6 +523,8 @@ pub const State = struct {
             .balance = a.balance,
             .code = a.code,
             .code_hash = a.code_hash,
+            .storage_root = a.storage_root,
+            .fresh = a.fresh,
         } else .{ .existed = false };
     }
 
@@ -792,11 +801,24 @@ pub const State = struct {
             a.balance = pre.balance;
             a.code = pre.code;
             a.code_hash = pre.code_hash;
+            a.storage_root = pre.storage_root;
+            a.fresh = pre.fresh;
             if (pre.moved_storage) |ms| {
                 a.storage.deinit(s.gpa);
                 a.storage = ms;
                 pre.moved_storage = null;
             }
+            // Witness mode: a deleted account's storage is only partly known, so
+            // `syncTries` must not rebuild it from `storage`; return its trie to
+            // the block-start root instead (the slot replay below is then a no-op).
+            if (pre.deleted_in_block) if (s.witness_nodes) |wn| {
+                if (s.storage_tries.fetchRemove(addr)) |kv| {
+                    var t = kv.value;
+                    t.deinit();
+                }
+                try s.storage_tries.put(s.gpa, addr, try mpt.Trie.fromRoot(s.gpa, pre.storage_root, wn));
+                pre.deleted_in_block = false;
+            };
         }
         for (s.block_slots.keys(), s.block_slots.values()) |slot, v| {
             const pre = s.block_accounts.get(slot.addr).?;
@@ -910,4 +932,74 @@ test "syncTries: unchanged keys skipped, rollback after commitRoot restores the 
     try s.rollbackBlock();
     try std.testing.expectEqual(r0, try s.stateRoot(gpa));
     try std.testing.expectEqual(r0, try s.commitRoot());
+}
+
+test "witness: an account known only by its code hash is not empty" {
+    const gpa = std.testing.allocator;
+    var s = State.init(gpa);
+    defer s.deinit();
+    const addr: Address = @splat(0x44);
+    const a = try s.getOrCreate(addr);
+    a.code_hash = P.keccak("\x60\x00"); // bytecode omitted by the witness
+    a.fresh = false;
+    s.endTx();
+    try std.testing.expect(!s.isDead(addr));
+    try std.testing.expectEqual(P.keccak("\x60\x00"), s.codeHash(addr));
+    try s.addBalance(addr, 0); // a zero-value touch must not delete it (EIP-161)
+    s.endTx();
+    try std.testing.expect(s.exists(addr));
+}
+
+/// Full in-memory state → (root, witness nodes): one account with `n` slots.
+fn witnessFixture(gpa: Allocator, ar: Allocator, addr: Address, n: u256, nodes: *mpt.NodeMap) !struct { root: Hash, sroot: Hash } {
+    var full = State.init(gpa);
+    defer full.deinit();
+    _ = try full.getOrCreate(addr); // empty account (EIP-161) that still has storage
+    for (1..@intCast(n + 1)) |k| try full.sstore(addr, k, k * 10);
+    full.endTx();
+    try full.enableTracking();
+    try full.account_trie.?.exportNodes(nodes, ar);
+    try full.storage_tries.getPtr(addr).?.exportNodes(nodes, ar);
+    return .{ .root = try full.account_trie.?.rootHash(), .sroot = try full.storage_tries.getPtr(addr).?.rootHash() };
+}
+
+test "witness: hasStorage sees storage known only by its root (EIP-7610)" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const addr: Address = @splat(0x55);
+    var nodes: mpt.NodeMap = .empty;
+    const fx = try witnessFixture(gpa, arena.allocator(), addr, 3, &nodes);
+    var w = State.init(gpa);
+    defer w.deinit();
+    const a = try w.getOrCreate(addr);
+    a.storage_root = fx.sroot;
+    a.fresh = false;
+    w.endTx();
+    try w.enableWitnessTracking(fx.root, &nodes);
+    try std.testing.expect(w.hasStorage(addr));
+}
+
+test "witness: rollback of a deleted account restores its storage trie" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const addr: Address = @splat(0x66);
+    var nodes: mpt.NodeMap = .empty;
+    const fx = try witnessFixture(gpa, arena.allocator(), addr, 5, &nodes);
+    var w = State.init(gpa);
+    defer w.deinit();
+    const a = try w.getOrCreate(addr);
+    a.storage_root = fx.sroot;
+    a.fresh = false;
+    try a.storage.put(gpa, 1, 10); // the witness proved only one of its 5 slots
+    w.endTx();
+    try w.enableWitnessTracking(fx.root, &nodes);
+    try w.addBalance(addr, 0); // touch → empty account deleted at end of tx
+    w.endTx();
+    try std.testing.expect(!w.exists(addr));
+    const deleted_root = try w.commitRoot();
+    try std.testing.expect(!std.mem.eql(u8, &deleted_root, &fx.root));
+    try w.rollbackBlock(); // e.g. the header's state root did not match
+    try std.testing.expectEqual(fx.root, try w.commitRoot());
 }

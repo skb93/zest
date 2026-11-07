@@ -198,7 +198,7 @@ pub const Evm = struct {
         _ = try st.warmAddress(addr);
 
         if (st.get(addr)) |a| {
-            if (a.nonce != 0 or a.code.len != 0 or st.hasStorage(addr))
+            if (a.nonce != 0 or !std.mem.eql(u8, &a.code_hash, &P.empty_code_hash) or st.hasStorage(addr))
                 return .{ .status = .failure, .gas_left = 0 };
         }
 

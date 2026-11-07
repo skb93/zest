@@ -599,6 +599,27 @@ pub const Trie = struct {
     }
 
     /// Root hash; re-hashes only dirty nodes.
+    /// Add every node whose reference is a hash to `out`, keyed by that hash
+    /// (e.g. to build a test witness for `fromRoot`). Unexpanded subtrees are
+    /// skipped; their nodes must already be known to the consumer.
+    pub fn exportNodes(t: *Trie, out: *NodeMap, ar: Allocator) !void {
+        _ = try t.rootHash();
+        if (t.root) |r| try t.exportFrom(r, out, ar);
+    }
+
+    fn exportFrom(t: *Trie, n: *Node, out: *NodeMap, ar: Allocator) !void {
+        if (n.kind == .hashed) return;
+        const f = Full.of(n);
+        switch (n.kind) {
+            .leaf, .hashed => {},
+            .ext => try t.exportFrom(f.body.ext, out, ar),
+            .branch => for (f.body.branch) |c| if (c) |x| try t.exportFrom(x, out, ar),
+        }
+        if (!n.cached.is_hash) return;
+        var buf: [stack_enc]u8 = undefined;
+        try out.put(ar, n.cached.buf, try ar.dupe(u8, try t.encode(f, &buf)));
+    }
+
     pub fn rootHash(t: *Trie) !Hash {
         const r = t.root orelse return trie.empty_root;
         const ref = try t.refOf(r);
