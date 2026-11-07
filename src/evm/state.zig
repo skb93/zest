@@ -656,7 +656,10 @@ pub const State = struct {
             } else {
                 // Absent before and after (e.g. SYSTEM_ADDRESS after a system call):
                 // nothing to delete, and a partial trie may hold no proof for it.
-                if (!pre.existed) continue;
+                // Only on the block's first sync: after one (e.g. rollbackBlock
+                // following commitRoot) an account created in the block may have
+                // been inserted and must be removed again.
+                if (!pre.existed and skip_unchanged) continue;
                 try s.account_trie.?.delete(&key);
                 if (s.storage_tries.fetchRemove(addr)) |kv| {
                     var t = kv.value;
@@ -899,6 +902,7 @@ test "syncTries: unchanged keys skipped, rollback after commitRoot restores the 
     try s.sstore(a1, 2, 3);
     try s.addBalance(a1, 1);
     try s.addBalance(a2, 0);
+    try s.addBalance(@splat(0x33), 4); // created in the rejected block: must leave the trie again
     s.endTx();
     const r1 = try s.commitRoot();
     try std.testing.expectEqual(try s.stateRoot(gpa), r1);
