@@ -76,6 +76,9 @@ pub const Message = struct {
     /// Precompile index if the called address is a precompile.
     precompile: ?u16 = null,
     code: []const u8,
+    /// keccak(code) when `code` is account code (enables the cross-call
+    /// jumpdest-analysis cache); null for initcode or unknown provenance.
+    code_hash: ?Hash = null,
     value: u256,
     input: []const u8,
     gas: u64,
@@ -122,6 +125,7 @@ pub const Evm = struct {
         }
         evm.bufs.deinit(evm.gpa);
         evm.pre_out.deinit(evm.gpa);
+        jumpdest_cache.trim();
     }
 
     fn bufsAt(evm: *Evm, depth: usize) !*Bufs {
@@ -135,8 +139,13 @@ pub const Evm = struct {
 
     /// Code that runs when `addr` is called, following an EIP-7702 delegation.
     pub fn executableCode(evm: *Evm, addr: Address) []const u8 {
-        const c = evm.state.code(addr);
-        if (state_mod.delegationTarget(c)) |d| return evm.state.code(d);
+        return evm.executable(addr).code;
+    }
+
+    /// Like `executableCode`, plus the code's hash (for the analysis cache).
+    pub fn executable(evm: *Evm, addr: Address) CodeRef {
+        const c = accountCode(evm.state, addr);
+        if (state_mod.delegationTarget(c.code)) |d| return accountCode(evm.state, d);
         return c;
     }
 
@@ -237,12 +246,15 @@ pub const Evm = struct {
         const b = try evm.bufsAt(msg.depth);
         b.mem.clearRetainingCapacity();
         b.ret.clearRetainingCapacity();
-        try analyzeJumpdests(evm.gpa, msg.code, &b.jumpdests);
+        const jd: []const u64 = if (msg.code_hash) |h| try jumpdest_cache.get(h, msg.code) else blk: {
+            try analyzeJumpdests(evm.gpa, msg.code, &b.jumpdests);
+            break :blk b.jumpdests.items;
+        };
         var f: Frame = .{
             .evm = evm,
             .msg = msg,
             .code = msg.code,
-            .jumpdests = b.jumpdests.items,
+            .jumpdests = jd,
             .stack = &b.stack,
             .mem = &b.mem,
             .ret = &b.ret,
@@ -294,14 +306,67 @@ pub fn create2Address(caller: Address, salt: u256, initcode: []const u8) Address
     return h[12..32].*;
 }
 
+pub const CodeRef = struct { code: []const u8, hash: ?Hash };
+
+/// An account's code and code hash (hash null when there is no code).
+fn accountCode(st: *State, addr: Address) CodeRef {
+    const a = st.get(addr) orelse return .{ .code = "", .hash = null };
+    if (a.code.len == 0) return .{ .code = "", .hash = null };
+    return .{ .code = a.code, .hash = a.code_hash };
+}
+
+/// Jumpdest bitmaps keyed by code hash, shared by every `Evm` on the thread
+/// (content-addressed, so valid across transactions, blocks and states).
+/// Owned by the process-wide `smp_allocator`, independent of any `Evm`'s
+/// allocator. Bitmaps are borrowed by live frames, so the cache is only
+/// trimmed (dropped wholesale past `limit_bytes`) from `Evm.deinit`, when no
+/// frame of that transaction runs any more.
+const JumpdestCache = struct {
+    map: std.AutoHashMapUnmanaged(Hash, []u64) = .empty,
+    bytes: usize = 0,
+    const limit_bytes = 64 << 20;
+    const gpa = std.heap.smp_allocator;
+
+    fn get(c: *JumpdestCache, hash: Hash, code: []const u8) Allocator.Error![]const u64 {
+        if (c.map.get(hash)) |bm| return bm;
+        const n = (code.len + 63) / 64;
+        try c.map.ensureUnusedCapacity(gpa, 1);
+        const bm = try gpa.alloc(u64, n);
+        fillJumpdests(code, bm);
+        c.map.putAssumeCapacityNoClobber(hash, bm);
+        c.bytes += n * 8;
+        return bm;
+    }
+
+    fn trim(c: *JumpdestCache) void {
+        if (c.bytes > limit_bytes) c.clear();
+    }
+
+    fn clear(c: *JumpdestCache) void {
+        var it = c.map.valueIterator();
+        while (it.next()) |bm| gpa.free(bm.*);
+        c.map.clearRetainingCapacity();
+        c.bytes = 0;
+    }
+};
+
+threadlocal var jumpdest_cache: JumpdestCache = .{};
+
 fn analyzeJumpdests(gpa: Allocator, code: []const u8, out: *std.ArrayList(u64)) !void {
     out.clearRetainingCapacity();
     try out.appendNTimes(gpa, 0, (code.len + 63) / 64);
+    fillJumpdests(code, out.items);
+}
+
+/// Set bit i of `out` (zeroed by this function) iff code[i] is a JUMPDEST
+/// that is not PUSH data.
+fn fillJumpdests(code: []const u8, out: []u64) void {
+    @memset(out, 0);
     var i: usize = 0;
     while (i < code.len) {
         const op = code[i];
         if (op == 0x5b) {
-            out.items[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            out[i / 64] |= @as(u64, 1) << @intCast(i % 64);
         } else if (op >= 0x60 and op <= 0x7f) {
             i += op - 0x5f;
         }
@@ -938,10 +1003,10 @@ const Frame = struct {
             if (kind == .call and st.isDead(addr)) cost += 25000;
         }
         const pre = precompiles.index(evm.block.fork, addr);
-        var code = st.code(addr);
-        if (state_mod.delegationTarget(code)) |d| {
+        var code = accountCode(st, addr);
+        if (state_mod.delegationTarget(code.code)) |d| {
             cost += try f.accessCost(d);
-            code = st.code(d);
+            code = accountCode(st, d);
         }
         try f.useGas(cost);
 
@@ -963,7 +1028,8 @@ const Frame = struct {
             .caller = if (kind == .delegatecall) f.msg.caller else self,
             .target = if (kind == .call or kind == .staticcall) addr else self,
             .precompile = pre,
-            .code = code,
+            .code = code.code,
+            .code_hash = code.hash,
             .value = if (kind == .delegatecall) f.msg.value else value,
             .input = f.mem.items[i..][0..il],
             .gas = child_gas,
