@@ -32,20 +32,62 @@ pub const NodeError = Allocator.Error || rlp.Error || error{ BadTrieNode, Missin
 /// and the key whose put/delete needed it.
 pub threadlocal var last_missing: struct { node: Hash = @splat(0), key: Hash = @splat(0), delete: bool = false } = .{};
 
+/// Node header: what child pointers point at. An unexpanded (`hashed`) node is
+/// only this header (its hash is `cached`); every other kind is the `node`
+/// field of a `Full`. Keeping hashed nodes small matters: expanding one witness
+/// branch creates up to 16 of them, and most are never expanded.
 const Node = struct {
     kind: Kind,
     dirty: bool = true,
     path_len: u8 = 0,
-    path: [key_nibbles]u8 = undefined,
-    value: []u8 = &.{},
-    child: ?*Node = null,
-    children: [16]?*Node = @splat(null),
     cached: NodeRef = undefined,
+};
 
-    fn pathSlice(n: *const Node) []const u8 {
-        return n.path[0..n.path_len];
+/// Leaf values up to this size live inside the node (state-trie values are
+/// at most ~110 bytes: account RLP; storage values at most 33).
+const inline_cap = 112;
+
+const Value = struct {
+    len: u32 = 0,
+    /// Capacity of `big` (out-of-line storage from the trie's pool, for values > `inline_cap`).
+    cap: u32 = 0,
+    big: ?[*]u8 = null,
+    buf: [inline_cap]u8 = undefined,
+};
+
+const Full = struct {
+    node: Node,
+    path: [key_nibbles]u8 = undefined,
+    body: union {
+        leaf: Value,
+        ext: *Node,
+        branch: [16]?*Node,
+    } = undefined,
+
+    fn of(n: *Node) *Full {
+        std.debug.assert(n.kind != .hashed);
+        return @alignCast(@fieldParentPtr("node", n));
+    }
+
+    fn pathSlice(f: *const Full) []const u8 {
+        return f.path[0..f.node.path_len];
+    }
+
+    fn value(f: *const Full) []const u8 {
+        const v = &f.body.leaf;
+        return if (v.len <= inline_cap) v.buf[0..v.len] else v.big.?[0..v.len];
     }
 };
+
+/// Slot for a lone `hashed` node in the pool (header size rounded to 8).
+const small_slot = std.mem.alignForward(usize, @sizeOf(Node), 8);
+const full_slot = std.mem.alignForward(usize, @sizeOf(Full), 8);
+const FreeSlot = struct { next: ?*FreeSlot };
+const Chunk = struct { next: ?*Chunk, words: usize };
+const first_chunk = 4096;
+const max_chunk = 1 << 20;
+/// Largest encoding refOf builds on the stack: a full branch is 3 + 16·33 + 1 bytes.
+const stack_enc = 544;
 
 /// Read-only proof walk: the value at `key` under `root`, null if the nodes
 /// prove it absent, `error.MissingTrieNode` if the path leaves the known nodes.
@@ -99,6 +141,11 @@ fn resolveRef(nodes: *const NodeMap, ref: rlp.Item) NodeError!?rlp.Item {
     return try rlp.decode(nodes.get(b[0..32].*) orelse return error.MissingTrieNode);
 }
 
+/// Nodes (and out-of-line values) come from a per-trie pool: bump-allocated
+/// chunks plus free lists, so a node costs a pointer bump instead of a general
+/// allocation, and `deinit` frees a few chunks instead of walking the tree.
+/// Deleted nodes are reused; a value that outgrows its out-of-line buffer leaves
+/// the old one in the pool until `deinit` (state values never exceed `inline_cap`).
 pub const Trie = struct {
     gpa: Allocator,
     root: ?*Node = null,
@@ -107,6 +154,12 @@ pub const Trie = struct {
     scratch: std.ArrayList(u8) = .empty,
     /// Source for expanding `hashed` nodes (partial tries only).
     nodes: ?*const NodeMap = null,
+    // Pool state.
+    chunks: ?*Chunk = null,
+    cur: usize = 0,
+    end: usize = 0,
+    next_chunk: usize = first_chunk,
+    free_full: ?*FreeSlot = null,
 
     pub fn init(gpa: Allocator) Trie {
         return .{ .gpa = gpa };
@@ -115,35 +168,123 @@ pub const Trie = struct {
     /// A partial trie with root `root`, expanding nodes from `nodes` on demand.
     pub fn fromRoot(gpa: Allocator, root: Hash, nodes: *const NodeMap) !Trie {
         var t: Trie = .{ .gpa = gpa, .nodes = nodes };
+        errdefer t.deinit();
         if (!std.mem.eql(u8, &root, &trie.empty_root)) t.root = try t.hashedNode(root);
         return t;
     }
 
+    pub fn deinit(t: *Trie) void {
+        var c = t.chunks;
+        while (c) |ch| {
+            c = ch.next;
+            const words: [*]u64 = @ptrCast(ch);
+            t.gpa.free(words[0..ch.words]);
+        }
+        t.scratch.deinit(t.gpa);
+        t.* = undefined;
+    }
+
+    // --- pool ---
+
+    fn bump(t: *Trie, size: usize) Allocator.Error![*]align(8) u8 {
+        const sz = std.mem.alignForward(usize, size, 8);
+        if (t.end - t.cur < sz) {
+            var len = t.next_chunk;
+            while (len < sz + @sizeOf(Chunk)) len *= 2;
+            t.next_chunk = @min(len * 2, max_chunk);
+            const mem = try t.gpa.alloc(u64, len / 8);
+            const ch: *Chunk = @ptrCast(mem.ptr);
+            ch.* = .{ .next = t.chunks, .words = mem.len };
+            t.chunks = ch;
+            t.cur = @intFromPtr(mem.ptr) + @sizeOf(Chunk);
+            t.end = @intFromPtr(mem.ptr) + len;
+        }
+        const p = t.cur;
+        t.cur += sz;
+        return @ptrFromInt(p);
+    }
+
+    fn allocFull(t: *Trie) Allocator.Error!*Full {
+        if (t.free_full) |s| {
+            t.free_full = s.next;
+            return @ptrCast(s);
+        }
+        return @ptrCast(try t.bump(full_slot));
+    }
+
+    fn freeFull(t: *Trie, f: *Full) void {
+        const s: *FreeSlot = @ptrCast(f);
+        s.next = t.free_full;
+        t.free_full = s;
+    }
+
     fn hashedNode(t: *Trie, h: Hash) Allocator.Error!*Node {
-        const n = try t.gpa.create(Node);
+        const n: *Node = @ptrCast(try t.bump(small_slot));
         n.* = .{ .kind = .hashed, .dirty = false, .cached = .{ .len = 32, .is_hash = true, .buf = h } };
         return n;
     }
 
-    /// Replace a `hashed` node, in place, by its decoded content.
-    fn expand(t: *Trie, n: *Node) NodeError!void {
-        if (n.kind != .hashed) return;
+    fn newFull(t: *Trie, kind: Kind, path: []const u8) Allocator.Error!*Full {
+        const f = try t.allocFull();
+        f.* = .{ .node = .{ .kind = kind, .path_len = @intCast(path.len) } };
+        @memcpy(f.path[0..path.len], path);
+        switch (kind) {
+            .branch => f.body = .{ .branch = @splat(null) },
+            .leaf => f.body = .{ .leaf = .{} },
+            .ext, .hashed => {}, // caller sets `body.ext`
+        }
+        return f;
+    }
+
+    fn newLeaf(t: *Trie, path: []const u8, value: []const u8) Allocator.Error!*Node {
+        const f = try t.newFull(.leaf, path);
+        try t.setValue(f, value);
+        return &f.node;
+    }
+
+    fn setValue(t: *Trie, f: *Full, value: []const u8) Allocator.Error!void {
+        const v = &f.body.leaf;
+        if (value.len <= inline_cap) {
+            @memcpy(v.buf[0..value.len], value);
+        } else {
+            if (v.big == null or v.cap < value.len) {
+                v.big = try t.bump(value.len);
+                v.cap = @intCast(value.len);
+            }
+            @memcpy(v.big.?[0..value.len], value);
+        }
+        v.len = @intCast(value.len);
+    }
+
+    // --- partial-trie expansion ---
+
+    /// The expanded form of `n`: `n` itself unless it is `hashed`, in which case
+    /// a new node decoded from the witness, which the caller stores where `n`
+    /// was. `n` itself stays valid (it is not freed): if a later step fails, the
+    /// parent still points at it and the trie is unchanged.
+    fn expand(t: *Trie, n: *Node) NodeError!*Node {
+        if (n.kind != .hashed) return n;
         const map = t.nodes orelse return error.MissingTrieNode;
         const raw = map.get(n.cached.buf) orelse {
             last_missing.node = n.cached.buf;
             return error.MissingTrieNode;
         };
-        try t.fill(n, try rlp.decode(raw));
-        n.dirty = false; // content still matches the cached hash
+        const f = try t.allocFull();
+        errdefer t.freeFull(f);
+        try t.fill(f, try rlp.decode(raw));
+        f.node.dirty = false; // content still matches the cached hash
+        f.node.cached = n.cached;
+        return &f.node;
     }
 
     /// Child reference inside a node: empty, a 32-byte hash, or an embedded node.
     fn childFrom(t: *Trie, item: rlp.Item) NodeError!?*Node {
         if (item.kind == .list) {
-            const c = try t.gpa.create(Node);
-            c.* = .{ .kind = .leaf };
+            if (item.raw.len >= 32) return error.BadTrieNode; // must have been referenced by hash
+            const c = try t.allocFull();
+            errdefer t.freeFull(c);
             try t.fill(c, item);
-            return c; // embedded: dirty, its ref is recomputed (it is < 32 bytes)
+            return &c.node; // embedded: dirty, its ref is recomputed (it is < 32 bytes)
         }
         const b = try item.bytes();
         if (b.len == 0) return null;
@@ -151,87 +292,68 @@ pub const Trie = struct {
         return try t.hashedNode(b[0..32].*);
     }
 
-    fn fill(t: *Trie, n: *Node, item: rlp.Item) NodeError!void {
+    /// Decode `item` into `f` (overwriting all of it; the result is dirty).
+    fn fill(t: *Trie, f: *Full, item: rlp.Item) NodeError!void {
         var it = try item.list();
-        const len = try it.count();
+        var items: [17]rlp.Item = undefined;
+        var len: usize = 0;
+        while (try it.next()) |x| {
+            if (len == items.len) return error.BadTrieNode;
+            items[len] = x;
+            len += 1;
+        }
         if (len == 17) {
-            n.kind = .branch;
-            n.path_len = 0;
-            n.children = @splat(null);
-            for (0..16) |i| n.children[i] = try t.childFrom((try it.next()).?);
-            if ((try (try it.next()).?.bytes()).len != 0) return error.BadTrieNode; // 32-byte keys: no branch values
+            f.* = .{ .node = .{ .kind = .branch }, .body = .{ .branch = @splat(null) } };
+            var live: usize = 0;
+            for (0..16) |i| {
+                f.body.branch[i] = try t.childFrom(items[i]);
+                live += @intFromBool(f.body.branch[i] != null);
+            }
+            if ((try items[16].bytes()).len != 0) return error.BadTrieNode; // 32-byte keys: no branch values
+            if (live < 2) return error.BadTrieNode; // non-canonical: would be collapsed
             return;
         }
         if (len != 2) return error.BadTrieNode;
-        const hp = try (try it.next()).?.bytes();
+        const hp = try items[0].bytes();
         if (hp.len == 0) return error.BadTrieNode;
         const flag = hp[0] >> 4;
         if (flag > 3) return error.BadTrieNode;
-        var path: [key_nibbles]u8 = undefined;
+        f.* = .{ .node = .{ .kind = if (flag >= 2) .leaf else .ext } };
         var plen: usize = 0;
         if (flag & 1 == 1) {
-            path[0] = hp[0] & 0x0f;
+            f.path[0] = hp[0] & 0x0f;
             plen = 1;
         } else if (hp[0] & 0x0f != 0) return error.BadTrieNode;
         for (hp[1..]) |b| {
             if (plen + 2 > key_nibbles) return error.BadTrieNode;
-            path[plen] = b >> 4;
-            path[plen + 1] = b & 0x0f;
+            f.path[plen] = b >> 4;
+            f.path[plen + 1] = b & 0x0f;
             plen += 2;
         }
-        setPath(n, path[0..plen]);
-        const second = (try it.next()).?;
+        f.node.path_len = @intCast(plen);
         if (flag >= 2) {
-            n.kind = .leaf;
-            n.value = try t.gpa.dupe(u8, try second.bytes());
+            const v = try items[1].bytes();
+            if (v.len == 0) return error.BadTrieNode; // deleted keys are absent, never empty
+            f.body = .{ .leaf = .{} };
+            try t.setValue(f, v);
         } else {
-            n.kind = .ext;
-            n.child = (try t.childFrom(second)) orelse return error.BadTrieNode;
+            if (plen == 0) return error.BadTrieNode; // empty extension
+            f.body = .{ .ext = (try t.childFrom(items[1])) orelse return error.BadTrieNode };
         }
     }
 
-    pub fn deinit(t: *Trie) void {
-        if (t.root) |r| t.freeTree(r);
-        t.scratch.deinit(t.gpa);
-        t.* = undefined;
-    }
-
-    fn freeTree(t: *Trie, n: *Node) void {
-        switch (n.kind) {
-            .leaf => t.gpa.free(n.value),
-            .ext => t.freeTree(n.child.?),
-            .branch => for (n.children) |c| if (c) |x| t.freeTree(x),
-            .hashed => {},
-        }
-        t.gpa.destroy(n);
-    }
-
-    fn newNode(t: *Trie, kind: Kind, path: []const u8) !*Node {
-        const n = try t.gpa.create(Node);
-        n.* = .{ .kind = kind };
-        n.path_len = @intCast(path.len);
-        @memcpy(n.path[0..path.len], path);
-        return n;
-    }
-
-    fn newLeaf(t: *Trie, path: []const u8, value: []const u8) !*Node {
-        const n = try t.newNode(.leaf, path);
-        n.value = try t.gpa.dupe(u8, value);
-        return n;
-    }
-
-    fn setPath(n: *Node, path: []const u8) void {
+    fn setPath(f: *Full, path: []const u8) void {
         var tmp: [key_nibbles]u8 = undefined;
         @memcpy(tmp[0..path.len], path);
-        @memcpy(n.path[0..path.len], tmp[0..path.len]);
-        n.path_len = @intCast(path.len);
+        @memcpy(f.path[0..path.len], tmp[0..path.len]);
+        f.node.path_len = @intCast(path.len);
     }
 
-    fn prependPath(n: *Node, prefix: []const u8) void {
+    fn prependPath(f: *Full, prefix: []const u8) void {
         var tmp: [key_nibbles]u8 = undefined;
         @memcpy(tmp[0..prefix.len], prefix);
-        @memcpy(tmp[prefix.len..][0..n.path_len], n.pathSlice());
-        setPath(n, tmp[0 .. prefix.len + n.path_len]);
+        @memcpy(tmp[prefix.len..][0..f.node.path_len], f.pathSlice());
+        setPath(f, tmp[0 .. prefix.len + f.node.path_len]);
     }
 
     fn nibbles(key: *const Hash) [key_nibbles]u8 {
@@ -252,61 +374,60 @@ pub const Trie = struct {
         t.root = try t.insert(t.root, &path, value);
     }
 
+    /// Ext node `path` over `br`, or `br` itself for an empty path.
+    fn wrap(t: *Trie, path: []const u8, br: *Full) Allocator.Error!*Node {
+        if (path.len == 0) return &br.node;
+        const e = try t.newFull(.ext, path);
+        e.body = .{ .ext = &br.node };
+        return &e.node;
+    }
+
     fn insert(t: *Trie, node: ?*Node, path: []const u8, value: []const u8) !*Node {
-        const n = node orelse {
+        const n = try t.expand(node orelse {
             t.count += 1;
             return t.newLeaf(path, value);
-        };
-        try t.expand(n);
+        });
         n.dirty = true;
+        const f = Full.of(n);
         switch (n.kind) {
             .leaf => {
-                const np = n.pathSlice();
+                const np = f.pathSlice();
                 const common = std.mem.indexOfDiff(u8, np, path) orelse {
                     // Same key: replace the value.
-                    t.gpa.free(n.value);
-                    n.value = try t.gpa.dupe(u8, value);
+                    try t.setValue(f, value);
                     return n;
                 };
-                const br = try t.newNode(.branch, "");
+                const br = try t.newFull(.branch, "");
                 const old_nib = np[common];
-                setPath(n, np[common + 1 ..]);
-                br.children[old_nib] = n;
-                br.children[path[common]] = try t.newLeaf(path[common + 1 ..], value);
+                setPath(f, np[common + 1 ..]);
+                br.body.branch[old_nib] = n;
+                br.body.branch[path[common]] = try t.newLeaf(path[common + 1 ..], value);
                 t.count += 1;
-                return if (common > 0) blk: {
-                    const e = try t.newNode(.ext, path[0..common]);
-                    e.child = br;
-                    break :blk e;
-                } else br;
+                return t.wrap(path[0..common], br);
             },
             .ext => {
-                const np = n.pathSlice();
+                const np = f.pathSlice();
                 const common = std.mem.indexOfDiff(u8, np, path[0..np.len]) orelse {
-                    n.child = try t.insert(n.child, path[np.len..], value);
+                    f.body.ext = try t.insert(f.body.ext, path[np.len..], value);
                     return n;
                 };
-                const br = try t.newNode(.branch, "");
+                const br = try t.newFull(.branch, "");
                 const old_nib = np[common];
                 if (np.len - common - 1 == 0) {
                     // The extension is consumed entirely; its child hangs off the branch.
-                    br.children[old_nib] = n.child;
-                    t.gpa.destroy(n);
+                    br.body.branch[old_nib] = f.body.ext;
+                    t.freeFull(f);
                 } else {
-                    setPath(n, np[common + 1 ..]);
-                    br.children[old_nib] = n;
+                    setPath(f, np[common + 1 ..]);
+                    br.body.branch[old_nib] = n;
                 }
-                br.children[path[common]] = try t.newLeaf(path[common + 1 ..], value);
+                br.body.branch[path[common]] = try t.newLeaf(path[common + 1 ..], value);
                 t.count += 1;
-                return if (common > 0) blk: {
-                    const e = try t.newNode(.ext, path[0..common]);
-                    e.child = br;
-                    break :blk e;
-                } else br;
+                return t.wrap(path[0..common], br);
             },
             .branch => {
                 const nib = path[0];
-                n.children[nib] = try t.insert(n.children[nib], path[1..], value);
+                f.body.branch[nib] = try t.insert(f.body.branch[nib], path[1..], value);
                 return n;
             },
             .hashed => unreachable, // expanded above
@@ -319,41 +440,39 @@ pub const Trie = struct {
         last_missing.delete = true;
         const path = nibbles(key);
         const r = try t.remove(t.root, &path);
-        if (r.changed) {
-            t.root = r.node;
-            t.count -|= 1;
-        }
+        t.root = r.node; // may be an expanded copy even when unchanged
+        if (r.changed) t.count -|= 1;
     }
 
+    /// `node` is the subtree to store in the parent (always: expansion may have
+    /// replaced the old pointer even when nothing was removed).
     const Removed = struct { node: ?*Node, changed: bool };
 
     fn remove(t: *Trie, node: ?*Node, path: []const u8) !Removed {
-        const n = node orelse return .{ .node = null, .changed = false };
-        try t.expand(n);
+        const n = try t.expand(node orelse return .{ .node = null, .changed = false });
+        const f = Full.of(n);
         switch (n.kind) {
             .leaf => {
-                if (!std.mem.eql(u8, n.pathSlice(), path)) return .{ .node = n, .changed = false };
-                t.gpa.free(n.value);
-                t.gpa.destroy(n);
+                if (!std.mem.eql(u8, f.pathSlice(), path)) return .{ .node = n, .changed = false };
+                t.freeFull(f);
                 return .{ .node = null, .changed = true };
             },
             .ext => {
-                const np = n.pathSlice();
+                const np = f.pathSlice();
                 if (!std.mem.startsWith(u8, path, np)) return .{ .node = n, .changed = false };
-                const r = try t.remove(n.child, path[np.len..]);
+                const r = try t.remove(f.body.ext, path[np.len..]);
+                f.body.ext = r.node.?; // a branch with ≥2 children never vanishes
                 if (!r.changed) return .{ .node = n, .changed = false };
-                const c = r.node.?; // a branch with ≥2 children never vanishes
-                try t.expand(c);
+                const c = r.node.?; // the child branch or what it collapsed into: expanded
                 switch (c.kind) {
                     .leaf, .ext => {
                         // Merge this extension's path into the collapsed child.
-                        prependPath(c, np);
+                        prependPath(Full.of(c), np);
                         c.dirty = true;
-                        t.gpa.destroy(n);
+                        t.freeFull(f);
                         return .{ .node = c, .changed = true };
                     },
                     .branch => {
-                        n.child = c;
                         n.dirty = true;
                         return .{ .node = n, .changed = true };
                     },
@@ -362,33 +481,51 @@ pub const Trie = struct {
             },
             .branch => {
                 const nib = path[0];
-                const r = try t.remove(n.children[nib], path[1..]);
+                // If this removal will leave a single child, expand that survivor
+                // *before* anything is freed: a missing witness node then leaves
+                // the trie unchanged. Only a leaf child can vanish (branches keep
+                // ≥2 children, extensions sit above branches).
+                if (f.body.branch[nib]) |c0| {
+                    const c = try t.expand(c0);
+                    f.body.branch[nib] = c;
+                    if (c.kind == .leaf and std.mem.eql(u8, Full.of(c).pathSlice(), path[1..])) {
+                        var live: usize = 0;
+                        var other: usize = 0;
+                        for (f.body.branch, 0..) |x, i| if (x != null) {
+                            live += 1;
+                            if (i != nib) other = i;
+                        };
+                        if (live == 2) f.body.branch[other] = try t.expand(f.body.branch[other].?);
+                    }
+                }
+                const r = try t.remove(f.body.branch[nib], path[1..]);
+                f.body.branch[nib] = r.node;
                 if (!r.changed) return .{ .node = n, .changed = false };
-                n.children[nib] = r.node;
                 n.dirty = true;
                 var live: usize = 0;
                 var last: usize = 0;
-                for (n.children, 0..) |c, i| if (c != null) {
+                for (f.body.branch, 0..) |c, i| if (c != null) {
                     live += 1;
                     last = i;
                 };
                 if (live >= 2) return .{ .node = n, .changed = true };
                 // Collapse a single-child branch. The survivor's kind decides the
                 // shape, so an unexpanded sibling must be expanded (witnesses carry it).
-                const c = n.children[last].?;
-                try t.expand(c);
-                t.gpa.destroy(n);
+                const c = f.body.branch[last].?;
+                std.debug.assert(c.kind != .hashed); // expanded before the removal
                 const prefix = [_]u8{@intCast(last)};
                 switch (c.kind) {
                     .leaf, .ext => {
-                        prependPath(c, &prefix);
+                        prependPath(Full.of(c), &prefix);
                         c.dirty = true;
+                        t.freeFull(f);
                         return .{ .node = c, .changed = true };
                     },
                     .branch => {
-                        const e = try t.newNode(.ext, &prefix);
-                        e.child = c;
-                        return .{ .node = e, .changed = true };
+                        const e = try t.newFull(.ext, &prefix);
+                        e.body = .{ .ext = c };
+                        t.freeFull(f);
+                        return .{ .node = &e.node, .changed = true };
                     },
                     .hashed => unreachable,
                 }
@@ -406,45 +543,84 @@ pub const Trie = struct {
         return trie.keccak(ref.buf[0..ref.len]);
     }
 
-    fn refOf(t: *Trie, n: *Node) !NodeRef {
+    fn refOf(t: *Trie, n: *Node) Allocator.Error!NodeRef {
         if (!n.dirty) return n.cached;
+        const f = Full.of(n);
         // Children first (their refs go into this node's encoding).
-        var child_refs: [16]?NodeRef = @splat(null);
-        var ext_ref: NodeRef = undefined;
         switch (n.kind) {
             .leaf => {},
-            .ext => ext_ref = try t.refOf(n.child.?),
-            .branch => for (n.children, 0..) |c, i| {
-                if (c) |x| child_refs[i] = try t.refOf(x);
+            .ext => _ = try t.refOf(f.body.ext),
+            .branch => for (f.body.branch) |c| if (c) |x| {
+                _ = try t.refOf(x);
             },
             .hashed => unreachable, // never dirty
         }
-        const gpa = t.gpa;
-        const out = &t.scratch;
-        out.clearRetainingCapacity();
-        switch (n.kind) {
+        var buf: [stack_enc]u8 = undefined;
+        n.cached = NodeRef.of(try t.encode(f, &buf));
+        n.dirty = false;
+        return n.cached;
+    }
+
+    /// RLP of `f`; children must be clean. Uses `buf` when it fits, else `scratch`.
+    fn encode(t: *Trie, f: *const Full, buf: *[stack_enc]u8) Allocator.Error![]const u8 {
+        switch (f.node.kind) {
             .leaf, .ext => {
                 var hp: [33]u8 = undefined;
-                const hp_len = trie.hexPrefix(&hp, n.pathSlice(), n.kind == .leaf);
-                const child_len = if (n.kind == .leaf) rlp.bytesLen(n.value) else ext_ref.encodedLen();
-                try rlp.appendListHeader(out, gpa, rlp.bytesLen(hp[0..hp_len]) + child_len);
-                try rlp.appendBytes(out, gpa, hp[0..hp_len]);
-                if (n.kind == .leaf) try rlp.appendBytes(out, gpa, n.value) else try ext_ref.append(out, gpa);
+                const hp_len = trie.hexPrefix(&hp, f.pathSlice(), f.node.kind == .leaf);
+                const second_len = if (f.node.kind == .leaf) rlp.bytesLen(f.value()) else f.body.ext.cached.encodedLen();
+                const payload = rlp.bytesLen(hp[0..hp_len]) + second_len;
+                const total = rlp.headerLen(payload) + payload;
+                const out: []u8 = if (total <= buf.len) buf[0..total] else blk: {
+                    try t.scratch.resize(t.gpa, total);
+                    break :blk t.scratch.items;
+                };
+                var o = rlp.writeHeader(out, 0xc0, payload);
+                o += putBytes(out[o..], hp[0..hp_len]);
+                if (f.node.kind == .leaf) {
+                    o += putBytes(out[o..], f.value());
+                } else {
+                    o += putRef(out[o..], &f.body.ext.cached);
+                }
+                std.debug.assert(o == total);
+                return out;
             },
             .branch => {
                 var payload: usize = 1; // empty value slot
-                for (child_refs) |cr| payload += if (cr) |x| x.encodedLen() else 1;
-                try rlp.appendListHeader(out, gpa, payload);
-                for (child_refs) |cr| {
-                    if (cr) |x| try x.append(out, gpa) else try out.append(gpa, 0x80);
+                for (f.body.branch) |c| payload += if (c) |x| x.cached.encodedLen() else 1;
+                var o = rlp.writeHeader(buf, 0xc0, payload);
+                for (f.body.branch) |c| {
+                    if (c) |x| {
+                        o += putRef(buf[o..], &x.cached);
+                    } else {
+                        buf[o] = 0x80;
+                        o += 1;
+                    }
                 }
-                try out.append(gpa, 0x80);
+                buf[o] = 0x80;
+                return buf[0 .. o + 1];
             },
             .hashed => unreachable,
         }
-        n.cached = NodeRef.of(out.items);
-        n.dirty = false;
-        return n.cached;
+    }
+
+    fn putBytes(out: []u8, b: []const u8) usize {
+        if (b.len == 1 and b[0] < 0x80) {
+            out[0] = b[0];
+            return 1;
+        }
+        const h = rlp.writeHeader(out, 0x80, b.len);
+        @memcpy(out[h..][0..b.len], b);
+        return h + b.len;
+    }
+
+    fn putRef(out: []u8, r: *const NodeRef) usize {
+        if (r.is_hash) {
+            out[0] = 0xa0;
+            out[1..33].* = r.buf;
+            return 33;
+        }
+        @memcpy(out[0..r.len], r.buf[0..r.len]);
+        return r.len;
     }
 };
 
@@ -503,17 +679,26 @@ test "mpt matches from-scratch root under random puts/deletes" {
     try testing.expectEqual(trie.empty_root, try t.rootHash());
 }
 
-/// Test helper: every node of `t` whose reference is a hash, keyed by that hash.
-fn exportNodes(t: *Trie, n: *Node, out: *NodeMap, ar: Allocator) !void {
+/// Test helper: every node of `t` whose reference is a hash, keyed by that hash
+/// (the trie must be clean, i.e. `rootHash` called). Returns the number of
+/// embedded (< 32 byte) nodes seen.
+fn exportNodes(t: *Trie, n: *Node, out: *NodeMap, ar: Allocator) !usize {
+    if (n.kind == .hashed) return 0;
+    const f = Full.of(n);
+    var embedded: usize = 0;
     switch (n.kind) {
         .leaf, .hashed => {},
-        .ext => try exportNodes(t, n.child.?, out, ar),
-        .branch => for (n.children) |c| if (c) |x| try exportNodes(t, x, out, ar),
+        .ext => embedded += try exportNodes(t, f.body.ext, out, ar),
+        .branch => for (f.body.branch) |c| if (c) |x| {
+            embedded += try exportNodes(t, x, out, ar);
+        },
     }
-    if (n.kind == .hashed) return;
-    n.dirty = true; // re-encode this node only (children are clean)
-    const ref = try t.refOf(n);
-    if (ref.is_hash) try out.put(ar, ref.buf, try ar.dupe(u8, t.scratch.items));
+    var buf: [stack_enc]u8 = undefined;
+    const enc = try t.encode(f, &buf);
+    const ref = NodeRef.of(enc);
+    try testing.expectEqualDeep(n.cached, ref);
+    if (ref.is_hash) try out.put(ar, ref.buf, try ar.dupe(u8, enc)) else embedded += 1;
+    return embedded;
 }
 
 test "partial trie (fromRoot + lazy expansion) tracks the full trie" {
@@ -524,16 +709,26 @@ test "partial trie (fromRoot + lazy expansion) tracks the full trie" {
     var prng = std.Random.DefaultPrng.init(0x7e57);
     const rnd = prng.random();
 
-    for (0..20) |round| {
+    for (0..24) |round| {
         // Build a full trie, export its nodes, then mirror every update on a partial copy.
         var full = Trie.init(gpa);
         defer full.deinit();
+        // Rounds 0,1 (mod 4): keys differ early (hashed nodes everywhere).
+        // Rounds 2,3: keys share a 29-byte prefix, so leaves and branches near
+        // the bottom are small enough to be embedded in their parents.
+        const deep = round % 4 >= 2;
         var keys: [400]Hash = undefined;
         for (&keys, 0..) |*k, i| {
-            k.* = @splat(0);
-            rnd.bytes(k[0..3]);
-            if (i % 4 == 0) k[0] = 0xcd; // shared prefixes → extensions
-            k[31] = @intCast(i & 0xff);
+            if (deep) {
+                k.* = @splat(0x5a);
+                rnd.bytes(k[29..32]);
+                if (i % 4 == 0) k[29] = 0xcd;
+            } else {
+                k.* = @splat(0);
+                rnd.bytes(k[0..3]);
+                if (i % 4 == 0) k[0] = 0xcd; // shared prefixes → extensions
+                k[31] = @intCast(i & 0xff);
+            }
         }
         // Small values make embedded (< 32 byte) nodes; large ones force hashing.
         const vlen: usize = if (round % 2 == 0) 2 else 40;
@@ -545,8 +740,8 @@ test "partial trie (fromRoot + lazy expansion) tracks the full trie" {
         }
         const root0 = try full.rootHash();
         var nodes: NodeMap = .empty;
-        if (full.root) |r| try exportNodes(&full, r, &nodes, ar);
-        _ = try full.rootHash();
+        const embedded = if (full.root) |r| try exportNodes(&full, r, &nodes, ar) else 0;
+        if (deep and vlen == 2) try testing.expect(embedded > 50);
 
         // Read-only proofs agree with the full trie for present and absent keys.
         for (&keys) |*k| {
@@ -595,4 +790,157 @@ test "partial trie: a missing node is an error, never a wrong root" {
     try testing.expectEqual(root, try part.rootHash()); // untouched: no expansion needed
     k = @splat(3);
     try testing.expectError(error.MissingTrieNode, part.put(&k, "x"));
+}
+
+test "partial trie: a delete that fails on a missing sibling leaves the trie unchanged" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    // Root branch: nibble 1 = leaf A, nibble 2 = extension "000" over a branch
+    // of B1, B2. Deleting A collapses the root into that extension, which must
+    // be expanded first.
+    var a: Hash = @splat(0x11);
+    var b1: Hash = @splat(0);
+    var b2: Hash = @splat(0);
+    b1[0] = 0x20;
+    b2[0] = 0x20;
+    b2[1] = 0x01;
+    a[0] = 0x10;
+    const v: [40]u8 = @splat(7);
+    var full = Trie.init(gpa);
+    defer full.deinit();
+    for ([_]*const Hash{ &a, &b1, &b2 }) |k| try full.put(k, &v);
+    const root0 = try full.rootHash();
+    var nodes: NodeMap = .empty;
+    _ = try exportNodes(&full, full.root.?, &nodes, ar);
+    // The extension's hash: the only 2-item node with an extension flag.
+    var ext_hash: ?Hash = null;
+    var it = nodes.iterator();
+    while (it.next()) |kv| {
+        var l = try (try rlp.decode(kv.value_ptr.*)).list();
+        if (try l.count() != 2) continue;
+        if ((try (try l.next()).?.bytes())[0] >> 4 < 2) ext_hash = kv.key_ptr.*;
+    }
+    const ext_raw = nodes.fetchRemove(ext_hash.?).?.value;
+
+    var part = try Trie.fromRoot(gpa, root0, &nodes);
+    defer part.deinit();
+    try testing.expectError(error.MissingTrieNode, part.delete(&a));
+    try testing.expectEqual(root0, try part.rootHash());
+    // With the node back, the same delete (and later updates) give the right roots.
+    try nodes.put(ar, ext_hash.?, ext_raw);
+    try full.delete(&a);
+    try part.delete(&a);
+    try testing.expectEqual(try full.rootHash(), try part.rootHash());
+    try full.put(&a, "z");
+    try part.put(&a, "z");
+    try testing.expectEqual(try full.rootHash(), try part.rootHash());
+}
+
+test "partial trie: non-canonical witness nodes are rejected" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const h: Hash = @splat(0x42);
+    var hashref: [33]u8 = undefined;
+    hashref[0] = 0xa0;
+    hashref[1..].* = h;
+    var long_hp: [33]u8 = @splat(0x33);
+    long_hp[0] = 0x20; // even leaf, 64 nibbles
+
+    var cases: [4][]u8 = undefined;
+    var b: std.ArrayList(u8) = .empty;
+    // 1. A branch with a single child.
+    try rlp.appendListHeader(&b, ar, 33 + 16);
+    try b.appendSlice(ar, &hashref);
+    for (0..16) |_| try b.append(ar, 0x80);
+    cases[0] = try b.toOwnedSlice(ar);
+    // 2. An extension with an empty path.
+    try rlp.appendListHeader(&b, ar, 1 + 33);
+    try b.append(ar, 0x00);
+    try b.appendSlice(ar, &hashref);
+    cases[1] = try b.toOwnedSlice(ar);
+    // 3. A leaf with an empty value.
+    try rlp.appendListHeader(&b, ar, 34 + 1);
+    try rlp.appendBytes(&b, ar, &long_hp);
+    try b.append(ar, 0x80);
+    cases[2] = try b.toOwnedSlice(ar);
+    // 4. A branch embedding a >= 32-byte node instead of referencing its hash.
+    var leaf: std.ArrayList(u8) = .empty;
+    long_hp[0] = 0x3f; // odd leaf, 63 nibbles
+    long_hp[1..].* = @splat(0x33);
+    try rlp.appendListHeader(&leaf, ar, 33 + 1);
+    try rlp.appendBytes(&leaf, ar, long_hp[0..32]);
+    try rlp.appendBytes(&leaf, ar, "\x01");
+    try testing.expect(leaf.items.len >= 32);
+    try rlp.appendListHeader(&b, ar, leaf.items.len + 33 + 15);
+    try b.appendSlice(ar, leaf.items);
+    try b.appendSlice(ar, &hashref);
+    for (0..15) |_| try b.append(ar, 0x80);
+    cases[3] = try b.toOwnedSlice(ar);
+
+    for (cases) |raw| {
+        var nodes: NodeMap = .empty;
+        try nodes.put(ar, trie.keccak(raw), raw);
+        var part = try Trie.fromRoot(gpa, trie.keccak(raw), &nodes);
+        defer part.deinit();
+        const k: Hash = @splat(0x01);
+        try testing.expectError(error.BadTrieNode, part.put(&k, "x"));
+    }
+}
+
+test "mpt: values longer than the inline capacity" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    var t = Trie.init(gpa);
+    defer t.deinit();
+    var keys: [64]Hash = undefined;
+    var vals: [64][300]u8 = undefined;
+    var lens: [64]usize = @splat(0);
+    for (&keys) |*k| rnd.bytes(k);
+    for (0..2000) |step| {
+        const i = rnd.uintLessThan(usize, keys.len);
+        if (rnd.uintLessThan(u8, 4) == 0) {
+            try t.delete(&keys[i]);
+            lens[i] = 0;
+        } else {
+            const len = 1 + rnd.uintLessThan(usize, 300);
+            rnd.bytes(vals[i][0..len]);
+            try t.put(&keys[i], vals[i][0..len]);
+            lens[i] = len;
+        }
+        if (step % 50 == 0) {
+            var entries: [64]trie.Entry = undefined;
+            for (&entries, 0..) |*e, j| e.* = .{ .key = &keys[j], .value = vals[j][0..lens[j]] };
+            try testing.expectEqual(try trie.root(gpa, &entries), try t.rootHash());
+        }
+    }
+}
+
+test "mpt: deleted nodes are reused (pool memory stays bounded)" {
+    const gpa = testing.allocator;
+    var t = Trie.init(gpa);
+    defer t.deinit();
+    var k: Hash = @splat(0);
+    const v: [8]u8 = @splat(9);
+    var after_first: usize = 0;
+    for (0..5) |cycle| {
+        for (0..2000) |i| {
+            std.mem.writeInt(u32, k[0..4], @truncate(i *% 2654435761), .big);
+            try t.put(&k, &v);
+        }
+        _ = try t.rootHash();
+        for (0..2000) |i| {
+            std.mem.writeInt(u32, k[0..4], @truncate(i *% 2654435761), .big);
+            try t.delete(&k);
+        }
+        try testing.expectEqual(trie.empty_root, try t.rootHash());
+        var bytes: usize = 0;
+        var c = t.chunks;
+        while (c) |ch| : (c = ch.next) bytes += ch.words * 8;
+        if (cycle == 0) after_first = bytes else try testing.expectEqual(after_first, bytes);
+    }
 }
