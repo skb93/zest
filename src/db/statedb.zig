@@ -23,6 +23,15 @@
 //! flat changes, recomputes every touched storage root and the state root,
 //! and rewrites the branch records it invalidated. Commit makes the block
 //! durable; abort is an exact rollback.
+//!
+//! Roots are computed from the pre-block state with the block's changes as
+//! an in-memory overlay, never from the transaction's own writes. On a clean
+//! transaction the pre-block state is the last commit, so worker threads
+//! (each with its own LMDB read transaction) walk and hash independent tries
+//! — and the 16 top-level subtrees of large ones — while the calling thread
+//! writes the flat state. Storage roots come first (phase 1), then the
+//! account trie (phase 2), then the record writes that depend on them. The
+//! on-disk format is unchanged by this.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -149,6 +158,15 @@ pub const Options = struct {
     record_min: u64 = 64,
     /// Keep a child's reference in its parent record from this many leaves.
     ref_min: u64 = 2,
+    /// Threads for the root computation, the caller included (0: the CPUs
+    /// this process may run on, at most 8).
+    threads: usize = 0,
+    /// Use the extra threads only for blocks that change at least this many
+    /// keys (accounts + slots); smaller blocks run on the caller alone.
+    parallel_min: usize = 256,
+    /// With extra threads, split a trie with at least this many changed keys
+    /// into one task per top-level nibble.
+    split_min: usize = 128,
     lmdb: lmdb.Env.Options = .{},
 };
 
@@ -163,7 +181,25 @@ pub const Db = struct {
     strie: lmdb.Dbi,
     opts: Options,
     txn: ?lmdb.Txn = null,
-    builder: bld.Builder,
+    /// The open write transaction holds writes (it is no longer the last
+    /// committed state, so roots can't be computed from a read snapshot).
+    dirty: bool = false,
+    /// Per-thread scratch for the root computation; [0] is the caller's.
+    workers: []Worker,
+    /// Time spent in `apply`, summed over calls (ns).
+    timing: Timing = .{},
+
+    pub const Timing = struct {
+        applies: u64 = 0,
+        /// Storage roots (with the flat writes on this thread alongside).
+        storage: u64 = 0,
+        flat_writes: u64 = 0,
+        /// Account root (with account + storage record writes alongside).
+        accounts: u64 = 0,
+        account_writes: u64 = 0,
+        /// Everything else: setup, combining split tries, account-trie records.
+        rest: u64 = 0,
+    };
 
     /// `path` must be an existing directory.
     pub fn open(gpa: Allocator, path: [:0]const u8, opts: Options) !Db {
@@ -173,7 +209,11 @@ pub const Db = struct {
         const t = try env.begin(false);
         errdefer t.abort();
         const c = lmdb.flags.create;
-        var db: Db = .{
+        const nthreads = if (opts.threads != 0) opts.threads else @min(8, std.Thread.getCpuCount() catch 1);
+        const workers = try gpa.alloc(Worker, @max(1, nthreads));
+        errdefer gpa.free(workers);
+        for (workers) |*w| w.* = .init(gpa, opts.record_min);
+        const db: Db = .{
             .gpa = gpa,
             .env = env,
             .meta = try t.openDb("meta", c),
@@ -183,16 +223,16 @@ pub const Db = struct {
             .atrie = try t.openDb("atrie", c),
             .strie = try t.openDb("strie", c),
             .opts = opts,
-            .builder = bld.Builder.init(gpa),
+            .workers = workers,
         };
         try t.commit();
-        _ = &db;
         return db;
     }
 
     pub fn close(db: *Db) void {
         db.abort();
-        db.builder.deinit();
+        for (db.workers) |*w| w.deinit();
+        db.gpa.free(db.workers);
         db.env.close();
     }
 
@@ -200,6 +240,7 @@ pub const Db = struct {
     pub fn tx(db: *Db) !lmdb.Txn {
         if (db.txn) |t| return t;
         db.txn = try db.env.begin(false);
+        db.dirty = false;
         return db.txn.?;
     }
 
@@ -248,7 +289,9 @@ pub const Db = struct {
         std.mem.writeInt(u64, v[0..8], h.number, .big);
         v[8..40].* = h.hash;
         v[40..72].* = h.state_root;
-        try (try db.tx()).put(db.meta, "head", &v, 0);
+        const t = try db.tx();
+        db.dirty = true;
+        try t.put(db.meta, "head", &v, 0);
     }
 
     // ------------------------------------------------------------------
@@ -256,25 +299,120 @@ pub const Db = struct {
     // ------------------------------------------------------------------
 
     /// `changes` must be sorted by key, keys unique. Returns the new state root.
+    ///
+    /// Every root is computed from a *base* state plus the changes as an
+    /// in-memory overlay, so the walks never see their own writes. When the
+    /// write transaction is still clean, the base is a read snapshot (the
+    /// last commit): the walks run on worker threads while this thread
+    /// writes the flat changes. Otherwise (a second `apply` in the same
+    /// transaction) the base is the write transaction itself, and all writes
+    /// wait until every root is known.
     pub fn apply(db: *Db, changes: []const AccountChange) !Hash {
-        const t = try db.tx();
-        var arena_state = std.heap.ArenaAllocator.init(db.gpa);
-        defer arena_state.deinit();
-        const ar = arena_state.allocator();
-        var buf: [max_account_len]u8 = undefined;
-        var vbuf: [64]u8 = undefined;
-        const keys = try ar.alloc(Hash, changes.len);
+        const t_start = nowNs();
+        defer {
+            db.timing.applies += 1;
+            db.timing.rest +%= nowNs() - t_start;
+        }
+        const wt = try db.tx();
+        const snap = !db.dirty;
+        db.dirty = true; // from here on the transaction holds (on error: may hold) writes
+        for (db.workers) |*wk| _ = wk.arena.reset(.{ .retain_with_limit = 64 << 20 });
+        const ar = db.workers[0].arena.allocator();
 
+        // Storage roots: computed (a job), emptied (wiped), or kept (null).
+        const sroots = try ar.alloc(?Hash, changes.len);
+        const akeys = try ar.alloc(Hash, changes.len);
+        var nkeys: usize = changes.len;
+        var nstor: usize = 0;
+        for (changes, sroots, akeys) |ch, *r, *k| {
+            k.* = ch.key;
+            r.* = null;
+            if (ch.account == null) continue;
+            nkeys += ch.slots.len;
+            if (ch.slots.len > 0) nstor += 1 else if (ch.wipe_storage) r.* = trie.empty_root;
+        }
+        const nthreads = if (snap and nkeys >= db.opts.parallel_min) db.workers.len else 1;
+        const split_min = if (nthreads > 1) db.opts.split_min else std.math.maxInt(usize);
+
+        const sjobs = try ar.alloc(Job, nstor);
+        {
+            var j: usize = 0;
+            for (changes, 0..) |*ch, i| if (ch.account != null and ch.slots.len > 0) {
+                const keys = try ar.alloc(Hash, ch.slots.len);
+                for (ch.slots, keys) |s, *k| k.* = s.key;
+                sjobs[j] = .{ .sp = .{ .storage = &ch.key }, .changed = keys, .fresh = ch.wipe_storage, .slots = ch.slots, .change = i };
+                j += 1;
+            };
+        }
+        // Largest first, for balance across threads.
+        std.sort.pdq(Job, sjobs, {}, struct {
+            fn f(_: void, a: Job, b: Job) bool {
+                return a.changed.len > b.changed.len;
+            }
+        }.f);
+        var ajob: Job = .{ .sp = .accounts, .changed = akeys, .accounts = changes, .sroots = sroots };
+        const stasks = try makeTasks(ar, sjobs, split_min);
+        const atasks = try makeTasks(ar, (&ajob)[0..1], split_min);
+
+        if (snap) {
+            const Flat = struct {
+                db: *Db,
+                t: lmdb.Txn,
+                changes: []const AccountChange,
+                fn run(m: @This()) !void {
+                    try m.db.writeFlat(m.t, m.changes);
+                }
+            };
+            db.timing.storage += try db.runPhase(stasks, nthreads, wt, true, Flat{ .db = db, .t = wt, .changes = changes }, &db.timing.flat_writes);
+            for (sjobs) |*j| {
+                try db.finishJob(j);
+                sroots[j.change] = j.root;
+            }
+            const Rest = struct {
+                db: *Db,
+                t: lmdb.Txn,
+                changes: []const AccountChange,
+                sroots: []const ?Hash,
+                sjobs: []const Job,
+                fn run(m: @This()) !void {
+                    try m.db.writeAccounts(m.t, m.changes, m.sroots);
+                    for (m.sjobs) |*j| try m.db.writeRecords(m.t, j);
+                }
+            };
+            db.timing.accounts += try db.runPhase(atasks, nthreads, wt, true, Rest{ .db = db, .t = wt, .changes = changes, .sroots = sroots, .sjobs = sjobs }, &db.timing.account_writes);
+            try db.finishJob(&ajob);
+            try db.writeRecords(wt, &ajob);
+        } else {
+            const None = struct {
+                fn run(_: @This()) !void {}
+            };
+            db.timing.storage += try db.runPhase(stasks, 1, wt, false, None{}, null);
+            for (sjobs) |*j| {
+                try db.finishJob(j);
+                sroots[j.change] = j.root;
+            }
+            db.timing.accounts += try db.runPhase(atasks, 1, wt, false, None{}, null);
+            try db.finishJob(&ajob);
+            try db.writeFlat(wt, changes);
+            try db.writeAccounts(wt, changes, sroots);
+            for (sjobs) |*j| try db.writeRecords(wt, j);
+            try db.writeRecords(wt, &ajob);
+        }
+        return ajob.root;
+    }
+
+    /// Flat state: slots, deletions, wipes, code. Not the account records
+    /// (they need the storage roots).
+    fn writeFlat(db: *Db, t: lmdb.Txn, changes: []const AccountChange) !void {
+        var vbuf: [64]u8 = undefined;
         const stor_cur = try t.cursor(db.stor);
         defer stor_cur.close();
-        for (changes, keys) |ch, *k| {
-            k.* = ch.key;
-            const old: Account = try db.getAccount(&ch.key) orelse .{};
+        for (changes) |ch| {
             if (ch.wipe_storage or ch.account == null) {
                 _ = try t.del(db.stor, &ch.key, null);
                 try deletePrefix(t, db.strie, &ch.key);
             }
-            var a = ch.account orelse {
+            const a = ch.account orelse {
                 _ = try t.del(db.acct, &ch.key, null);
                 continue;
             };
@@ -289,20 +427,103 @@ pub const Db = struct {
                     try t.put(db.stor, &ch.key, vbuf[0 .. 32 + mb.len], 0);
                 }
             }
-            a.storage_root = if (ch.slots.len == 0 and !ch.wipe_storage)
-                old.storage_root
-            else blk: {
-                const ckeys = try ar.alloc(Hash, ch.slots.len);
-                for (ch.slots, ckeys) |s, *ck| ck.* = s.key;
-                break :blk try db.trieRoot(ar, .{ .storage = &ch.key }, ckeys);
-            };
-            try t.put(db.acct, &ch.key, encodeAccount(&buf, a), 0);
             if (ch.code) |code| t.put(db.code, &a.code_hash, code, lmdb.flags.nooverwrite) catch |e| switch (e) {
                 error.LmdbKeyExist => {},
                 else => return e,
             };
         }
-        return db.trieRoot(ar, .accounts, keys);
+    }
+
+    /// Account records; an unchanged storage root is read from the base.
+    /// Runs before any account record of this call is written.
+    fn writeAccounts(db: *Db, t: lmdb.Txn, changes: []const AccountChange, sroots: []const ?Hash) !void {
+        var buf: [max_account_len]u8 = undefined;
+        for (changes, sroots) |ch, r| {
+            var a = ch.account orelse continue;
+            a.storage_root = r orelse if (try t.get(db.acct, &ch.key)) |v| (try decodeAccount(v)).storage_root else trie.empty_root;
+            try t.put(db.acct, &ch.key, encodeAccount(&buf, a), 0);
+        }
+    }
+
+    /// Rewrite the records of rebuilt branches; delete the descended ones
+    /// that no longer qualify (merged away or shrunk below record_min).
+    fn writeRecords(db: *Db, t: lmdb.Txn, job: *const Job) !void {
+        const nodes = db.nodesDbi(job.sp);
+        for (job.tasks) |*task| try putPart(t, nodes, &task.out);
+        try putPart(t, nodes, &job.top);
+    }
+
+    fn putPart(t: lmdb.Txn, nodes: lmdb.Dbi, p: *const Part) !void {
+        for (p.dels) |k| _ = try t.del(nodes, k, null);
+        for (p.puts) |r| try t.put(nodes, r.key, r.val, 0);
+    }
+
+    /// Run `tasks` on `nthreads` threads (this one included, after
+    /// `main_work.run()`). `snap`: each thread reads from its own read
+    /// transaction; otherwise from `wt` (single-threaded only). Returns its
+    /// duration (ns) and adds `main_work`'s to `main_ns`.
+    fn runPhase(db: *Db, tasks: []Task, nthreads: usize, wt: lmdb.Txn, snap: bool, main_work: anytype, main_ns: ?*u64) !u64 {
+        std.debug.assert(snap or nthreads == 1);
+        const t0 = nowNs();
+        var ctx: PhaseCtx = .{ .db = db, .tasks = tasks, .snap = snap, .wt = wt };
+        const extra = @min(nthreads - 1, tasks.len, db.workers.len - 1, 8);
+        var threads: [8]?std.Thread = @splat(null);
+        for (0..extra) |i| threads[i] = std.Thread.spawn(.{}, workerLoop, .{ &ctx, &db.workers[i + 1] }) catch null;
+        var err: ?anyerror = null;
+        main_work.run() catch |e| {
+            err = e;
+            ctx.next.store(tasks.len, .monotonic); // stop the workers early
+        };
+        if (main_ns) |m| m.* += nowNs() - t0;
+        if (err == null) workerLoop(&ctx, &db.workers[0]);
+        for (threads[0..extra]) |th| if (th) |x| x.join();
+        if (err) |e| return e;
+        if (db.workers[0].err) |e| return e;
+        for (threads[0..extra], db.workers[1 .. extra + 1]) |th, wk| if (th != null) if (wk.err) |e| return e;
+        const dt = nowNs() - t0;
+        db.timing.rest -%= dt; // counted here, not in `rest`
+        return dt;
+    }
+
+    /// Combine a job's task results into its root (and the root branch's
+    /// record, for a split trie).
+    fn finishJob(db: *Db, job: *Job) !void {
+        const t0 = &job.tasks[0].out;
+        if (job.tasks.len == 1 or t0.no_split) {
+            job.root = t0.root;
+            return;
+        }
+        var items: [16]bld.Item = undefined;
+        var n: usize = 0;
+        for (job.tasks) |*task| if (task.out.item) |it| {
+            items[n] = it;
+            n += 1;
+        };
+        const wk = &db.workers[0];
+        const ar = wk.arena.allocator();
+        job.root = try wk.builder.root(items[0..n]);
+        const root_key: []const []const u8 = if (t0.root_record) &.{try nodeKey(ar, job.sp, "")} else &.{};
+        try db.collect(ar, job.sp, wk.builder.built.items, root_key, &job.top);
+    }
+
+    /// Records for `built`; `descended` minus the rewritten ones become deletions.
+    fn collect(db: *Db, ar: Allocator, sp: Space, built: []const bld.Built, descended: []const []const u8, out: *Part) !void {
+        const puts = try ar.alloc(Rec, built.len);
+        var n: usize = 0;
+        var kept: std.StringHashMapUnmanaged(void) = .empty;
+        try kept.ensureTotalCapacity(ar, @intCast(built.len));
+        for (built) |b| {
+            if (b.count < db.opts.record_min) continue;
+            var rec: std.ArrayList(u8) = try .initCapacity(ar, 640);
+            try encodeRecord(&rec, ar, b, db.opts.ref_min);
+            puts[n] = .{ .key = try nodeKey(ar, sp, b.path), .val = rec.items };
+            kept.putAssumeCapacity(puts[n].key, {});
+            n += 1;
+        }
+        var dels: std.ArrayList([]const u8) = .empty;
+        for (descended) |k| if (!kept.contains(k)) try dels.append(ar, k);
+        out.puts = puts[0..n];
+        out.dels = dels.items;
     }
 
     const Space = union(enum) {
@@ -326,31 +547,6 @@ pub const Db = struct {
         @memcpy(out[0..pre.len], pre);
         @memcpy(out[pre.len..], path);
         return out;
-    }
-
-    /// Root of one trie after its flat entries changed at `changed` (sorted).
-    fn trieRoot(db: *Db, ar: Allocator, sp: Space, changed: []const Hash) !Hash {
-        var w: Walk = .{ .db = db, .t = try db.tx(), .ar = ar, .sp = sp, .changed = changed };
-        defer w.deinit();
-        try w.emitAll();
-        const root = try db.builder.root(w.items.items);
-        // Rewrite the records of rebuilt branches; delete the descended ones
-        // that no longer qualify (merged away or shrunk below record_min).
-        const nodes = db.nodesDbi(sp);
-        var kept: std.StringHashMapUnmanaged(void) = .empty;
-        var rec: std.ArrayList(u8) = .empty;
-        for (db.builder.built.items) |b| {
-            if (b.count < db.opts.record_min) continue;
-            rec.clearRetainingCapacity();
-            try encodeRecord(&rec, ar, b, db.opts.ref_min);
-            const k = try nodeKey(ar, sp, b.path);
-            try w.t.put(nodes, k, rec.items, 0);
-            try kept.put(ar, k, {});
-        }
-        for (w.descended.items) |k| if (!kept.contains(k)) {
-            _ = try w.t.del(nodes, k, null);
-        };
-        return root;
     }
 
     // ------------------------------------------------------------------
@@ -410,7 +606,9 @@ pub const Db = struct {
                 const rec = try decodeRecord(ar, try ar.dupe(u8, kv.val));
                 const sp: Space = if (which == 0) .accounts else .{ .storage = key[0..32] };
                 const path = if (which == 0) key[1..] else key[32..];
-                var w: Walk = .{ .db = db, .t = t, .ar = ar, .sp = sp, .changed = &.{} };
+                const job: Job = .{ .sp = sp, .changed = &.{} };
+                var w: Walk = .{ .db = db, .t = t, .ar = ar, .job = &job };
+                defer w.deinit();
                 try w.scan(path, path, null);
                 if (w.items.items.len < 2) return error.RecordForNonBranch;
                 var b = bld.Builder.init(gpa);
@@ -459,6 +657,13 @@ pub const Db = struct {
     }
 };
 
+fn nowNs() u64 {
+    if (@import("builtin").os.tag != .linux) return 0;
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
 fn deletePrefix(t: lmdb.Txn, dbi: lmdb.Dbi, prefix: []const u8) !void {
     const c = try t.cursor(dbi);
     defer c.close();
@@ -468,6 +673,147 @@ fn deletePrefix(t: lmdb.Txn, dbi: lmdb.Dbi, prefix: []const u8) !void {
         try c.del(false);
         it = try c.get(.next, null, null); // LMDB: NEXT after a delete yields the following item
     }
+}
+
+// ---------------------------------------------------------------------------
+// Root jobs: one per changed trie, optionally split into 16 tasks
+// ---------------------------------------------------------------------------
+
+const Rec = struct { key: []const u8, val: []const u8 };
+
+/// One task's output: the records to rewrite/delete and its trie part.
+const Part = struct {
+    puts: []const Rec = &.{},
+    dels: []const []const u8 = &.{},
+    /// Whole-trie task (or `no_split`): the trie root.
+    root: Hash = undefined,
+    /// Split task: the trie's top branch isn't at the root path, so task 0
+    /// computed the whole trie and the others did nothing.
+    no_split: bool = false,
+    /// Split task: a record existed at the root path (it was descended).
+    root_record: bool = false,
+    /// Split task: this nibble's subtree as one item (null = empty slot).
+    item: ?bld.Item = null,
+};
+
+const Job = struct {
+    sp: Db.Space,
+    /// Changed keys, sorted (the overlay's keys).
+    changed: []const Hash,
+    /// Ignore the base state of this trie (storage wiped).
+    fresh: bool = false,
+    /// Overlay values, parallel to `changed`: slots (storage) or account
+    /// changes plus their storage roots (accounts; null = keep the base's).
+    slots: []const SlotChange = &.{},
+    accounts: []const AccountChange = &.{},
+    sroots: []const ?Hash = &.{},
+    change: usize = 0, // storage job: index of its account change
+    tasks: []Task = &.{},
+    root: Hash = undefined,
+    top: Part = .{}, // split job: the root branch's record
+};
+
+const Task = struct {
+    job: *Job,
+    part: u8, // nibble, or `whole`
+    out: Part = .{},
+    const whole = 16;
+};
+
+fn makeTasks(ar: Allocator, jobs: []Job, split_min: usize) ![]Task {
+    var n: usize = 0;
+    for (jobs) |j| n += if (j.changed.len >= split_min) 16 else 1;
+    const tasks = try ar.alloc(Task, n);
+    var i: usize = 0;
+    for (jobs) |*j| {
+        const k: usize = if (j.changed.len >= split_min) 16 else 1;
+        j.tasks = tasks[i..][0..k];
+        for (j.tasks, 0..) |*t, nib| t.* = .{ .job = j, .part = if (k == 1) Task.whole else @intCast(nib) };
+        i += k;
+    }
+    return tasks;
+}
+
+const Worker = struct {
+    builder: bld.Builder,
+    arena: std.heap.ArenaAllocator,
+    err: ?anyerror = null,
+
+    fn init(gpa: Allocator, record_min: u64) Worker {
+        var b = bld.Builder.init(gpa);
+        b.min_built = record_min;
+        return .{ .builder = b, .arena = .init(gpa) };
+    }
+
+    fn deinit(w: *Worker) void {
+        w.builder.deinit();
+        w.arena.deinit();
+    }
+};
+
+const PhaseCtx = struct {
+    db: *Db,
+    tasks: []Task,
+    snap: bool,
+    wt: lmdb.Txn,
+    next: std.atomic.Value(usize) = .init(0),
+};
+
+fn workerLoop(ctx: *PhaseCtx, wk: *Worker) void {
+    wk.err = null;
+    const src = if (ctx.snap) ctx.db.env.begin(true) catch |e| {
+        wk.err = e;
+        return;
+    } else ctx.wt;
+    defer if (ctx.snap) src.abort();
+    while (true) {
+        const i = ctx.next.fetchAdd(1, .monotonic);
+        if (i >= ctx.tasks.len) return;
+        runTask(ctx.db, src, wk, &ctx.tasks[i]) catch |e| {
+            wk.err = e;
+            ctx.next.store(ctx.tasks.len, .monotonic);
+            return;
+        };
+    }
+}
+
+fn runTask(db: *Db, src: lmdb.Txn, wk: *Worker, task: *Task) !void {
+    const ar = wk.arena.allocator();
+    const job = task.job;
+    var w: Walk = .{ .db = db, .t = src, .ar = ar, .job = job };
+    defer w.deinit();
+    const b = &wk.builder;
+    if (task.part == Task.whole) {
+        try w.emitAll();
+        task.out.root = try b.root(w.items.items);
+        return db.collect(ar, job.sp, b.built.items, w.descended.items, &task.out);
+    }
+    const top: ?Walk.Top = if (job.fresh) null else try w.topRecord();
+    if (top) |t| if (t.path.len != 0) {
+        task.out.no_split = true;
+        if (task.part != 0) return;
+        try w.emitAround("", t.path, t.rec);
+        task.out.root = try b.root(w.items.items);
+        return db.collect(ar, job.sp, b.built.items, w.descended.items, &task.out);
+    };
+    const nib: u4 = @intCast(task.part);
+    if (top) |t| {
+        task.out.root_record = true;
+        try w.emitChild("", t.rec, nib);
+    } else {
+        const p: [1]u8 = .{nib};
+        try w.scan(&p, &p, null);
+    }
+    b.built.clearRetainingCapacity();
+    const items = w.items.items;
+    if (items.len == 1) {
+        task.out.item = items[0];
+    } else if (items.len > 1) {
+        const r = try b.node(items, 1, 0);
+        const t = r.top.?; // ≥ 2 leaves: a branch at or below the slot
+        task.out.item = .{ .path = t.path, .ref = t.ref, .count = r.count };
+    }
+    try db.collect(ar, job.sp, b.built.items, w.descended.items, &task.out);
 }
 
 // ---------------------------------------------------------------------------
@@ -486,6 +832,11 @@ const Record = struct {
     count: u64,
     mask: u16, // non-empty children
     children: []const Child, // subtrees with ≥ ref_min leaves, by nibble
+
+    fn childAt(r: *const Record, nib: u4) ?Child {
+        for (r.children) |c| if (c.nibble == nib) return c;
+        return null;
+    }
 };
 
 fn putVarint(out: *std.ArrayList(u8), ar: Allocator, v: u64) !void {
@@ -544,6 +895,7 @@ fn encodeRecord(out: *std.ArrayList(u8), ar: Allocator, b: bld.Built, ref_min: u
     };
 }
 
+/// `b` must outlive the record (ext slices point into it).
 fn decodeRecord(ar: Allocator, b: []const u8) !Record {
     var o: usize = 0;
     var r: Record = undefined;
@@ -574,15 +926,19 @@ fn decodeRecord(ar: Allocator, b: []const u8) !Record {
 // The walker: emits the minimal item stream for the builder
 // ---------------------------------------------------------------------------
 
+/// Walks one trie of the base state (`t`: a read snapshot or the write
+/// transaction, never written during the walk) with the job's changes
+/// overlaid. Values read from `t` stay valid for the walk.
 const Walk = struct {
     db: *Db,
     t: lmdb.Txn,
     ar: Allocator,
-    sp: Db.Space,
-    changed: []const Hash,
+    job: *const Job,
     items: std.ArrayList(bld.Item) = .empty,
-    descended: std.ArrayList([]u8) = .empty,
+    descended: std.ArrayList([]const u8) = .empty,
     cur: ?lmdb.Cursor = null, // flat-state cursor, reused across scans
+
+    const Top = struct { path: []const u8, rec: Record };
 
     fn deinit(w: *Walk) void {
         if (w.cur) |c| c.close();
@@ -590,7 +946,7 @@ const Walk = struct {
 
     fn flatCursor(w: *Walk) !lmdb.Cursor {
         if (w.cur) |c| return c;
-        w.cur = try w.t.cursor(switch (w.sp) {
+        w.cur = try w.t.cursor(switch (w.job.sp) {
             .accounts => w.db.acct,
             .storage => w.db.stor,
         });
@@ -621,15 +977,22 @@ const Walk = struct {
         return true;
     }
 
-    fn hasChange(w: *const Walk, p: []const u8) bool {
-        const lb = lowerBound(p);
+    /// Index of the first changed key ≥ `lb`.
+    fn changedFrom(w: *const Walk, lb: *const Hash) usize {
+        const ch = w.job.changed;
         var lo: usize = 0;
-        var hi: usize = w.changed.len;
+        var hi: usize = ch.len;
         while (lo < hi) {
             const mid = (lo + hi) / 2;
-            if (std.mem.order(u8, &w.changed[mid], &lb) == .lt) lo = mid + 1 else hi = mid;
+            if (std.mem.order(u8, &ch[mid], lb) == .lt) lo = mid + 1 else hi = mid;
         }
-        return lo < w.changed.len and hasNibblePrefix(&w.changed[lo], p);
+        return lo;
+    }
+
+    fn hasChange(w: *const Walk, p: []const u8) bool {
+        const lb = lowerBound(p);
+        const i = w.changedFrom(&lb);
+        return i < w.job.changed.len and hasNibblePrefix(&w.job.changed[i], p);
     }
 
     /// Next nibble path after the subtree at `p`, or null at the end.
@@ -645,16 +1008,21 @@ const Walk = struct {
         return null;
     }
 
-    fn emitAll(w: *Walk) !void {
-        const nodes = w.db.nodesDbi(w.sp);
-        const pre = try Db.nodeKey(w.ar, w.sp, "");
-        const c = try w.t.cursor(nodes);
+    /// The trie's topmost record (records are ancestor-closed, so it is the
+    /// first one in key order).
+    fn topRecord(w: *Walk) !?Top {
+        const pre = try Db.nodeKey(w.ar, w.job.sp, "");
+        const c = try w.t.cursor(w.db.nodesDbi(w.job.sp));
         defer c.close();
-        const kv = try c.get(.set_range, pre, null) orelse return w.scan("", "", null);
-        if (!std.mem.startsWith(u8, kv.key, pre)) return w.scan("", "", null);
-        const path = try w.ar.dupe(u8, kv.key[pre.len..]);
-        const rec = try decodeRecord(w.ar, try w.ar.dupe(u8, kv.val));
-        try w.emitAround("", path, rec);
+        const kv = try c.get(.set_range, pre, null) orelse return null;
+        if (!std.mem.startsWith(u8, kv.key, pre)) return null;
+        return .{ .path = try w.ar.dupe(u8, kv.key[pre.len..]), .rec = try decodeRecord(w.ar, kv.val) };
+    }
+
+    fn emitAll(w: *Walk) !void {
+        if (w.job.fresh) return w.scan("", "", null);
+        const top = try w.topRecord() orelse return w.scan("", "", null);
+        try w.emitAround("", top.path, top.rec);
     }
 
     /// Emit the subtree at prefix `p`, whose top branch (pre-change) is the
@@ -670,62 +1038,113 @@ const Walk = struct {
         if (!w.hasChange(b)) {
             return w.items.append(w.ar, .{ .path = b, .ref = rec.ref, .count = rec.count });
         }
-        try w.descended.append(w.ar, try Db.nodeKey(w.ar, w.sp, b));
-        var ci: usize = 0;
-        for (0..16) |nib| {
-            const slot = try w.concat(b, &.{@intCast(nib)});
-            const child: ?Child = if (ci < rec.children.len and rec.children[ci].nibble == nib) blk: {
-                ci += 1;
-                break :blk rec.children[ci - 1];
-            } else null;
-            const changed = w.hasChange(slot);
-            if (child) |ch| {
-                const top = try w.concat(slot, ch.ext);
-                if (!changed) {
-                    try w.items.append(w.ar, .{ .path = top, .ref = ch.ref, .count = ch.count });
-                } else if (ch.count >= w.db.opts.record_min) {
-                    const v = try w.t.get(w.db.nodesDbi(w.sp), try Db.nodeKey(w.ar, w.sp, top)) orelse return error.MissingRecord;
-                    const crec = try decodeRecord(w.ar, try w.ar.dupe(u8, v));
-                    try w.emitAround(slot, top, crec);
-                } else try w.scan(slot, slot, null);
-            } else if (changed or rec.mask & (@as(u16, 1) << @intCast(nib)) != 0) {
-                try w.scan(slot, slot, null);
-            }
+        try w.descended.append(w.ar, try Db.nodeKey(w.ar, w.job.sp, b));
+        for (0..16) |nib| try w.emitChild(b, rec, @intCast(nib));
+    }
+
+    /// Emit child slot `nib` of the recorded branch at `b` (which changed).
+    fn emitChild(w: *Walk, b: []const u8, rec: Record, nib: u4) anyerror!void {
+        const slot = try w.concat(b, &.{nib});
+        const changed = w.hasChange(slot);
+        if (rec.childAt(nib)) |ch| {
+            const top = try w.concat(slot, ch.ext);
+            if (!changed) {
+                try w.items.append(w.ar, .{ .path = top, .ref = ch.ref, .count = ch.count });
+            } else if (ch.count >= w.db.opts.record_min) {
+                const v = try w.t.get(w.db.nodesDbi(w.job.sp), try Db.nodeKey(w.ar, w.job.sp, top)) orelse return error.MissingRecord;
+                try w.emitAround(slot, top, try decodeRecord(w.ar, v));
+            } else try w.scan(slot, slot, null);
+        } else if (changed or rec.mask & (@as(u16, 1) << nib) != 0) {
+            try w.scan(slot, slot, null);
         }
     }
 
-    /// Emit every flat leaf with nibble prefix `p`, starting at `start`,
-    /// stopping before the subtree `stop` (if given).
+    /// Emit every leaf with nibble prefix `p`, starting at `start`, stopping
+    /// before the subtree `stop` (if given): the base's flat entries merged
+    /// with the overlay (an overlay entry replaces or deletes the base's).
     fn scan(w: *Walk, p: []const u8, start: []const u8, stop: ?[]const u8) !void {
         const lb = lowerBound(start);
         const stop_lb: ?Hash = if (stop) |s| lowerBound(s) else null;
-        switch (w.sp) {
+        const ov = w.job.changed;
+        var oi = w.changedFrom(&lb);
+        var base: ?lmdb.KV = null;
+        if (!w.job.fresh) {
+            const c = try w.flatCursor();
+            base = switch (w.job.sp) {
+                .accounts => try c.get(.set_range, &lb, null),
+                .storage => |akey| try c.get(.get_both_range, akey, &lb),
+            };
+        }
+        while (true) {
+            var bk: ?*const Hash = null;
+            if (base) |kv| {
+                const k: *const Hash = switch (w.job.sp) {
+                    .accounts => kv.key[0..32],
+                    .storage => kv.val[0..32],
+                };
+                if (inRange(k, p, stop_lb)) bk = k else base = null;
+            }
+            const ok: ?*const Hash = if (oi < ov.len and inRange(&ov[oi], p, stop_lb)) &ov[oi] else null;
+            const ord: std.math.Order = if (bk == null and ok == null)
+                break
+            else if (ok == null)
+                .lt
+            else if (bk == null)
+                .gt
+            else
+                std.mem.order(u8, bk.?, ok.?);
+            switch (ord) {
+                .lt => try w.pushBase(bk.?, base.?.val),
+                .gt => try w.pushOverlay(oi, null),
+                .eq => try w.pushOverlay(oi, base.?.val),
+            }
+            if (ord != .gt) base = try w.cur.?.get(switch (w.job.sp) {
+                .accounts => .next,
+                .storage => .next_dup,
+            }, null, null);
+            if (ord != .lt) oi += 1;
+        }
+    }
+
+    fn inRange(k: *const Hash, p: []const u8, stop_lb: ?Hash) bool {
+        if (!hasNibblePrefix(k, p)) return false;
+        if (stop_lb) |s| if (std.mem.order(u8, k, &s) != .lt) return false;
+        return true;
+    }
+
+    fn pushBase(w: *Walk, k: *const Hash, v: []const u8) !void {
+        switch (w.job.sp) {
+            .accounts => try w.pushAccount(k, try decodeAccount(v)),
+            .storage => try w.pushSlot(k, beInt(v[32..])),
+        }
+    }
+
+    fn pushOverlay(w: *Walk, i: usize, base_val: ?[]const u8) !void {
+        switch (w.job.sp) {
             .accounts => {
-                const c = try w.flatCursor();
-                var it = try c.get(.set_range, &lb, null);
-                var leaf: std.ArrayList(u8) = .empty;
-                while (it) |kv| : (it = try c.get(.next, null, null)) {
-                    const k: *const Hash = kv.key[0..32];
-                    if (!hasNibblePrefix(k, p)) break;
-                    if (stop_lb) |s| if (std.mem.order(u8, k, &s) != .lt) break;
-                    leaf = .empty;
-                    try accountLeaf(&leaf, w.ar, try decodeAccount(kv.val));
-                    try w.pushLeaf(k, leaf.items);
-                }
+                const ch = &w.job.accounts[i];
+                var a = ch.account orelse return; // deleted
+                a.storage_root = w.job.sroots[i] orelse
+                    if (base_val) |v| (try decodeAccount(v)).storage_root else trie.empty_root;
+                try w.pushAccount(&ch.key, a);
             },
-            .storage => |akey| {
-                const c = try w.flatCursor();
-                var it = try c.get(.get_both_range, akey, &lb);
-                while (it) |kv| : (it = try c.get(.next_dup, null, null)) {
-                    const k: *const Hash = kv.val[0..32];
-                    if (!hasNibblePrefix(k, p)) break;
-                    if (stop_lb) |s| if (std.mem.order(u8, k, &s) != .lt) break;
-                    var enc: std.ArrayList(u8) = .empty;
-                    try rlp.appendUint(&enc, w.ar, beInt(kv.val[32..]));
-                    try w.pushLeaf(k, enc.items);
-                }
+            .storage => {
+                const s = &w.job.slots[i];
+                if (s.value != 0) try w.pushSlot(&s.key, s.value);
             },
         }
+    }
+
+    fn pushAccount(w: *Walk, k: *const Hash, a: Account) !void {
+        var leaf: std.ArrayList(u8) = try .initCapacity(w.ar, 120);
+        try accountLeaf(&leaf, w.ar, a);
+        try w.pushLeaf(k, leaf.items);
+    }
+
+    fn pushSlot(w: *Walk, k: *const Hash, v: u256) !void {
+        var enc: std.ArrayList(u8) = try .initCapacity(w.ar, 34);
+        try rlp.appendUint(&enc, w.ar, v);
+        try w.pushLeaf(k, enc.items);
     }
 
     fn pushLeaf(w: *Walk, k: *const Hash, value: []const u8) !void {
@@ -780,13 +1199,15 @@ fn hashLess(_: void, a: Hash, b: Hash) bool {
     return std.mem.order(u8, &a, &b) == .lt;
 }
 
-fn runRandomBlocks(record_min: u64, ref_min: u64, seed: u64) !void {
+fn runRandomBlocks(cfg: Options, seed: u64) !void {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var pbuf: [128]u8 = undefined;
     const path = tmpPath(&pbuf, &tmp);
-    var db = try Db.open(gpa, path, .{ .record_min = record_min, .ref_min = ref_min, .lmdb = .{ .no_sync = true, .map_size = 1 << 30 } });
+    var opts = cfg;
+    opts.lmdb = .{ .no_sync = true, .map_size = 1 << 30 };
+    var db = try Db.open(gpa, path, opts);
     defer db.close();
     var model: Model = .{};
     defer model.deinit(gpa);
@@ -804,6 +1225,14 @@ fn runRandomBlocks(record_min: u64, ref_min: u64, seed: u64) !void {
     for (&skeys, 0..) |*k, i| {
         rnd.bytes(k);
         if (i % 4 == 0) k[0] = 0x11;
+    }
+    // Accounts with k[2] & 3 == 0 draw slots from a universe sharing the
+    // first byte: their tries' top branch sits below the root path.
+    var skeys_b: [120]Hash = undefined;
+    for (&skeys_b, 0..) |*k, i| {
+        rnd.bytes(k);
+        k[0] = 0x5a;
+        if (i % 3 == 0) k[1] = 0x33;
     }
 
     for (0..60) |block| {
@@ -840,7 +1269,7 @@ fn runRandomBlocks(record_min: u64, ref_min: u64, seed: u64) !void {
             var sl: std.AutoArrayHashMapUnmanaged(Hash, u256) = .empty;
             const ns = if (rnd.boolean()) rnd.uintLessThan(usize, if (block < 3) 150 else 12) else 0;
             for (0..ns) |_| {
-                const sk = skeys[rnd.uintLessThan(usize, skeys.len)];
+                const sk = if (k[2] & 3 == 0) skeys_b[rnd.uintLessThan(usize, skeys_b.len)] else skeys[rnd.uintLessThan(usize, skeys.len)];
                 const v: u256 = if (rnd.uintLessThan(u8, 4) == 0) 0 else rnd.int(u32);
                 try sl.put(ar, sk, v);
                 if (v == 0) _ = e.slots.swapRemove(sk) else try e.slots.put(gpa, sk, v);
@@ -871,27 +1300,140 @@ fn runRandomBlocks(record_min: u64, ref_min: u64, seed: u64) !void {
         const got = try db.apply(changes.items);
         try testing.expectEqual(want, got);
         try testing.expectEqual(want, try db.referenceRoot(gpa));
-        if (block % 10 == 0) _ = try db.checkRecords(gpa);
-        try db.commit();
+        if (block % 5 == 1) {
+            // Applied again in the same (now dirty) transaction: computed
+            // from the transaction itself, idempotent.
+            try testing.expectEqual(want, try db.apply(changes.items));
+            try testing.expectEqual(want, try db.referenceRoot(gpa));
+        }
+        if (block % 10 == 0 or block % 5 == 1) _ = try db.checkRecords(gpa);
+        // Some blocks stay uncommitted: the next block is applied on top of
+        // them in the same transaction (not the last commit + its changes).
+        if (block % 7 != 5) try db.commit();
     }
     _ = try db.checkRecords(gpa);
     const final = try model.root(gpa);
 
     // Reopen from disk: the same root, no rebuild.
     db.close();
-    db = try Db.open(gpa, path, .{ .record_min = record_min, .ref_min = ref_min, .lmdb = .{ .no_sync = true, .map_size = 1 << 30 } });
+    db = try Db.open(gpa, path, opts);
     try testing.expectEqual(final, try db.referenceRoot(gpa));
     db.abort();
 }
 
 test "statedb: random blocks, record_min 2" {
-    try runRandomBlocks(2, 2, 1);
+    try runRandomBlocks(.{ .record_min = 2, .ref_min = 2, .threads = 1 }, 1);
 }
 test "statedb: random blocks, record_min 4" {
-    try runRandomBlocks(4, 2, 2);
+    try runRandomBlocks(.{ .record_min = 4, .ref_min = 2, .threads = 1 }, 2);
 }
 test "statedb: random blocks, record_min 16, ref_min 4" {
-    try runRandomBlocks(16, 4, 3);
+    try runRandomBlocks(.{ .record_min = 16, .ref_min = 4, .threads = 1 }, 3);
+}
+// Parallel: every trie with ≥ split_min changed keys is split per nibble.
+test "statedb: random blocks, 4 threads, every trie split, record_min 2" {
+    try runRandomBlocks(.{ .record_min = 2, .ref_min = 2, .threads = 4, .parallel_min = 0, .split_min = 1 }, 4);
+}
+test "statedb: random blocks, 3 threads, split from 8 keys, record_min 4" {
+    try runRandomBlocks(.{ .record_min = 4, .ref_min = 2, .threads = 3, .parallel_min = 0, .split_min = 8 }, 5);
+}
+test "statedb: random blocks, 2 threads, split from 4 keys, record_min 16, ref_min 4" {
+    try runRandomBlocks(.{ .record_min = 16, .ref_min = 4, .threads = 2, .parallel_min = 0, .split_min = 4 }, 6);
+}
+
+/// Key whose first byte is `b0` (so its first nibble is b0 >> 4).
+fn testKey(b0: u8, i: u8) Hash {
+    var k: Hash = @splat(i);
+    k[0] = b0;
+    k[1] = 0x11 *% i;
+    return k;
+}
+
+test "statedb: split tries whose root record shrinks away or collapses" {
+    // Split tries rebuild their root branch on the caller: its record must be
+    // rewritten or deleted exactly like the others.
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [128]u8 = undefined;
+    const path = tmpPath(&pbuf, &tmp);
+    var db = try Db.open(gpa, path, .{ .record_min = 4, .ref_min = 2, .threads = 2, .parallel_min = 0, .split_min = 1, .lmdb = .{ .no_sync = true, .map_size = 1 << 28 } });
+    defer db.close();
+    var model: Model = .{};
+    defer model.deinit(gpa);
+
+    const x = testKey(0x80, 0xee); // the contract
+    const Step = struct { slots: []const SlotChange };
+    var s12: [12]SlotChange = undefined; // one slot per first nibble 0..11
+    for (&s12, 0..) |*s, i| s.* = .{ .key = testKey(@intCast(i * 16), @intCast(i)), .value = i + 1 };
+    var shrink: [9]SlotChange = undefined; // root 12 → 3 leaves (< record_min)
+    for (&shrink, s12[0..9]) |*s, o| s.* = .{ .key = o.key, .value = 0 };
+    var regrow: [12]SlotChange = undefined; // back to 12 leaves
+    for (&regrow, s12) |*s, o| s.* = .{ .key = o.key, .value = 7 };
+    // Collapse: only keys under nibble 5 remain; the root becomes an extension.
+    var collapse: [16]SlotChange = undefined;
+    var n: usize = 0;
+    for (s12) |o| {
+        collapse[n] = .{ .key = o.key, .value = if (o.key[0] == 0x50) 9 else 0 };
+        n += 1;
+    }
+    for (1..5) |j| {
+        collapse[n] = .{ .key = testKey(0x50 + @as(u8, @intCast(j)), 0x40), .value = j };
+        n += 1;
+    }
+    std.sort.pdq(SlotChange, collapse[0..n], {}, struct {
+        fn f(_: void, a: SlotChange, b: SlotChange) bool {
+            return hashLess({}, a.key, b.key);
+        }
+    }.f);
+    const steps = [_]Step{
+        .{ .slots = &s12 },
+        .{ .slots = &shrink },
+        .{ .slots = &regrow },
+        .{ .slots = collapse[0..n] },
+    };
+    for (steps, 0..) |st, si| {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
+        var changes: std.ArrayList(AccountChange) = .empty;
+        // Plain accounts: created in step 0, all but two (one per nibble 0/1)
+        // deleted in step 1 (account root 13 → 3 leaves), re-created in
+        // step 2, and in step 3 only those under nibble 8 survive (collapse).
+        for (0..12) |i| {
+            const k = testKey(@intCast(i * 16), 0x99);
+            const keep = switch (si) {
+                0, 2 => true,
+                1 => i < 2,
+                else => k[0] >> 4 == 8,
+            };
+            const had = model.accounts.contains(k);
+            if (keep) {
+                const gop = try model.accounts.getOrPut(gpa, k);
+                if (!gop.found_existing) gop.value_ptr.* = .{ .a = .{}, .slots = .empty };
+                gop.value_ptr.a.balance = si + 1;
+                try changes.append(ar, .{ .key = k, .account = gop.value_ptr.a });
+            } else if (had) {
+                var kv = model.accounts.fetchSwapRemove(k).?;
+                kv.value.slots.deinit(gpa);
+                try changes.append(ar, .{ .key = k, .account = null });
+            }
+        }
+        const gop = try model.accounts.getOrPut(gpa, x);
+        if (!gop.found_existing) gop.value_ptr.* = .{ .a = .{ .nonce = 1 }, .slots = .empty };
+        for (st.slots) |s| {
+            if (s.value == 0) _ = gop.value_ptr.slots.swapRemove(s.key) else try gop.value_ptr.slots.put(gpa, s.key, s.value);
+        }
+        try changes.append(ar, .{ .key = x, .account = gop.value_ptr.a, .slots = st.slots });
+        std.sort.pdq(AccountChange, changes.items, {}, struct {
+            fn f(_: void, a: AccountChange, b: AccountChange) bool {
+                return hashLess({}, a.key, b.key);
+            }
+        }.f);
+        try testing.expectEqual(try model.root(gpa), try db.apply(changes.items));
+        _ = try db.checkRecords(gpa);
+        try db.commit();
+    }
 }
 
 test "account codec round-trips" {
