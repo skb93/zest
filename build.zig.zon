@@ -8,6 +8,10 @@
             .url = "https://github.com/supranational/blst/archive/refs/tags/v0.3.17.tar.gz",
             .hash = "blst-0.3.17-pWUN_nxeLgAMRveed9s7nBMqCLdWMTjX_WNto9K4Oozb",
         },
+        .lmdb = .{
+            .url = "https://github.com/LMDB/lmdb/archive/refs/tags/LMDB_0.9.33.tar.gz",
+            .hash = "N-V-__8AAHJsCAAbPZHaHVjXR4Di7JmUeGgaCisQp9izhTTO",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "test", "tools", "vendor" },
 }

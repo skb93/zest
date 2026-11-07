@@ -2,8 +2,15 @@
 //!
 //! This is the in-memory state used by the EVM. Every mutation is recorded
 //! in a journal so a failed call frame can be rolled back to a checkpoint in
-//! O(changes). Persistence (the flat on-disk store) sits behind this layer
-//! later; the EVM only ever talks to `State`.
+//! O(changes). The EVM only ever talks to `State`.
+//!
+//! Two modes:
+//!  * in-memory (no backend): `accounts` is the whole state; used by state
+//!    tests and as the reference.
+//!  * disk-backed (`attach`): `accounts` is a cache over a `statedb.Db`.
+//!    Misses load from the database; a block's changes are written in one
+//!    LMDB transaction by `commitRoot` and committed by `finalizeBlock` or
+//!    discarded by `rollbackBlock`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -11,6 +18,7 @@ const P = @import("../primitives.zig");
 const rlp = @import("../rlp.zig");
 const trie = @import("../trie.zig");
 const mpt = @import("../mpt.zig");
+const statedb = @import("../db/statedb.zig");
 const Address = P.Address;
 const Hash = P.Hash;
 
@@ -23,6 +31,11 @@ pub const Account = struct {
     code_hash: Hash = P.empty_code_hash,
     /// Only non-zero values are stored.
     storage: Storage = .empty,
+    /// Disk mode: no storage behind this account in the database (created in
+    /// memory), so uncached slots are zero. Loaded accounts have it false.
+    fresh: bool = true,
+    /// Disk mode: storage root in the database when loaded.
+    storage_root: Hash = trie.empty_root,
 
     pub fn isEmpty(a: *const Account) bool {
         return a.nonce == 0 and a.balance == 0 and a.code.len == 0;
@@ -101,6 +114,13 @@ pub const State = struct {
     account_trie: ?mpt.Trie = null,
     storage_tries: std.AutoHashMapUnmanaged(Address, mpt.Trie) = .empty,
 
+    // Disk mode.
+    backend: ?*statedb.Db = null,
+    absent: std.AutoHashMapUnmanaged(Address, void) = .empty,
+    code_cache: std.AutoHashMapUnmanaged(Hash, []const u8) = .empty,
+    /// Drop the account cache after a block once it holds this many accounts.
+    cache_limit: usize = 200_000,
+
     pub fn init(gpa: Allocator) State {
         return .{ .gpa = gpa, .arena = .init(gpa) };
     }
@@ -142,19 +162,79 @@ pub const State = struct {
         var sit = s.storage_tries.valueIterator();
         while (sit.next()) |t| t.deinit();
         s.storage_tries.deinit(s.gpa);
+        s.absent.deinit(s.gpa);
+        s.code_cache.deinit(s.gpa);
         s.arena.deinit();
+    }
+
+    /// Use `db` as the backing store (disk mode). The state must be empty.
+    pub fn attach(s: *State, db: *statedb.Db) void {
+        std.debug.assert(s.accounts.count() == 0);
+        s.backend = db;
+    }
+
+    fn dropCache(s: *State) void {
+        var it = s.accounts.valueIterator();
+        while (it.next()) |a| a.storage.deinit(s.gpa);
+        s.accounts.clearRetainingCapacity();
+        s.absent.clearRetainingCapacity();
+    }
+
+    fn fatal(e: anyerror) noreturn {
+        std.debug.panic("state database read failed: {t}", .{e});
+    }
+
+    fn load(s: *State, db: *statedb.Db, addr: Address) ?*Account {
+        if (s.tracking and s.block_accounts.contains(addr)) return null; // deleted / never existed this block
+        if (s.absent.contains(addr)) return null;
+        const da = (db.getAccount(&P.keccak(&addr)) catch |e| fatal(e)) orelse {
+            s.absent.put(s.gpa, addr, {}) catch |e| fatal(e);
+            return null;
+        };
+        const gop = s.accounts.getOrPut(s.gpa, addr) catch |e| fatal(e);
+        gop.value_ptr.* = .{
+            .nonce = da.nonce,
+            .balance = da.balance,
+            .code_hash = da.code_hash,
+            .code = s.loadCode(db, &da.code_hash),
+            .fresh = false,
+            .storage_root = da.storage_root,
+        };
+        return gop.value_ptr;
+    }
+
+    fn loadCode(s: *State, db: *statedb.Db, h: *const Hash) []const u8 {
+        if (std.mem.eql(u8, h, &P.empty_code_hash)) return "";
+        if (s.code_cache.get(h.*)) |c| return c;
+        const raw = (db.getCode(h) catch |e| fatal(e)) orelse std.debug.panic("missing code for hash {x}", .{h});
+        const c = s.arena.allocator().dupe(u8, raw) catch |e| fatal(e);
+        s.code_cache.put(s.gpa, h.*, c) catch |e| fatal(e);
+        return c;
     }
 
     // ------------------------------------------------------------------
     // Reads
     // ------------------------------------------------------------------
 
+    /// The returned pointer is invalidated by any later call that may add an
+    /// account (including `get` of another address in disk mode).
     pub fn get(s: *State, addr: Address) ?*Account {
-        return s.accounts.getPtr(addr);
+        if (s.accounts.getPtr(addr)) |a| return a;
+        const db = s.backend orelse return null;
+        return s.load(db, addr);
     }
 
     pub fn exists(s: *State, addr: Address) bool {
-        return s.accounts.contains(addr);
+        return s.get(addr) != null;
+    }
+
+    /// EIP-7610: does the account have any non-zero storage?
+    pub fn hasStorage(s: *State, addr: Address) bool {
+        const a = s.get(addr) orelse return false;
+        var it = a.storage.valueIterator();
+        while (it.next()) |v| if (v.* != 0) return true;
+        if (s.backend == null or a.fresh) return false;
+        return !std.mem.eql(u8, &a.storage_root, &trie.empty_root);
     }
 
     /// EIP-161 "dead": absent or empty.
@@ -184,7 +264,12 @@ pub const State = struct {
 
     pub fn sload(s: *State, addr: Address, key: u256) u256 {
         const a = s.get(addr) orelse return 0;
-        return a.storage.get(key) orelse 0;
+        if (a.storage.get(key)) |v| return v;
+        const db = s.backend orelse return 0;
+        if (a.fresh) return 0;
+        const v = db.getStorage(&P.keccak(&addr), &P.keccak(&P.u256ToBytes(key))) catch |e| fatal(e);
+        a.storage.put(s.gpa, key, v) catch |e| fatal(e); // cache, zeros included
+        return v;
     }
 
     pub fn originalValue(s: *State, addr: Address, key: u256) u256 {
@@ -205,10 +290,12 @@ pub const State = struct {
 
     /// Fetch an account, creating an empty one if absent.
     pub fn getOrCreate(s: *State, addr: Address) !*Account {
+        _ = s.get(addr); // disk mode: load before recording the block pre-image
         try s.recordAccount(addr);
         const gop = try s.accounts.getOrPut(s.gpa, addr);
         if (!gop.found_existing) {
             gop.value_ptr.* = .{};
+            _ = s.absent.remove(addr);
             try s.record(.{ .created = addr });
         }
         return gop.value_ptr;
@@ -254,13 +341,15 @@ pub const State = struct {
         const og = try s.original.getOrPut(s.gpa, slot);
         if (!og.found_existing) og.value_ptr.* = prev;
         try s.record(.{ .storage = .{ .addr = addr, .key = key, .prev = prev } });
-        try putSlot(s.gpa, &a.storage, key, value);
+        try s.putSlot(&a.storage, key, value);
     }
 
-    fn putSlot(gpa: Allocator, st: *Storage, key: u256, value: u256) !void {
-        if (value == 0) {
+    /// In-memory mode stores only non-zero slots; disk mode caches zeros too
+    /// (an absent entry means "look in the database").
+    fn putSlot(s: *State, st: *Storage, key: u256, value: u256) !void {
+        if (value == 0 and s.backend == null) {
             _ = st.remove(key);
-        } else try st.put(gpa, key, value);
+        } else try st.put(s.gpa, key, value);
     }
 
     pub fn tstore(s: *State, addr: Address, key: u256, value: u256) !void {
@@ -345,7 +434,7 @@ pub const State = struct {
                     const a = s.accounts.getPtr(x.addr).?;
                     // Restoring a previously-present value cannot need new capacity
                     // beyond what the map already had, but handle OOM conservatively.
-                    putSlot(s.gpa, &a.storage, x.key, x.prev) catch @panic("OOM during revert");
+                    s.putSlot(&a.storage, x.key, x.prev) catch @panic("OOM during revert");
                 },
                 .transient => |x| {
                     if (x.prev == 0) {
@@ -373,6 +462,10 @@ pub const State = struct {
             if (s.get(addr.*)) |a| if (a.isEmpty()) s.deleteAccount(addr.*);
         }
         s.journal.clearRetainingCapacity();
+        s.endTxSubstate();
+    }
+
+    fn endTxSubstate(s: *State) void {
         s.warm_addrs.clearRetainingCapacity();
         s.warm_slots.clearRetainingCapacity();
         s.transient.clearRetainingCapacity();
@@ -475,6 +568,10 @@ pub const State = struct {
     /// Build the tries from the current state and start recording undo
     /// information. Call once, after loading genesis / pre-state.
     pub fn enableTracking(s: *State) !void {
+        if (s.backend != null) {
+            s.tracking = true;
+            return;
+        }
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
         s.account_trie = mpt.Trie.init(s.gpa);
@@ -528,18 +625,98 @@ pub const State = struct {
     /// follow with `finalizeBlock` or `rollbackBlock`.
     pub fn commitRoot(s: *State) !Hash {
         std.debug.assert(s.tracking);
+        if (s.backend) |db| return s.applyToDb(db);
         try s.syncTries();
         return s.account_trie.?.rootHash();
     }
 
-    /// Accept the block: forget its undo information.
-    pub fn finalizeBlock(s: *State) void {
+    /// Disk mode: write this block's changes into the open transaction and
+    /// return the new state root.
+    fn applyToDb(s: *State, db: *statedb.Db) !Hash {
+        var arena_state = std.heap.ArenaAllocator.init(s.gpa);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
+
+        // Changed slots grouped by account.
+        var slots_of: std.AutoHashMapUnmanaged(Address, std.ArrayList(statedb.SlotChange)) = .empty;
+        for (s.block_slots.keys()) |slot| {
+            const a = s.accounts.getPtr(slot.addr) orelse continue;
+            if (a.fresh) continue; // sent in full below
+            const gop = try slots_of.getOrPut(ar, slot.addr);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(ar, .{ .key = P.keccak(&P.u256ToBytes(slot.key)), .value = a.storage.get(slot.key) orelse 0 });
+        }
+
+        var changes: std.ArrayList(statedb.AccountChange) = .empty;
+        for (s.block_accounts.keys(), s.block_accounts.values()) |addr, pre| {
+            const key = P.keccak(&addr);
+            const a = s.accounts.getPtr(addr) orelse {
+                if (pre.existed) try changes.append(ar, .{ .key = key, .account = null });
+                continue;
+            };
+            var slots: []statedb.SlotChange = &.{};
+            if (a.fresh) {
+                var list: std.ArrayList(statedb.SlotChange) = .empty;
+                var it = a.storage.iterator();
+                while (it.next()) |kv| if (kv.value_ptr.* != 0)
+                    try list.append(ar, .{ .key = P.keccak(&P.u256ToBytes(kv.key_ptr.*)), .value = kv.value_ptr.* });
+                slots = list.items;
+            } else if (slots_of.get(addr)) |list| slots = list.items;
+            const unchanged = pre.existed and !a.fresh and slots.len == 0 and pre.nonce == a.nonce and
+                pre.balance == a.balance and std.mem.eql(u8, &pre.code_hash, &a.code_hash);
+            if (unchanged) continue;
+            std.sort.pdq(statedb.SlotChange, slots, {}, struct {
+                fn f(_: void, x: statedb.SlotChange, y: statedb.SlotChange) bool {
+                    return std.mem.order(u8, &x.key, &y.key) == .lt;
+                }
+            }.f);
+            try changes.append(ar, .{
+                .key = key,
+                .account = .{ .nonce = a.nonce, .balance = a.balance, .code_hash = a.code_hash },
+                .wipe_storage = pre.existed and a.fresh,
+                .slots = slots,
+                .code = if (a.code.len > 0 and (a.fresh or !std.mem.eql(u8, &pre.code_hash, &a.code_hash))) a.code else null,
+            });
+        }
+        std.sort.pdq(statedb.AccountChange, changes.items, {}, struct {
+            fn f(_: void, x: statedb.AccountChange, y: statedb.AccountChange) bool {
+                return std.mem.order(u8, &x.key, &y.key) == .lt;
+            }
+        }.f);
+        return db.apply(changes.items);
+    }
+
+    /// Accept the block: forget its undo information (disk mode: commit).
+    pub fn finalizeBlock(s: *State) !void {
+        if (s.backend) |db| {
+            try db.commit();
+            if (s.accounts.count() >= s.cache_limit) {
+                s.dropCache();
+            } else {
+                // Cached accounts now match the database.
+                for (s.block_accounts.keys()) |addr| {
+                    const a = s.accounts.getPtr(addr) orelse continue;
+                    a.fresh = false;
+                    a.storage_root = if (try db.getAccount(&P.keccak(&addr))) |da| da.storage_root else trie.empty_root;
+                }
+            }
+        }
         s.clearUndo();
     }
 
     /// Reject the block: restore every account and slot to its block-start
     /// value (including any half-executed transaction) and resync the tries.
     pub fn rollbackBlock(s: *State) !void {
+        if (s.backend) |db| {
+            // The transaction holds every write of this block: discard it and
+            // the cache (which may hold this block's values).
+            db.abort();
+            s.journal.clearRetainingCapacity();
+            s.endTxSubstate();
+            s.dropCache();
+            s.clearUndo();
+            return;
+        }
         s.revert(.{ .journal = 0, .logs = 0 });
         s.journal.clearRetainingCapacity();
         s.warm_addrs.clearRetainingCapacity();
@@ -576,7 +753,7 @@ pub const State = struct {
         for (s.block_slots.keys(), s.block_slots.values()) |slot, v| {
             const pre = s.block_accounts.get(slot.addr).?;
             if (!pre.existed) continue;
-            try putSlot(s.gpa, &s.accounts.getPtr(slot.addr).?.storage, slot.key, v);
+            try s.putSlot(&s.accounts.getPtr(slot.addr).?.storage, slot.key, v);
         }
         try s.syncTries();
         s.clearUndo();
@@ -588,6 +765,7 @@ pub const State = struct {
 
     /// Full state root, computed from scratch (reference implementation).
     pub fn stateRoot(s: *State, gpa: Allocator) !Hash {
+        if (s.backend) |db| return db.referenceRoot(gpa);
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
         const ar = arena_state.allocator();

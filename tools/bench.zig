@@ -1,5 +1,9 @@
 //! zest-bench: micro-benchmarks for hot primitives (precompiles first).
 //! Reports median µs/op over several timed batches.
+//!
+//!   zest-bench                         precompiles, pairing parts, in-memory root
+//!   zest-bench --disk <dir> [record_min]  disk store footprint + block apply
+//!                                      (<dir> is created and deleted)
 
 const std = @import("std");
 const zest = @import("zest");
@@ -36,6 +40,12 @@ pub fn main(init: std.process.Init) !void {
     var buf: [4096]u8 = undefined;
     var w: std.Io.File.Writer = .init(.stdout(), io, &buf);
     const out = &w.interface;
+
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len >= 3 and std.mem.eql(u8, args[1], "--disk")) {
+        const record_min = if (args.len >= 4) try std.fmt.parseInt(u64, args[3], 10) else 16;
+        return diskBench(gpa, io, out, args[2], record_min);
+    }
 
     var res: std.ArrayList(u8) = .empty;
     defer res.deinit(gpa);
@@ -138,7 +148,7 @@ fn stateRootBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void
     const built = try st.commitRoot();
     const build_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
     if (!std.mem.eql(u8, &full, &built)) return error.RootMismatch;
-    st.finalizeBlock();
+    try st.finalizeBlock();
 
     // One block's worth of changes.
     for (0..1000) |i| try st.addBalance(addrs[i * 97 % n_accounts], 1);
@@ -151,7 +161,7 @@ fn stateRootBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void
     const full2 = try st.stateRoot(gpa);
     const full2_ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
     if (!std.mem.eql(u8, &inc, &full2)) return error.RootMismatch;
-    st.finalizeBlock();
+    try st.finalizeBlock();
 
 
     try out.print("state root, 200k accounts + 200k slots:\n", .{});
@@ -178,4 +188,177 @@ fn timeBatch(gpa: std.mem.Allocator, io: std.Io, c: Case, input: []const u8, ite
         std.mem.doNotOptimizeAway(try pre.run(gpa, .osaka, c.id, input, 10_000_000, res));
     }
     return t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+}
+
+// ---------------------------------------------------------------------------
+// Disk store: bytes per entry and per-block apply time
+// ---------------------------------------------------------------------------
+
+const sdb = zest.db.statedb;
+
+fn ms(io: std.Io, t0: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e6;
+}
+
+fn keyLess(_: void, a: sdb.AccountChange, b: sdb.AccountChange) bool {
+    return std.mem.order(u8, &a.key, &b.key) == .lt;
+}
+fn slotLess(_: void, a: sdb.SlotChange, b: sdb.SlotChange) bool {
+    return std.mem.order(u8, &a.key, &b.key) == .lt;
+}
+
+/// 1M EOAs, 10k small contracts × 10 slots, one big contract × 1M slots.
+/// Then 20 blocks, each: 1,000 balance changes, 2,000 big-contract slot
+/// writes, 100 small contracts × 3 slot writes.
+fn diskBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []const u8, record_min: u64) !void {
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const dirz = try gpa.dupeSentinel(u8, dir, 0);
+    defer gpa.free(dirz);
+    var db = try sdb.Db.open(gpa, dirz, .{ .record_min = record_min, .lmdb = .{ .no_sync = true } });
+    defer db.close();
+    var prng = std.Random.DefaultPrng.init(11);
+    const rnd = prng.random();
+
+    const n_eoa = 1_000_000;
+    const n_small = 10_000;
+    const n_big_slots = 1_000_000;
+    const eoa = try gpa.alloc(sdb.Hash, n_eoa);
+    defer gpa.free(eoa);
+    for (eoa) |*k| rnd.bytes(k);
+    const small = try gpa.alloc(sdb.Hash, n_small);
+    defer gpa.free(small);
+    for (small) |*k| rnd.bytes(k);
+    var big: sdb.Hash = undefined;
+    rnd.bytes(&big);
+    const code: []const u8 = comptime blk: { // ~200-byte dummy contract
+        var c: [200]u8 = undefined;
+        for (&c, 0..) |*x, j| x.* = @intCast(0x60 + j % 7);
+        const final = c;
+        break :blk &final;
+    };
+    const code_hash = zest.primitives.keccak(code);
+
+    var t0 = std.Io.Timestamp.now(io, .awake);
+    {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
+        // EOAs in batches of 100k.
+        var i: usize = 0;
+        while (i < n_eoa) : (i += 100_000) {
+            const ch = try ar.alloc(sdb.AccountChange, 100_000);
+            for (ch, eoa[i..][0..100_000]) |*c, k| c.* = .{ .key = k, .account = .{ .nonce = rnd.uintLessThan(u64, 500), .balance = rnd.int(u64) } };
+            std.sort.pdq(sdb.AccountChange, ch, {}, keyLess);
+            _ = try db.apply(ch);
+            try db.commit();
+        }
+        const ch = try ar.alloc(sdb.AccountChange, n_small + 1);
+        for (ch[0..n_small], small) |*c, k| {
+            const sl = try ar.alloc(sdb.SlotChange, 10);
+            for (sl) |*x| x.* = .{ .key = undefined, .value = rnd.int(u64) | 1 };
+            for (sl) |*x| rnd.bytes(&x.key);
+            std.sort.pdq(sdb.SlotChange, sl, {}, slotLess);
+            c.* = .{ .key = k, .account = .{ .nonce = 1, .code_hash = code_hash }, .slots = sl, .code = code };
+        }
+        const bs = try ar.alloc(sdb.SlotChange, n_big_slots);
+        for (bs, 0..) |*x, j| x.* = .{ .key = zest.primitives.keccak(&zest.primitives.u256ToBytes(j)), .value = rnd.int(u64) | 1 };
+        std.sort.pdq(sdb.SlotChange, bs, {}, slotLess);
+        ch[n_small] = .{ .key = big, .account = .{ .nonce = 1, .code_hash = code_hash }, .slots = bs, .code = code };
+        std.sort.pdq(sdb.AccountChange, ch, {}, keyLess);
+        _ = try db.apply(ch);
+        try db.commit();
+    }
+    const load_ms = ms(io, t0);
+
+    // True footprint: a compacted copy. Per-table B-tree stats exclude the
+    // DUPSORT sub-trees, so storage = total - every other table.
+    const cdir = try std.fmt.allocPrintSentinel(gpa, "{s}-compact", .{dir}, 0);
+    defer gpa.free(cdir);
+    std.Io.Dir.cwd().deleteTree(io, cdir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, cdir);
+    try db.copyCompact(cdir);
+    {
+        // Size before reopening: with MDB_WRITEMAP, open() extends the file to the map size.
+        var cd = try std.Io.Dir.cwd().openDir(io, cdir, .{});
+        const total: f64 = @floatFromInt((try cd.statFile(io, "data.mdb", .{})).size);
+        cd.close(io);
+        var cdb = try sdb.Db.open(gpa, cdir, .{ .record_min = record_min, .lmdb = .{ .no_sync = true, .write_map = false } });
+        defer cdb.close();
+        const sz = try cdb.sizes();
+        const fb = struct {
+            fn f(x: usize) f64 {
+                return @floatFromInt(x);
+            }
+        }.f;
+        const stor = total - fb(sz.bytes[0] + sz.bytes[1] + sz.bytes[3] + sz.bytes[4] + sz.bytes[5]);
+        const tries = fb(sz.bytes[4] + sz.bytes[5]);
+        try out.print("disk store (record_min {d}): {d} accounts, {d} slots, initial load {d:.0} ms\n", .{ record_min, sz.accounts, sz.slots, load_ms });
+        try out.print("  compacted file            {d:>8.1} MB\n", .{total / 1e6});
+        try out.print("  accounts                  {d:>8.1} MB  {d:>5.1} B/account\n", .{ fb(sz.bytes[1]) / 1e6, fb(sz.bytes[1]) / fb(sz.accounts) });
+        try out.print("  storage (incl. dup trees) {d:>8.1} MB  {d:>5.1} B/slot\n", .{ stor / 1e6, stor / fb(sz.slots) });
+        try out.print("  branch records            {d:>8.1} MB  ({d} account, {d} storage) = {d:.1} B/leaf\n", .{ tries / 1e6, sz.records_account, sz.records_storage, tries / fb(sz.accounts + sz.slots) });
+        try out.print("  live file before compact  {d:>8.1} MB\n", .{fb((try db.sizes()).file_bytes) / 1e6});
+        try out.flush();
+    }
+    std.Io.Dir.cwd().deleteTree(io, cdir) catch {};
+
+    // Blocks.
+    var samples: [20]f64 = undefined;
+    var commit_ms: [20]f64 = undefined;
+    for (&samples, &commit_ms) |*sm, *cm| {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
+        var picked: std.AutoArrayHashMapUnmanaged(sdb.Hash, void) = .empty;
+        while (picked.count() < 1000) try picked.put(ar, eoa[rnd.uintLessThan(usize, n_eoa)], {});
+        var ch: std.ArrayList(sdb.AccountChange) = .empty;
+        for (picked.keys()) |k| try ch.append(ar, .{ .key = k, .account = .{ .nonce = rnd.uintLessThan(u64, 500), .balance = rnd.int(u64) } });
+        const bs = try ar.alloc(sdb.SlotChange, 2000);
+        for (bs) |*x| x.* = .{ .key = zest.primitives.keccak(&zest.primitives.u256ToBytes(rnd.uintLessThan(usize, n_big_slots))), .value = rnd.int(u64) };
+        std.sort.pdq(sdb.SlotChange, bs, {}, slotLess);
+        // Dedupe slot keys (last write wins is irrelevant for timing).
+        var nb: usize = 0;
+        for (bs) |x| if (nb == 0 or !std.mem.eql(u8, &bs[nb - 1].key, &x.key)) {
+            bs[nb] = x;
+            nb += 1;
+        };
+        try ch.append(ar, .{ .key = big, .account = .{ .nonce = 1, .code_hash = code_hash }, .slots = bs[0..nb] });
+        var sp: std.AutoArrayHashMapUnmanaged(sdb.Hash, void) = .empty;
+        while (sp.count() < 100) try sp.put(ar, small[rnd.uintLessThan(usize, n_small)], {});
+        for (sp.keys()) |k| {
+            const sl = try ar.alloc(sdb.SlotChange, 3);
+            for (sl) |*x| {
+                rnd.bytes(&x.key);
+                x.value = rnd.int(u64);
+            }
+            std.sort.pdq(sdb.SlotChange, sl, {}, slotLess);
+            try ch.append(ar, .{ .key = k, .account = .{ .nonce = 2, .code_hash = code_hash }, .slots = sl });
+        }
+        std.sort.pdq(sdb.AccountChange, ch.items, {}, keyLess);
+        t0 = std.Io.Timestamp.now(io, .awake);
+        _ = try db.apply(ch.items);
+        sm.* = ms(io, t0);
+        t0 = std.Io.Timestamp.now(io, .awake);
+        try db.commit();
+        try db.env.sync();
+        cm.* = ms(io, t0);
+    }
+    std.sort.pdq(f64, &samples, {}, std.sort.asc(f64));
+    std.sort.pdq(f64, &commit_ms, {}, std.sort.asc(f64));
+    try out.print("block (1k accounts, ~2k big-contract slots, 100×3 small slots):\n", .{});
+    try out.print("  apply + roots (median)    {d:>6.1} ms   (min {d:.1}, max {d:.1})\n", .{ samples[10], samples[0], samples[19] });
+    try out.print("  commit + fsync (median)   {d:>6.1} ms\n", .{commit_ms[10]});
+
+    // Reopen.
+    db.close();
+    t0 = std.Io.Timestamp.now(io, .awake);
+    db = try sdb.Db.open(gpa, dirz, .{ .record_min = record_min, .lmdb = .{ .no_sync = true } });
+    try out.print("  reopen                    {d:>6.2} ms\n", .{ms(io, t0)});
+    try out.flush();
+    // The data file is sparse at the map size (1 TB): don't leave it around
+    // for backup tools to read.
+    db.close();
+    db = try sdb.Db.open(gpa, dirz, .{ .lmdb = .{ .no_sync = true } }); // closed by the defer
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 }

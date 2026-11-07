@@ -1,6 +1,12 @@
 //! zest-blocktest: run EEST BlockchainTest fixtures (RLP-encoded blocks).
 //!
-//!   zest-blocktest [--fork Prague|Osaka] [--verbose] <dir-or-file>...
+//!   zest-blocktest [--fork Prague|Osaka] [--verbose] [--verify-root]
+//!                  [--db <scratch-dir>] <dir-or-file>...
+//!
+//! `--db` runs every test against a fresh on-disk state database (LMDB)
+//! created under <scratch-dir> instead of the in-memory state; `--cold`
+//! additionally empties the state cache after every block; `--record-min N`
+//! sets the branch-record threshold (2 exercises the cache on tiny tries).
 //!
 //! For each test: load the pre-state, then import every block in order. A
 //! block must be rejected iff the fixture says `expectException`. A valid
@@ -37,6 +43,10 @@ const Ctx = struct {
     fork_id: zest.evm.interpreter.Fork,
     verbose: bool,
     verify_root: bool = false,
+    db_dir: ?[]const u8 = null,
+    cold: bool = false,
+    record_min: u64 = 64,
+    case_seq: std.atomic.Value(usize) = .init(0),
     per_file: []Stats,
     printed: std.atomic.Value(usize) = .init(0),
 };
@@ -47,6 +57,9 @@ pub fn main(init: std.process.Init) !void {
     var fork: []const u8 = "Prague";
     var verbose = false;
     var verify_root = false;
+    var db_dir: ?[]const u8 = null;
+    var cold = false;
+    var record_min: u64 = 64;
     var files: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -57,6 +70,14 @@ pub fn main(init: std.process.Init) !void {
             verbose = true;
         } else if (std.mem.eql(u8, args[i], "--verify-root")) {
             verify_root = true;
+        } else if (std.mem.eql(u8, args[i], "--record-min")) {
+            i += 1;
+            record_min = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--cold")) {
+            cold = true;
+        } else if (std.mem.eql(u8, args[i], "--db")) {
+            i += 1;
+            db_dir = args[i];
         } else try collect(init.io, arena, args[i], &files);
     }
     std.sort.pdq([]const u8, files.items, {}, struct {
@@ -68,7 +89,7 @@ pub fn main(init: std.process.Init) !void {
 
     const per_file = try arena.alloc(Stats, files.items.len);
     @memset(per_file, .{});
-    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .per_file = per_file };
+    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .db_dir = db_dir, .cold = cold, .record_min = record_min, .per_file = per_file };
     const n = @min(std.Thread.getCpuCount() catch 4, 32);
     const threads = try arena.alloc(std.Thread, n);
     for (threads) |*t| t.* = try std.Thread.spawn(.{ .stack_size = 256 << 20 }, worker, .{&ctx});
@@ -195,6 +216,21 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap) !?[]const u8 {
 
     var st = State.init(gpa);
     defer st.deinit();
+    var db: zest.db.statedb.Db = undefined;
+    var db_path: ?[:0]const u8 = null;
+    if (ctx.db_dir) |base| {
+        const p = try std.fmt.allocPrintSentinel(ar, "{s}/case-{d}", .{ base, ctx.case_seq.fetchAdd(1, .monotonic) }, 0);
+        try std.Io.Dir.cwd().createDirPath(ctx.io, p);
+        db = try .open(gpa, p, .{ .record_min = ctx.record_min, .ref_min = @min(2, ctx.record_min), .lmdb = .{ .no_sync = true, .map_size = 1 << 32 } });
+        db_path = p;
+        st.attach(&db);
+        if (ctx.cold) st.cache_limit = 0; // drop the cache after every block: all reads hit the database
+        try st.enableTracking();
+    }
+    defer if (db_path) |p| {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(ctx.io, p) catch {};
+    };
     var pit = t.get("pre").?.object.iterator();
     while (pit.next()) |kv| {
         const a = kv.value_ptr.object;
@@ -213,6 +249,10 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap) !?[]const u8 {
         }
     }
     st.endTx();
+    if (db_path != null) {
+        _ = try st.commitRoot();
+        try st.finalizeBlock();
+    }
 
     // Genesis.
     const genesis_raw = try hexBytes(ar, t.get("genesisRLP").?.string);
@@ -224,7 +264,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap) !?[]const u8 {
     var hashes: std.ArrayList(P.Hash) = .empty;
     try hashes.append(ar, head.hash);
     // Incremental root + block undo log (no per-block state copies).
-    try st.enableTracking();
+    if (db_path == null) try st.enableTracking();
 
     for (t.get("blocks").?.array.items, 0..) |bj, bi| {
         const b = bj.object;
@@ -243,6 +283,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap) !?[]const u8 {
         };
 
         blk.execute(gpa, ar, &cfg, &st, &block, hashes.items, raw.len) catch |e| {
+            if (e == error.StateStore) return "state store failure";
             try st.rollbackBlock();
             if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
                 return try std.fmt.allocPrint(ar, "block {d}: incremental root diverged after rollback", .{bi});
@@ -254,7 +295,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap) !?[]const u8 {
         }
         if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
             return try std.fmt.allocPrint(ar, "block {d}: incremental root != from-scratch root", .{bi});
-        st.finalizeBlock();
+        try st.finalizeBlock();
         head = block.header;
         try hashes.append(ar, head.hash);
     }

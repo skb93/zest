@@ -1,6 +1,6 @@
 # zest — handoff notes
 
-State as of 2026-11-06 (commit after this file lands). Read `README.md` first.
+State as of 2026-11-07 (commit after this file lands). Read `README.md` first.
 
 ## Where things are
 | path | what |
@@ -9,6 +9,7 @@ State as of 2026-11-06 (commit after this file lands). Read `README.md` first.
 | `src/evm/` | interpreter (`interpreter.zig`), journaled state (`state.zig`), tx processing (`transaction.zig`), precompiles |
 | `src/crypto/` | BN254 (generic tower; `reference` oracle + `fast`), BLS12-381 (blst), KZG (c-kzg shim), P-256 |
 | `src/chain/` | tx decoding + sender recovery (`tx.zig`), header/body decode, validation, block execution (`block.zig`) |
+| `src/db/` | LMDB binding (`lmdb.zig`), stream trie builder with opaque subtrees (`builder.zig`), disk state store (`statedb.zig`) |
 | `tools/` | `zest-statetest`, `zest-blocktest`, `zest-bench` |
 | `vendor/` | c-kzg-4844 v2.1.8 sources + blst v0.3.17 headers (see VENDORED.md in each) |
 
@@ -22,26 +23,50 @@ cd ../zest-vectors/eest-develop/fixtures/state_tests && ../../../../zest/zig-out
 # blockchain tests
 cd ../zest-vectors/eest/fixtures/blockchain_tests         && ../../../../zest/zig-out/bin/zest-blocktest --fork Prague .
 cd ../zest-vectors/eest-develop/fixtures/blockchain_tests && ../../../../zest/zig-out/bin/zest-blocktest --fork Osaka .
+# disk-backed state (scratch dir on tmpfs is fine; per-test DBs are deleted)
+zest-blocktest --fork Osaka --db /tmp/zbt --cold --verify-root .     # all reads hit LMDB
+zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --verify-root .  # exercises branch records
 ```
 Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (state + blockchain tests only).
 
 ## Known gaps / next steps (in order)
 1. **Fork transitions** (`*ToOsakaAtTime15k`): pick `Fork` per block by timestamp — runner reports them unsupported.
 2. **Side chains / reorgs**: the block runner requires each block to extend the head.
-3. **Persistence (milestone 4b)**: incremental root + block undo log are DONE (`src/mpt.zig`,
-   `State.enableTracking/commitRoot/finalizeBlock/rollbackBlock`; blocktest runner uses them and
-   `--verify-root` cross-checks every block against the from-scratch root). Remaining: disk-backed flat
-   account/storage store and persisted branch-node hashes — in-memory nodes are ~260 B each
-   (~600–900 B/leaf with the state maps), so mainnet cannot live in RAM.
-4. **Engine API payload import** (`blockchain_tests_engine` fixtures) as the CL-facing path.
-5. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254, faster ecrecover.
+3. **Milestone 5: import from the local reth** over RPC (read-only!), using `State.attach(db)`.
+   Needs: a head/genesis bootstrap (no snap yet → start from a small chain or a state export),
+   changesets for reorgs (today a committed block cannot be undone), cache eviction smarter than
+   "drop everything above `cache_limit`".
+4. **Disk-store speed** (~180 ms/block on the synthetic bench vs 44 ms in RAM; breakdown in README):
+   parallel storage-root computation, multi-lane Keccak, record size, overlapped commit.
+5. **Engine API payload import** (`blockchain_tests_engine` fixtures) as the CL-facing path.
+6. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254, faster ecrecover.
 
 ## Runner invariants (don't weaken)
 * Every block test ends with: head == `lastblockhash` AND from-scratch root of the final state == head
   state root. The second check caught a deliberately broken rollback (1,190 failures) that the first missed.
+* A state-store error (`error.StateStore`) is a hard failure, never an "expected invalid block".
+* Disk mode: `--cold` matters. Without it the cache answers every read and a disabled DB read path
+  still passed 100% (found by mutation). With `--cold`: no account reads → 20,299 failures, no storage
+  reads → 5,637.
+* `statedb` unit tests compare against an in-memory model + `trie.root` and run `checkRecords`
+  (every branch record re-derived from the flat state); mutations of the ext-gap scan and of
+  stale-record deletion are both caught.
+
+## Disk store design notes (`src/db/statedb.zig`)
+* Records exist for branches with ≥ `record_min` leaves (ancestor-closed). Each holds its own ref,
+  leaf count, child mask, and for children with ≥ `ref_min` leaves: ext nibbles down to the child's
+  top branch + that branch's ref + count. Opaque items are always *branches at their exact path*, so
+  collapses/merges around unchanged subtrees stay exact.
+* A record key is `0x00‖nibbles` (account trie) or `keccak(addr)‖nibbles` (storage); one byte per nibble.
+* `apply()` must get changes sorted by key; it is idempotent within a txn (the runner may call
+  `commitRoot` twice with `--verify-root`).
+* `MDB_WRITEMAP` is on: the data file is *sparse at the map size* (1 TB default). Fine on ext4, but
+  keep data dirs out of backup paths; the bench deletes its DB.
+* DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).
 
 ## Gotchas
-* Zig 0.17.1: `zig init` hangs on this host; std APIs differ from older docs (`std.Io`, `@Int`, unmanaged containers).
+* Zig 0.17.1: `zig init` hangs on this host; std APIs differ from older docs (`std.Io`, `@Int`, unmanaged
+  containers, no `**` array repetition, `dupeSentinel`/`bufPrintSentinel` instead of the `Z` variants).
 * blst `assembly.S` must go through `addCSourceFiles` (needs the C preprocessor).
 * `perf` is blocked (`perf_event_paranoid=4`); use `zest-bench` component timings.
 * Never point the live validator ensemble on this host at zest.

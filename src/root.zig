@@ -17,6 +17,11 @@ pub const crypto = struct {
     pub const kzg = @import("crypto/kzg.zig");
     pub const p256 = @import("crypto/p256.zig");
 };
+pub const db = struct {
+    pub const lmdb = @import("db/lmdb.zig");
+    pub const builder = @import("db/builder.zig");
+    pub const statedb = @import("db/statedb.zig");
+};
 pub const evm = struct {
     pub const state = @import("evm/state.zig");
     pub const State = state.State;
@@ -31,4 +36,5 @@ test {
     std.testing.refAllDecls(evm);
     std.testing.refAllDecls(crypto);
     std.testing.refAllDecls(chain);
+    std.testing.refAllDecls(db);
 }

@@ -184,7 +184,7 @@ pub const Evm = struct {
         _ = try st.warmAddress(addr);
 
         if (st.get(addr)) |a| {
-            if (a.nonce != 0 or a.code.len != 0 or a.storage.count() != 0)
+            if (a.nonce != 0 or a.code.len != 0 or st.hasStorage(addr))
                 return .{ .status = .failure, .gas_left = 0 };
         }
 

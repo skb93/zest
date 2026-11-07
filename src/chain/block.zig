@@ -216,6 +216,8 @@ pub fn validateHeader(cfg: *const Config, h: *const Header, parent: *const Heade
 // ---------------------------------------------------------------------------
 
 pub const ExecError = Invalid || interp.Internal || error{
+    /// The state database failed (I/O, map full, corruption): not a block fault.
+    StateStore,
     InvalidTransaction,
     GasAllowanceExceeded,
     BlobGasAboveLimit,
@@ -392,7 +394,13 @@ pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, bl
     if (!std.mem.eql(u8, &requests_hash, &h.requests_hash)) return error.InvalidRequestsHash;
     if (!std.mem.eql(u8, &block_bloom, &h.logs_bloom)) return error.InvalidLogsBloom;
     if (!std.mem.eql(u8, &(try trie.orderedRoot(ar, receipts)), &h.receipts_root)) return error.InvalidReceiptsRoot;
-    const root = if (st.tracking) try st.commitRoot() else try st.stateRoot(gpa);
+    const root = (if (st.tracking) st.commitRoot() else st.stateRoot(gpa)) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            std.log.err("state store: {t}", .{e});
+            return error.StateStore;
+        },
+    };
     if (!std.mem.eql(u8, &root, &h.state_root)) return error.InvalidStateRoot;
 }
 

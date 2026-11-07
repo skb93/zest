@@ -27,8 +27,8 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 
 | Area | Choice |
 |---|---|
-| State | Flat account/storage tables keyed by hashed address/slot; **no trie nodes on disk** |
-| State root | Incremental: only dirty paths re-hashed each block, intermediate hashes cached in RAM, tree rebuilt from flat state at startup |
+| State | LMDB: flat account/storage tables keyed by hashed address/slot (trie order = snap-sync order); slim account encoding; storage as DUPSORT under the account key; **no leaf nodes stored** |
+| State root | Incremental: only dirty paths re-hashed; branch records persisted only for subtrees with ≥ 64 leaves (3.5 B/leaf), smaller subtrees re-derived from the flat state by range scan; one LMDB write txn per block (abort = exact rollback) |
 | History | EIP-4444 expiry: keep only recent blocks/receipts (configurable window); no tx-hash index by default |
 | Beacon side | Finalized state + recent blocks only; blobs pruned at the 4096-epoch retention boundary |
 | Sync | Checkpoint sync (CL) + snap-style state download (EL) — never full replay from genesis |
@@ -47,11 +47,10 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    decoding and sender recovery; header rules (gas limit, base fee, excess blob gas incl. EIP-7918);
    4788/2935 system calls; receipts, bloom, withdrawals; EIP-7685 requests (6110/7002/7251);
    EIP-7934 block size cap. Every header commitment verified.
-4. 🚧 **Flat state DB + incremental state root** — ✅ mutable MPT with cached node hashes
-   (`src/mpt.zig`, differential-tested against the from-scratch builder) + block undo log in
-   `State` (no per-block state copies; exact rollback of rejected blocks). ⏳ disk-backed flat
-   store + persisted branch hashes (in-memory tries cost ~600–900 B per leaf — fine for tests,
-   impossible for mainnet's ~1.5 B leaves).
+4. ✅ **Flat state DB + incremental state root** — mutable in-memory MPT (`src/mpt.zig`) + block undo
+   log; disk-backed store (`src/db/`: LMDB 0.9.33, hashed flat state, pruned branch records, stream
+   builder with opaque subtrees). All blockchain tests pass on disk with a cold cache and a per-block
+   cross-check against a from-scratch root of the flat tables.
 5. **Engine-side import** — import mainnet blocks from a local reth over RPC, compare roots, benchmark ms/block.
 6. **devp2p / snap** — RLPx, discv4/discv5, eth/68+ and snap sync.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
@@ -73,6 +72,20 @@ median of 7 batches). BN254 history:
 Incremental state root (200k accounts + one contract with 200k slots; block touching 1k
 accounts + 2k slots): **43.8 ms incremental vs 1,503 ms from scratch** (34×); one-off trie build
 2.2 s; peak RSS 381 MB.
+
+Disk store (`zest-bench --disk <dir>`; 1M EOAs + 10k contracts × 10 slots + one contract × 1M
+slots; NVMe; host also runs a validator stack, so timings are ±40 ms noisy):
+
+| record_min | compacted file | account | slot | branch records |
+|---|---|---|---|---|
+| 16 | 178 MB | 83 B | 53 B | 16.6 B/leaf |
+| **64** (default) | **150 MB** | 83 B | 53 B | **3.5 B/leaf** |
+
+Block of 1k account + ~2.3k slot changes: **~170–190 ms apply + roots** (single thread), 20–35 ms
+commit + fsync, 0.6 ms reopen. That is ~4× slower than the all-in-RAM trie (44 ms) and the main
+open performance item: roughly a quarter each goes to the walk (LMDB reads), hashing (unchanged
+leaf siblings are re-hashed, as in reth), branch-record rewrites (~2 MB/block), and flat writes.
+Levers: parallel storage roots, a multi-lane Keccak, smaller records, overlapped commit.
 
 Still open: cyclotomic squaring in the final exponentiation (~470 µs), endomorphism-based G2
 subgroup check (~235 µs/pair), libsecp256k1-class ecrecover (134 µs today).
@@ -96,7 +109,8 @@ cd ../zest-vectors/eest/fixtures/state_tests
 ../../../../zest/zig-out/bin/zest-statetest --diff FILE  # account-level diff on mismatch
 ```
 
-Blockchain tests: `zest-blocktest --fork Osaka|Prague <dir>` (run from a `blockchain_tests` dir).
+Blockchain tests: `zest-blocktest --fork Osaka|Prague [--verify-root] [--db <scratch> [--cold] [--record-min N]] <dir>`
+(`--db` runs on a fresh LMDB store per test; `--cold` drops the cache after every block).
 
 Osaka cases ship only in `fixtures_develop` (extracted to `../zest-vectors/eest-develop/fixtures`):
 `zest-statetest --fork Osaka .`

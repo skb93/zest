@@ -23,6 +23,13 @@ pub fn build(b: *std.Build) void {
     zest.addIncludePath(b.path("vendor/c-kzg-4844/src"));
     zest.addCSourceFiles(.{ .files = &.{"vendor/c-kzg-4844/src/ckzg.c"}, .flags = c_flags });
     zest.addCSourceFiles(.{ .files = &.{"src/c/kzg_shim.c"}, .flags = c_flags });
+    // --- LMDB 0.9.33 (state store) ---
+    const lmdb = b.dependency("lmdb", .{});
+    zest.addCSourceFiles(.{
+        .root = lmdb.path("libraries/liblmdb"),
+        .files = &.{ "mdb.c", "midl.c" },
+        .flags = &.{ "-O2", "-fno-sanitize=undefined", "-w" },
+    });
     zest.addImport("trusted_setup", trustedSetupModule(b, "vendor/c-kzg-4844/src/trusted_setup.txt"));
 
     const exe = b.addExecutable(.{
