@@ -323,7 +323,19 @@ fn depositData(out: *std.ArrayList(u8), ar: Allocator, data: []const u8) !void {
 /// Execute `block` on `st` (which the caller has cloned) and verify every
 /// commitment in its header. `hashes` holds the canonical hashes of blocks
 /// `hashes_base`..number-1 (BLOCKHASH needs at most the last 256).
+///
+/// Witness mode: if any state read could not be proven (`st.read_error`), the
+/// result is `error.StateStore` whatever the block did with the placeholder
+/// value: a verdict drawn from unproven state is no verdict.
 pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, block: *const Block, hashes: []const Hash, hashes_base: u64, raw_len: usize) ExecError!void {
+    executeUnchecked(gpa, ar, cfg, st, block, hashes, hashes_base, raw_len) catch |e| {
+        if (st.read_error != null) return error.StateStore;
+        return e;
+    };
+    if (st.read_error != null) return error.StateStore;
+}
+
+fn executeUnchecked(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, block: *const Block, hashes: []const Hash, hashes_base: u64, raw_len: usize) ExecError!void {
     const h = &block.header;
     if (cfg.fork.atLeast(.osaka) and raw_len > max_block_size) return error.BlockTooLarge;
     const env = blockEnv(cfg, h, hashes, hashes_base);

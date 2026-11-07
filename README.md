@@ -58,6 +58,8 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    executed from reth execution witnesses (fetched read-only over reth's IPC socket by
    `tools/fetch-witness.py`) on *partial* tries (`mpt.Trie.fromRoot`: unknown subtrees stay as hashes
    and expand on demand), every header commitment incl. the exact mainnet state root reproduced.
+   Nothing is preloaded: each account, slot and bytecode is proven from the witness on first read,
+   and a read the witness cannot prove fails the block as a state-store error (never "absent/zero").
    Next: 5b full-state import into the disk store (needs a state bootstrap: snap or a reth export).
 6. **devp2p / snap** — RLPx, discv4/discv5, eth/68+ and snap sync.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
@@ -71,7 +73,7 @@ Mainnet validators **never** point at zest until it has run on Hoodi for an exte
 1,517 Mgas**, `taskset -c 42 zest-import --repeat 3`, best of 3 executions per block, original and
 current binaries run alternately (2026-11-07):
 
-| | 84963f4 (M5a) | current | |
+| | 84963f4 (M5a) | b59795b (preloaded) | |
 |---|---|---|---|
 | exec + state root | 10.3–10.8 s (140–147 Mgas/s) | 3.4–3.9 s (386–451 Mgas/s) | **2.8×** |
 | whole run (decode, witness load, 3× exec) | 66–69 s | 16–19 s | 3.6–4.2× |
@@ -84,8 +86,18 @@ had compiled to 256–512-step bit loops) — interpreter −41% instructions; p
 updates for keys back at their block-start value (+11%); own Keccak (−11–16%); KZG point
 evaluation without loading the full trusted setup (5.8 G → 0.16 G cycles); guided storage-trie
 walk in the witness loader; libsecp256k1 for sender recovery (~4×). Not comparable with reth
-(185–300 Mgas/s on these blocks): zest's state here is preloaded in RAM from the witness, reth
+(185–300 Mgas/s on these blocks): zest's state here comes from the in-RAM witness, reth
 reads from disk and persists.
+
+Lazy proof-checked reads (later on 11-07, `taskset -c 2 zest-import --verbose`, old/new alternated,
+host shared): exec+root now *includes* every account/slot proof (it used to be a separate preload),
+so it rose from 3.4–4.2 s to 5.0–5.5 s (one 6.4 s outlier); the preload phase (2.6–3.9 s, of
+which 1.1–1.8 s account proofs + storage walks) shrank to a 1.8–2.3 s witness index (hashing
+nodes/codes). Whole run 8.6–10.8 s vs 7.8–10.2 s before (5–8 runs each): no measurable net
+change. reth's witnesses are tight — the lazy run proves about as many accounts/slots as the
+witness lists (e.g. block 26,359,721: 642 account / 1,676 slot reads vs
+627 accounts / 1,281 non-zero slots listed) — so laziness saves almost no loading; the gain is
+correctness (unprovable reads are hard errors). Peak RSS 62 → 74 MB (proof paths stay expanded).
 
 
 `zig build -Doptimize=ReleaseFast && taskset -c 6 zig-out/bin/zest-bench` (Xeon Gold 6246, one core,

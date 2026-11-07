@@ -104,7 +104,7 @@ const stack_enc = 544;
 pub fn lookup(nodes: *const NodeMap, root: Hash, key: *const Hash) NodeError!?[]const u8 {
     if (std.mem.eql(u8, &root, &trie.empty_root)) return null;
     const path = Trie.nibbles(key);
-    var item = try rlp.decode(nodes.get(root) orelse return error.MissingTrieNode);
+    var item = try rlp.decode(nodes.get(root) orelse return missing(root));
     var pos: usize = 0;
     while (true) {
         var it = try item.list();
@@ -165,7 +165,12 @@ fn resolveRef(nodes: *const NodeMap, ref: rlp.Item) NodeError!?rlp.Item {
     const b = try ref.bytes();
     if (b.len == 0) return null;
     if (b.len != 32) return error.BadTrieNode;
-    return try rlp.decode(nodes.get(b[0..32].*) orelse return error.MissingTrieNode);
+    return try rlp.decode(nodes.get(b[0..32].*) orelse return missing(b[0..32].*));
+}
+
+fn missing(h: Hash) error{MissingTrieNode} {
+    last_missing.node = h;
+    return error.MissingTrieNode;
 }
 
 /// Nodes (and out-of-line values) come from a per-trie pool: bump-allocated
@@ -427,6 +432,41 @@ pub const Trie = struct {
             out[2 * i + 1] = b & 0x0f;
         }
         return out;
+    }
+
+    /// Value at `key`, or null if the trie proves it absent. A partial trie
+    /// expands the nodes on the path (kept, clean: a later `put`/`delete` on
+    /// the same path reuses them, and the root hash is unchanged); a node the
+    /// map lacks is `error.MissingTrieNode` (the trie stays valid). The slice is
+    /// valid until the trie is next modified.
+    pub fn get(t: *Trie, key: *const Hash) NodeError!?[]const u8 {
+        const path = nibbles(key);
+        var cur = try t.expand(t.root orelse return null);
+        t.root = cur;
+        var pos: usize = 0;
+        while (true) {
+            const f = Full.of(cur);
+            switch (cur.kind) {
+                .branch => {
+                    if (pos >= key_nibbles) return error.BadTrieNode;
+                    const i = path[pos];
+                    pos += 1;
+                    const c = try t.expand(f.body.branch[i] orelse return null);
+                    f.body.branch[i] = c;
+                    cur = c;
+                },
+                .ext => {
+                    const p = f.pathSlice();
+                    if (pos + p.len > key_nibbles or !std.mem.eql(u8, path[pos..][0..p.len], p)) return null;
+                    pos += p.len;
+                    const c = try t.expand(f.body.ext);
+                    f.body.ext = c;
+                    cur = c;
+                },
+                .leaf => return if (std.mem.eql(u8, path[pos..], f.pathSlice())) f.value() else null,
+                .hashed => unreachable, // expanded above
+            }
+        }
     }
 
     /// Insert or replace. `value` must be non-empty (use `delete` to remove).
@@ -877,6 +917,58 @@ test "partial trie: a missing node is an error, never a wrong root" {
     try testing.expectEqual(root, try part.rootHash()); // untouched: no expansion needed
     k = @splat(3);
     try testing.expectError(error.MissingTrieNode, part.put(&k, "x"));
+}
+
+test "partial trie: get agrees with lookup, keeps the root, then updates match the full trie" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var full = Trie.init(gpa);
+    defer full.deinit();
+    var rnd = std.Random.DefaultPrng.init(7);
+    var keys: [300]Hash = undefined;
+    for (&keys, 0..) |*k, i| {
+        rnd.random().bytes(k);
+        if (i % 3 == 2) continue; // a third stay absent
+        var v: [33]u8 = @splat(@intCast(i % 251 + 1));
+        try full.put(k, v[0 .. 1 + i % 33]);
+    }
+    { // an extension node: two keys sharing 62 nibbles
+        var a: Hash = @splat(0xab);
+        try full.put(&a, "ext-a");
+        a[31] = 0;
+        try full.put(&a, "ext-b");
+    }
+    const root = try full.rootHash();
+    var nodes: NodeMap = .empty;
+    try full.exportNodes(&nodes, ar);
+    var part = try Trie.fromRoot(gpa, root, &nodes);
+    defer part.deinit();
+    var probe = keys;
+    probe[0] = @splat(0xab);
+    probe[1] = @splat(0xab);
+    probe[1][31] = 0;
+    probe[2] = @splat(0xab);
+    probe[2][31] = 1; // shares the extension, absent
+    for (&probe) |*k| {
+        const want = try lookup(&nodes, root, k);
+        const got = try part.get(k);
+        try testing.expectEqual(want == null, got == null);
+        if (want) |w| try testing.expectEqualSlices(u8, w, got.?);
+    }
+    try testing.expectEqual(root, try part.rootHash()); // expansion keeps every hash
+    for (keys[0..50]) |*k| {
+        try full.put(k, "z");
+        try part.put(k, "z");
+    }
+    try testing.expectEqual(try full.rootHash(), try part.rootHash());
+    // A path through a node the map lacks: an error, never "absent".
+    var empty: NodeMap = .empty;
+    var bare = try Trie.fromRoot(gpa, root, &empty);
+    defer bare.deinit();
+    try testing.expectError(error.MissingTrieNode, bare.get(&keys[3]));
+    try testing.expectEqual(root, try bare.rootHash());
 }
 
 test "partial trie: a delete that fails on a missing sibling leaves the trie unchanged" {

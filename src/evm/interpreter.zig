@@ -161,7 +161,11 @@ pub const Evm = struct {
                 if (!st.exists(msg.target) and msg.precompile == null and msg.value == 0) {
                     return .{ .status = .success, .gas_left = msg.gas };
                 }
-                try st.subBalance(msg.caller, msg.value);
+                // A zero-value call leaves the caller alone (geth: SubBalance(0) is a
+                // no-op). Every caller is non-empty (it runs code or sent the tx)
+                // except SYSTEM_ADDRESS in system calls, whose state is never read:
+                // stateless witnesses carry no proof for it.
+                if (msg.value != 0) try st.subBalance(msg.caller, msg.value);
                 try st.addBalance(msg.target, msg.value);
             },
             // A zero-value touch, kept for EIP-161 parity with other clients.
@@ -312,8 +316,9 @@ pub const CodeRef = struct { code: []const u8, hash: ?Hash };
 /// An account's code and code hash (hash null when there is no code).
 fn accountCode(st: *State, addr: Address) CodeRef {
     const a = st.get(addr) orelse return .{ .code = "", .hash = null };
-    if (a.code.len == 0) return .{ .code = "", .hash = null };
-    return .{ .code = a.code, .hash = a.code_hash };
+    const c = st.codeOf(addr, a); // witness mode: bytecode not supplied is a hard read error
+    if (c.len == 0) return .{ .code = "", .hash = null };
+    return .{ .code = c, .hash = a.code_hash };
 }
 
 /// Jumpdest bitmaps keyed by code hash, shared by every `Evm` on the thread
