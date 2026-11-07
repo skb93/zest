@@ -182,12 +182,14 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
     if (tx.to) |to| {
         const code = st.code(to);
         if (state_mod.delegationTarget(code)) |d| _ = try st.warmAddress(d);
+        const exe = evm.executable(to);
         r = try evm.call(.{
             .kind = .call,
             .caller = tx.sender,
             .target = to,
             .precompile = precompiles.index(block.fork, to),
-            .code = evm.executableCode(to),
+            .code = exe.code,
+            .code_hash = exe.hash,
             .value = tx.value,
             .input = tx.data,
             .gas = exec_gas,

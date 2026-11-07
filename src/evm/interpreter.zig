@@ -11,6 +11,7 @@ const P = @import("../primitives.zig");
 const rlp = @import("../rlp.zig");
 const state_mod = @import("state.zig");
 const precompiles = @import("precompiles.zig");
+const bigint = @import("bigint.zig");
 const State = state_mod.State;
 const Address = P.Address;
 const Hash = P.Hash;
@@ -76,6 +77,9 @@ pub const Message = struct {
     /// Precompile index if the called address is a precompile.
     precompile: ?u16 = null,
     code: []const u8,
+    /// keccak(code) when `code` is account code (enables the cross-call
+    /// jumpdest-analysis cache); null for initcode or unknown provenance.
+    code_hash: ?Hash = null,
     value: u256,
     input: []const u8,
     gas: u64,
@@ -122,6 +126,7 @@ pub const Evm = struct {
         }
         evm.bufs.deinit(evm.gpa);
         evm.pre_out.deinit(evm.gpa);
+        jumpdest_cache.trim();
     }
 
     fn bufsAt(evm: *Evm, depth: usize) !*Bufs {
@@ -135,8 +140,13 @@ pub const Evm = struct {
 
     /// Code that runs when `addr` is called, following an EIP-7702 delegation.
     pub fn executableCode(evm: *Evm, addr: Address) []const u8 {
-        const c = evm.state.code(addr);
-        if (state_mod.delegationTarget(c)) |d| return evm.state.code(d);
+        return evm.executable(addr).code;
+    }
+
+    /// Like `executableCode`, plus the code's hash (for the analysis cache).
+    pub fn executable(evm: *Evm, addr: Address) CodeRef {
+        const c = accountCode(evm.state, addr);
+        if (state_mod.delegationTarget(c.code)) |d| return accountCode(evm.state, d);
         return c;
     }
 
@@ -237,12 +247,15 @@ pub const Evm = struct {
         const b = try evm.bufsAt(msg.depth);
         b.mem.clearRetainingCapacity();
         b.ret.clearRetainingCapacity();
-        try analyzeJumpdests(evm.gpa, msg.code, &b.jumpdests);
+        const jd: []const u64 = if (msg.code_hash) |h| try jumpdest_cache.get(h, msg.code) else blk: {
+            try analyzeJumpdests(evm.gpa, msg.code, &b.jumpdests);
+            break :blk b.jumpdests.items;
+        };
         var f: Frame = .{
             .evm = evm,
             .msg = msg,
             .code = msg.code,
-            .jumpdests = b.jumpdests.items,
+            .jumpdests = jd,
             .stack = &b.stack,
             .mem = &b.mem,
             .ret = &b.ret,
@@ -294,14 +307,67 @@ pub fn create2Address(caller: Address, salt: u256, initcode: []const u8) Address
     return h[12..32].*;
 }
 
+pub const CodeRef = struct { code: []const u8, hash: ?Hash };
+
+/// An account's code and code hash (hash null when there is no code).
+fn accountCode(st: *State, addr: Address) CodeRef {
+    const a = st.get(addr) orelse return .{ .code = "", .hash = null };
+    if (a.code.len == 0) return .{ .code = "", .hash = null };
+    return .{ .code = a.code, .hash = a.code_hash };
+}
+
+/// Jumpdest bitmaps keyed by code hash, shared by every `Evm` on the thread
+/// (content-addressed, so valid across transactions, blocks and states).
+/// Owned by the process-wide `smp_allocator`, independent of any `Evm`'s
+/// allocator. Bitmaps are borrowed by live frames, so the cache is only
+/// trimmed (dropped wholesale past `limit_bytes`) from `Evm.deinit`, when no
+/// frame of that transaction runs any more.
+const JumpdestCache = struct {
+    map: std.AutoHashMapUnmanaged(Hash, []u64) = .empty,
+    bytes: usize = 0,
+    const limit_bytes = 64 << 20;
+    const gpa = std.heap.smp_allocator;
+
+    fn get(c: *JumpdestCache, hash: Hash, code: []const u8) Allocator.Error![]const u64 {
+        if (c.map.get(hash)) |bm| return bm;
+        const n = (code.len + 63) / 64;
+        try c.map.ensureUnusedCapacity(gpa, 1);
+        const bm = try gpa.alloc(u64, n);
+        fillJumpdests(code, bm);
+        c.map.putAssumeCapacityNoClobber(hash, bm);
+        c.bytes += n * 8;
+        return bm;
+    }
+
+    fn trim(c: *JumpdestCache) void {
+        if (c.bytes > limit_bytes) c.clear();
+    }
+
+    fn clear(c: *JumpdestCache) void {
+        var it = c.map.valueIterator();
+        while (it.next()) |bm| gpa.free(bm.*);
+        c.map.clearRetainingCapacity();
+        c.bytes = 0;
+    }
+};
+
+threadlocal var jumpdest_cache: JumpdestCache = .{};
+
 fn analyzeJumpdests(gpa: Allocator, code: []const u8, out: *std.ArrayList(u64)) !void {
     out.clearRetainingCapacity();
     try out.appendNTimes(gpa, 0, (code.len + 63) / 64);
+    fillJumpdests(code, out.items);
+}
+
+/// Set bit i of `out` (zeroed by this function) iff code[i] is a JUMPDEST
+/// that is not PUSH data.
+fn fillJumpdests(code: []const u8, out: []u64) void {
+    @memset(out, 0);
     var i: usize = 0;
     while (i < code.len) {
         const op = code[i];
         if (op == 0x5b) {
-            out.items[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            out[i / 64] |= @as(u64, 1) << @intCast(i % 64);
         } else if (op >= 0x60 and op <= 0x7f) {
             i += op - 0x5f;
         }
@@ -313,7 +379,24 @@ fn analyzeJumpdests(gpa: Allocator, code: []const u8, out: *std.ArrayList(u64)) 
 // Opcode metadata
 // ---------------------------------------------------------------------------
 
-const OpInfo = struct { defined: bool = false, gas: u16 = 0, pops: u8 = 0, pushes: u8 = 0 };
+/// Static gas and stack bounds of an opcode. The stack is valid for the op iff
+/// `pops <= sp and sp - pops + pushes <= 1024`, folded into one wrapping
+/// compare: `sp -% min_sp <= span` with `min_sp = pops`, `span = 1024 - pushes`.
+/// Undefined opcodes get `min_sp = 0xffff`, which always fails (every failure
+/// kind halts the frame the same way).
+const OpInfo = struct {
+    gas: u16 = 0,
+    min_sp: u16 = 0xffff,
+    span: u16 = 0,
+
+    fn of(gas: u16, pops: u16, pushes: u16) OpInfo {
+        return .{ .gas = gas, .min_sp = pops, .span = 1024 - pushes };
+    }
+
+    inline fn stackOk(i: OpInfo, sp: usize) bool {
+        return sp -% @as(usize, i.min_sp) <= i.span;
+    }
+};
 
 fn opTable(fork: Fork) *const [256]OpInfo {
     return switch (fork) {
@@ -324,7 +407,7 @@ fn opTable(fork: Fork) *const [256]OpInfo {
 
 const op_table_osaka: [256]OpInfo = blk: {
     var t = op_table_prague;
-    t[0x1e] = .{ .defined = true, .gas = 5, .pops = 1, .pushes = 1 }; // CLZ (EIP-7939)
+    t[0x1e] = .of(5, 1, 1); // CLZ (EIP-7939)
     break :blk t;
 };
 
@@ -332,7 +415,7 @@ const op_table_prague: [256]OpInfo = blk: {
     var t: [256]OpInfo = @splat(.{});
     const D = struct {
         fn d(tab: *[256]OpInfo, op: u8, gas: u16, pops: u8, pushes: u8) void {
-            tab[op] = .{ .defined = true, .gas = gas, .pops = pops, .pushes = pushes };
+            tab[op] = .of(gas, pops, pushes);
         }
     };
     const d = D.d;
@@ -491,9 +574,7 @@ const Frame = struct {
         while (true) {
             const op: u8 = if (pc < code.len) code[pc] else 0x00;
             const info = ops[op];
-            if (!info.defined) return error.InvalidOpcode;
-            if (f.sp < info.pops) return error.StackUnderflow;
-            if (f.sp - info.pops + info.pushes > 1024) return error.StackOverflow;
+            if (!info.stackOk(f.sp)) return error.StackUnderflow;
             try f.useGas(info.gas);
 
             switch (op) {
@@ -511,39 +592,39 @@ const Frame = struct {
                     const b = f.top();
                     b.* = a -% b.*;
                 },
+                // Wide division goes through `bigint`: LLVM lowers >128-bit
+                // division to a bit-serial loop (512 iterations for MULMOD).
                 0x04 => {
                     const a = f.pop();
                     const b = f.top();
-                    b.* = if (b.* == 0) 0 else a / b.*;
+                    b.* = bigint.div(a, b.*);
                 },
                 0x05 => {
-                    const a: i256 = @bitCast(f.pop());
+                    const a = f.pop();
                     const b = f.top();
-                    const bi: i256 = @bitCast(b.*);
-                    b.* = if (bi == 0) 0 else if (bi == -1) @bitCast(-%a) else @bitCast(@divTrunc(a, bi));
+                    b.* = bigint.sdiv(a, b.*);
                 },
                 0x06 => {
                     const a = f.pop();
                     const b = f.top();
-                    b.* = if (b.* == 0) 0 else a % b.*;
+                    b.* = bigint.mod(a, b.*);
                 },
                 0x07 => {
-                    const a: i256 = @bitCast(f.pop());
+                    const a = f.pop();
                     const b = f.top();
-                    const bi: i256 = @bitCast(b.*);
-                    b.* = if (bi == 0 or bi == -1) 0 else @bitCast(@rem(a, bi));
+                    b.* = bigint.smod(a, b.*);
                 },
                 0x08 => {
                     const a = f.pop();
                     const b = f.pop();
                     const n = f.top();
-                    n.* = if (n.* == 0) 0 else @intCast((@as(u257, a) + b) % n.*);
+                    n.* = bigint.addmod(a, b, n.*);
                 },
                 0x09 => {
                     const a = f.pop();
                     const b = f.pop();
                     const n = f.top();
-                    n.* = if (n.* == 0) 0 else @intCast((@as(u512, a) * b) % n.*);
+                    n.* = bigint.mulmod(a, b, n.*);
                 },
                 0x0a => {
                     var base = f.pop();
@@ -785,23 +866,28 @@ const Frame = struct {
                     }
                 },
                 0x5f => f.push(0),
-                0x60...0x7f => {
-                    const n: usize = op - 0x5f;
-                    var buf: [32]u8 = @splat(0);
+                inline 0x60...0x7f => |o| {
+                    const n: usize = o - 0x5f;
                     const start = pc + 1;
-                    if (start < code.len) {
-                        const avail = @min(n, code.len - start);
-                        @memcpy(buf[32 - n ..][0..avail], code[start..][0..avail]);
+                    if (start + n <= code.len) {
+                        f.push(std.mem.readInt(@Int(.unsigned, n * 8), code[start..][0..n], .big));
+                    } else {
+                        // Truncated at the end of the code: missing bytes are zero.
+                        var buf: [32]u8 = @splat(0);
+                        if (start < code.len) {
+                            const avail = code.len - start;
+                            @memcpy(buf[32 - n ..][0..avail], code[start..][0..avail]);
+                        }
+                        f.push(P.u256FromBytes(&buf));
                     }
-                    f.push(P.u256FromBytes(&buf));
                     pc += n;
                 },
-                0x80...0x8f => {
-                    const n: usize = op - 0x7f;
+                inline 0x80...0x8f => |o| {
+                    const n: usize = o - 0x7f;
                     f.push(f.stack[f.sp - n]);
                 },
-                0x90...0x9f => {
-                    const n: usize = op - 0x8f;
+                inline 0x90...0x9f => |o| {
+                    const n: usize = o - 0x8f;
                     std.mem.swap(u256, &f.stack[f.sp - 1], &f.stack[f.sp - 1 - n]);
                 },
                 0xa0...0xa4 => {
@@ -938,10 +1024,10 @@ const Frame = struct {
             if (kind == .call and st.isDead(addr)) cost += 25000;
         }
         const pre = precompiles.index(evm.block.fork, addr);
-        var code = st.code(addr);
-        if (state_mod.delegationTarget(code)) |d| {
+        var code = accountCode(st, addr);
+        if (state_mod.delegationTarget(code.code)) |d| {
             cost += try f.accessCost(d);
-            code = st.code(d);
+            code = accountCode(st, d);
         }
         try f.useGas(cost);
 
@@ -963,7 +1049,8 @@ const Frame = struct {
             .caller = if (kind == .delegatecall) f.msg.caller else self,
             .target = if (kind == .call or kind == .staticcall) addr else self,
             .precompile = pre,
-            .code = code,
+            .code = code.code,
+            .code_hash = code.hash,
             .value = if (kind == .delegatecall) f.msg.value else value,
             .input = f.mem.items[i..][0..il],
             .gas = child_gas,
@@ -989,4 +1076,8 @@ fn copyPadded(dst: []u8, src: []const u8, off: u256) void {
     const n = @min(dst.len, src.len - o);
     @memcpy(dst[0..n], src[o..][0..n]);
     @memset(dst[n..], 0);
+}
+
+test {
+    _ = bigint;
 }
