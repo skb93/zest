@@ -110,7 +110,8 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run zest").dependOn(&run_cmd.step);
 
     // Unit tests embedded in the library sources.
-    const unit = b.addRunArtifact(b.addTest(.{ .root_module = zest }));
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only unit tests whose name contains this") orelse &.{};
+    const unit = b.addRunArtifact(b.addTest(.{ .root_module = zest, .filters = test_filters }));
 
     // Conformance tests against the official vectors.
     const opts = b.addOptions();

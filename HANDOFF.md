@@ -27,6 +27,7 @@ cd ../zest-vectors/eest-develop/fixtures/blockchain_tests && ../../../../zest/zi
 # disk-backed state (scratch dir on tmpfs is fine; per-test DBs are deleted)
 zest-blocktest --fork Osaka --db /tmp/zbt --cold --verify-root .     # all reads hit LMDB
 zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --verify-root .  # exercises branch records
+zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --unwind .       # + undo every block from its changeset
 zest-blocktest --fork Osaka --witness .                                   # every block again on partial tries
 zest-blocktest --fork Osaka --witness-lazy .                              # same, nothing preloaded (lazy proof reads)
 # engine tests (the same chains fed as engine_newPayloadV4 calls)
@@ -41,7 +42,11 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    `tools/blocktest.zig`); Prague→Osaka and BPO1–4 (Osaka rules + own blob schedule) pass. A transition runs under
    `--fork` of the fork it ends in. Mutation check: switch at 15,001 instead of 15,000 → 33 Osaka failures.
    Production code still takes one `Config`; M5 needs the same per-block choice from a chain spec.
-2. **Side chains / reorgs**: the block runner requires each block to extend the head.
+2. **Side chains / reorgs**: the block runner requires each block to extend the head. The disk store can now
+   undo blocks (`statedb.Db.unwind(to)` / `State.unwind(to)`, last `Options.history` = 128 blocks, see the
+   disk design notes); what's missing is the fork-choice side (keeping side-chain blocks, picking the head,
+   re-executing the new branch after an unwind) and `commitBlock(number, hash)` calls from `src/chain`
+   (today `State.finalizeBlock` → `Db.commit()` numbers blocks itself with a zero hash).
 3. **Milestone 5: import from the local reth.** ✅ **5a (11-07): stateless witness import.**
    `sudo python3 -I tools/fetch-witness.py <dir> <first> <count>` → `zest-import <dir>`. reth's HTTP
    RPC has no `debug` namespace; its IPC socket (`/proc/<pid>/root/tmp/reth.ipc`, host-only) serves
@@ -69,9 +74,9 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    non-empty, so this is unobservable). A touched-but-never-existing account must not be deleted
    from the trie (no-op, and the witness has no absence proof for it).
    **5b (open): full-state import** into the disk store, using `State.attach(db)`.
-   Needs: a head/genesis bootstrap (no snap yet → start from a small chain or a state export),
-   changesets for reorgs (today a committed block cannot be undone), cache eviction smarter than
-   "drop everything above `cache_limit`".
+   Needs: a head/genesis bootstrap (no snap yet → start from a small chain or a state export; load it
+   with `apply` + `Db.commitBase(number, hash)`, which writes no changesets), cache eviction smarter than
+   "drop everything above `cache_limit`". ✅ Changesets for reorgs (11-07, below).
 3b. **Speed round (11-07, 5 parallel agents + Gemini 4 Argon review)** — see README Benchmarks:
    2.8× exec+root on mainnet-50. Review consensus items FIXED (11-07, each with a unit test that fails
    without it): emptiness by `code_hash` (witness accounts without bytecode), `hasStorage` in witness
@@ -127,6 +132,32 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
   root record (rewrite/delete). Covered by the "root record shrinks away or collapses" test (mutation
   caught). `Options.threads/parallel_min/split_min`; a build with `parallel_min = 0, split_min = 1`
   passed the three `--db` EEST gates (~5 s slower: spawns per tiny block).
+* **Changesets (format version 2, 11-07).** Table `undo`: block number (8 B BE) → how to undo that block:
+  block hash + root, the previous head (or the pre-state root), and per changed account its value at the start
+  of the transaction (or "absent" → undo = delete, nothing else stored), the previous values of its changed
+  slots (len-0 = absent), or — if the block wiped/deleted its storage — *all* its previous slots ("complete");
+  plus the code hashes the block inserted (deleted on undo; code is otherwise never deleted). Collected in
+  `writeFlat` from values it reads anyway (first touch per transaction wins, so a second `apply` in a dirty txn
+  and the double `commitRoot` of `--verify-root` add nothing). **Branch records are not stored**: `unwind`
+  feeds the inverse changes to `apply`, which rewrites exactly the records the block invalidated (records are
+  a function of the flat state). Tests compare all five state tables *byte for byte* (`fingerprint`) with the
+  state after each block, plus `referenceRoot` and `checkRecords`. Every commit now writes `meta/head`;
+  `Db.commit()` = `commitBlock(head+1, zero hash)`; `commitBlock` requires `number == head + 1`. `unwind`
+  checks all needed changesets exist before touching anything, then undoes one block per transaction and
+  verifies each resulting root against the stored previous root. Pruning on commit: blocks ≤ head − history.
+  `meta/version` = 2; a store without it (version 1) is upgraded in place (additive), a higher one refused.
+* `unwind` refuses a dirty transaction (`error.UncommittedChanges`): the `Db.dirty` invariant (a clean txn =
+  the last commit, so roots come from a read snapshot) is what lets each undo step run the parallel path.
+  During `unwind` `recording` is off (nothing is collected; the undo commit writes no changeset).
+* **Overlapped commit (opt-in `Options.overlap_sync`, 11-07).** MDB_NOSYNC; `commit` returns after the
+  in-map commit and a thread runs `mdb_env_sync`; the next transaction's first *write* (`waitSync` in
+  `apply`'s flat-write task, `commitBlock`, `commitBase`) waits for it, reads don't. Crash = some committed
+  block ≤ 2 behind the last commit; the argument (LMDB never overwrites trees T-1, T-2 during txn T) is in the
+  statedb header. Recovery: marker file `zest-unsynced` present at open → `lmdb.rollbackToPreviousSnapshot`
+  (copies the older meta page over the newer: LMDB 1.0's MDB_PREVSNAPSHOT, absent in 0.9.33; meta layout
+  checked by a unit test). Tested with fork + SIGKILL at random points (reopen → root = model root of the
+  head's block, `checkRecords`, changesets still unwind). Not testable here: power loss (page-cache loss);
+  that part rests on the argument.
 * `MDB_WRITEMAP` is on: the data file is *sparse at the map size* (1 TB default). Fine on ext4, but
   keep data dirs out of backup paths; the bench deletes its DB.
 * DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).

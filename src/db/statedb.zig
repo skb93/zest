@@ -9,7 +9,24 @@
 //!   code   code hash                      → bytecode
 //!   atrie  0x00 ‖ nibble path             → branch record (account trie)
 //!   strie  keccak(address) ‖ nibble path  → branch record (storage tries)
+//!   undo   block number (8 B, BE)         → changeset (how to undo that block)
 //!   meta   "head"                         → block number ‖ hash ‖ state root
+//!          "version"                      → on-disk format (u32 BE, `format_version`)
+//!
+//! Format versions: 1 = no `undo` table, no "version" key (before 2026-11-07);
+//! 2 = changesets + head written on every commit. A version-1 store is
+//! upgraded in place on open (the change is additive; blocks committed
+//! before the upgrade cannot be undone).
+//!
+//! Changesets (`undo`): every committed block stores the state before it —
+//! for each changed account its previous value (or "absent"), the previous
+//! values of its changed slots (or, when the block wiped or deleted the
+//! account's storage, all of its previous slots), and the code hashes the
+//! block inserted. Branch records are *not* stored: they are a function of
+//! the flat state, so `unwind` re-applies the inverse changes with `apply`,
+//! which rewrites exactly the records the block invalidated (tests compare
+//! every table byte for byte with the state before the block). The last
+//! `Options.history` blocks are kept; older changesets are pruned on commit.
 //!
 //! State is keyed by hash so the flat tables are already in trie order (and
 //! in the order snap sync delivers them). No leaf nodes are stored, and
@@ -30,8 +47,33 @@
 //! (each with its own LMDB read transaction) walk and hash independent tries
 //! — and the 16 top-level subtrees of large ones — while the calling thread
 //! writes the flat state. Storage roots come first (phase 1), then the
-//! account trie (phase 2), then the record writes that depend on them. The
-//! on-disk format is unchanged by this.
+//! account trie (phase 2), then the record writes that depend on them.
+//!
+//! Overlapped commit (`Options.overlap_sync`): the environment runs with
+//! MDB_NOSYNC; `commit` returns without fsync and a background thread runs
+//! `mdb_env_sync` (msync of the map) while the next block executes. The
+//! next transaction's *first write* waits for that sync. Crash guarantee:
+//! after a crash (process or machine) the store opens at a committed block
+//! at most two blocks behind the last `commit` — never a torn mix.
+//!
+//! Why. While write transaction T runs, LMDB reuses only pages freed by
+//! transactions ≤ T-2 (mdb.c `mdb_page_alloc`: freeDB records with txnid <
+//! `mdb_find_oldest` ≤ T-1); a page freed by transaction X belonged to tree
+//! X-1, so T never overwrites trees T-1 and T-2. With the wait rule, at any
+//! instant either (a) the last commit C is synced: both meta pages (C, C-1)
+//! and their trees are durable and the running transaction C+1 leaves them
+//! alone; or (b) the sync of C is in flight and nothing was written since
+//! commit C: on disk, C's meta slot holds C or still C-2, the other slot
+//! C-1; trees C-1 and C-2 were durable before commit C and transaction C
+//! only overwrote trees ≤ C-3. Either way the *older* on-disk meta page
+//! names an intact, durable tree; only the newer one may name a tree whose
+//! pages did not all reach the disk (MDB_NOSYNC + MDB_WRITEMAP: the kernel
+//! flushes map pages in any order). A marker file (`unsynced_marker`, made
+//! durable on open, removed after the final sync on `close`) says the store
+//! may be ahead of the disk; `open` then rolls the environment back to the
+//! older meta page (`lmdb.rollbackToPreviousSnapshot`, what LMDB 1.0's
+//! MDB_PREVSNAPSHOT does). Assumes, like LMDB itself, that a meta page
+//! write (136 bytes in one sector) is atomic.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -167,8 +209,72 @@ pub const Options = struct {
     /// With extra threads, split a trie with at least this many changed keys
     /// into one task per top-level nibble.
     split_min: usize = 128,
+    /// Keep changesets for this many recent blocks: `unwind` can return to
+    /// any block ≥ head − history. 0 disables changesets.
+    history: u64 = 128,
+    /// Commit without fsync and sync in the background (see "Overlapped
+    /// commit" above). Implies MDB_NOSYNC; `lmdb.no_sync` is ignored.
+    overlap_sync: bool = false,
     lmdb: lmdb.Env.Options = .{},
 };
+
+pub const format_version: u32 = 2;
+
+/// Present while an overlapped-sync store may be ahead of the disk.
+pub const unsynced_marker = "zest-unsynced";
+
+/// The pre-state of one account, collected while a transaction applies changes.
+const PendingAcct = struct {
+    /// At the start of the transaction (storage root dropped); null = absent.
+    pre: ?Account,
+    /// `slots` holds the account's whole storage at the start of the
+    /// transaction (it was wiped or deleted since); otherwise only the
+    /// previous values of the slots changed so far (0 = absent).
+    complete: bool = false,
+    slots: std.AutoArrayHashMapUnmanaged(Hash, u256) = .empty,
+};
+
+/// The changeset being collected for the open transaction.
+const Pending = struct {
+    arena: std.heap.ArenaAllocator,
+    accounts: std.AutoArrayHashMapUnmanaged(Hash, PendingAcct) = .empty,
+    /// Code entries the transaction inserted.
+    codes: std.ArrayList(Hash) = .empty,
+    /// An `apply` ran in this transaction (it becomes a block on commit).
+    active: bool = false,
+    /// State root before the first apply (null: unknown, e.g. a store that
+    /// predates the head record).
+    pre_root: ?Hash = null,
+    /// State root after the last apply.
+    root: Hash = undefined,
+
+    fn reset(p: *Pending) void {
+        p.accounts = .empty;
+        p.codes = .empty;
+        p.active = false;
+        p.pre_root = null;
+        _ = p.arena.reset(.{ .retain_with_limit = 16 << 20 });
+    }
+};
+
+/// A decoded changeset: how to turn the state after block `number` back
+/// into the state before it.
+pub const Changeset = struct {
+    hash: Hash, // of the block it undoes
+    root: Hash, // state root after that block
+    prev: ?Head, // head before the block (null: there was none)
+    pre_root: ?Hash, // state root before the block, if known
+    /// Inverse changes, sorted by key (feed to `apply`).
+    changes: []AccountChange,
+    /// Code entries to delete (inserted by the block).
+    codes: []const Hash,
+};
+
+fn blockKey(n: u64) [8]u8 {
+    var k: [8]u8 = undefined;
+    std.mem.writeInt(u64, &k, n, .big);
+    return k;
+}
 
 pub const Db = struct {
     gpa: Allocator,
@@ -179,6 +285,7 @@ pub const Db = struct {
     code: lmdb.Dbi,
     atrie: lmdb.Dbi,
     strie: lmdb.Dbi,
+    undo: lmdb.Dbi,
     opts: Options,
     txn: ?lmdb.Txn = null,
     /// The open write transaction holds writes (it is no longer the last
@@ -188,6 +295,17 @@ pub const Db = struct {
     workers: []Worker,
     /// Time spent in `apply`, summed over calls (ns).
     timing: Timing = .{},
+    /// Changeset of the open transaction.
+    pending: Pending,
+    /// Off while `unwind` applies a changeset (nothing to record).
+    recording: bool = true,
+    /// The environment directory (for the overlapped-sync marker).
+    dir: [:0]u8,
+    /// Overlapped sync: the background `mdb_env_sync` of the last commit.
+    sync_thread: ?std.Thread = null,
+    /// Its result (heap cell: the thread may outlive a move of `Db`). Sticky:
+    /// after a failed sync every write fails.
+    sync_rc: *c_int,
 
     pub const Timing = struct {
         applies: u64 = 0,
@@ -199,12 +317,28 @@ pub const Db = struct {
         account_writes: u64 = 0,
         /// Everything else: setup, combining split tries, account-trie records.
         rest: u64 = 0,
+        /// Overlapped sync: time the first write of a transaction waited
+        /// for the previous commit's background sync (inside `apply`).
+        sync_wait: u64 = 0,
     };
 
     /// `path` must be an existing directory.
     pub fn open(gpa: Allocator, path: [:0]const u8, opts: Options) !Db {
         std.debug.assert(opts.ref_min >= 2 and opts.record_min >= opts.ref_min);
-        const env = try lmdb.Env.open(path, opts.lmdb);
+        // A store left by an overlapped-sync session that did not close
+        // cleanly may be ahead of the disk: go back to the older meta page,
+        // which always names a durable tree (see "Overlapped commit").
+        const unsynced = lmdb.fileExists(path, unsynced_marker);
+        if (unsynced) _ = try lmdb.rollbackToPreviousSnapshot(path);
+        var lopts = opts.lmdb;
+        if (opts.overlap_sync) {
+            lopts.no_sync = true;
+            try lmdb.createDurable(path, unsynced_marker);
+        } else if (unsynced) {
+            lmdb.removeFile(path, unsynced_marker);
+            try lmdb.syncDir(path);
+        }
+        const env = try lmdb.Env.open(path, lopts);
         errdefer env.close();
         const t = try env.begin(false);
         errdefer t.abort();
@@ -213,6 +347,11 @@ pub const Db = struct {
         const workers = try gpa.alloc(Worker, @max(1, nthreads));
         errdefer gpa.free(workers);
         for (workers) |*w| w.* = .init(gpa, opts.record_min);
+        const dir = try gpa.dupeSentinel(u8, path, 0);
+        errdefer gpa.free(dir);
+        const rc = try gpa.create(c_int);
+        errdefer gpa.destroy(rc);
+        rc.* = 0;
         const db: Db = .{
             .gpa = gpa,
             .env = env,
@@ -222,17 +361,37 @@ pub const Db = struct {
             .code = try t.openDb("code", c),
             .atrie = try t.openDb("atrie", c),
             .strie = try t.openDb("strie", c),
+            .undo = try t.openDb("undo", c),
             .opts = opts,
             .workers = workers,
+            .pending = .{ .arena = .init(gpa) },
+            .dir = dir,
+            .sync_rc = rc,
         };
+        if (try t.get(db.meta, "version")) |v| {
+            if (v.len != 4 or std.mem.readInt(u32, v[0..4], .big) != format_version) return error.UnsupportedFormat;
+        } else {
+            // New store, or version 1 (additive change: upgrade in place).
+            var v: [4]u8 = undefined;
+            std.mem.writeInt(u32, &v, format_version, .big);
+            try t.put(db.meta, "version", &v, 0);
+        }
         try t.commit();
+        if (opts.overlap_sync) try env.sync();
         return db;
     }
 
     pub fn close(db: *Db) void {
         db.abort();
+        if (db.opts.overlap_sync) {
+            const ok = if (db.waitSync()) |_| true else |_| false;
+            if (ok and lmdb.syncRaw(db.env) == 0) lmdb.removeFile(db.dir, unsynced_marker);
+        }
         for (db.workers) |*w| w.deinit();
         db.gpa.free(db.workers);
+        db.pending.arena.deinit();
+        db.gpa.free(db.dir);
+        db.gpa.destroy(db.sync_rc);
         db.env.close();
     }
 
@@ -244,16 +403,117 @@ pub const Db = struct {
         return db.txn.?;
     }
 
+    /// Commit the open transaction. If it applied changes it is recorded as
+    /// the next block — head number + 1 (0 on an empty store), zero hash —
+    /// exactly like `commitBlock`.
     pub fn commit(db: *Db) !void {
-        const t = db.txn orelse return;
-        db.txn = null;
-        try t.commit();
+        if (db.txn == null) return;
+        if (!db.pending.active) return db.commitTxn();
+        const prev = try db.getHead();
+        return db.commitBlock(if (prev) |h| h.number + 1 else 0, @splat(0));
+    }
+
+    /// Commit the open transaction's changes as block `number` (`hash`): the
+    /// head becomes (number, hash, root of the last `apply`), the block's
+    /// changeset is stored and changesets older than `history` blocks are
+    /// pruned, all atomically. `number` must follow the current head.
+    pub fn commitBlock(db: *Db, number: u64, hash: Hash) !void {
+        const t = try db.tx();
+        if (!db.pending.active) return error.NothingApplied;
+        const prev = try db.getHead();
+        if (prev) |h| if (number != h.number + 1) return error.NonSequentialBlock;
+        try db.waitSync();
+        const head: Head = .{ .number = number, .hash = hash, .state_root = db.pending.root };
+        try db.pruneChangesets(t, number);
+        if (db.opts.history > 0) {
+            var arena_state = std.heap.ArenaAllocator.init(db.gpa);
+            defer arena_state.deinit();
+            const v = try db.encodeChangeset(arena_state.allocator(), head, prev);
+            try t.put(db.undo, &blockKey(number), v, 0);
+        }
+        try db.writeHead(t, head);
+        try db.commitTxn();
+    }
+
+    /// Commit the open transaction's changes as a new base, e.g. after
+    /// importing a state: head = (number, hash, root of the last `apply`),
+    /// no changeset, every existing changeset dropped (none leads back from
+    /// here).
+    pub fn commitBase(db: *Db, number: u64, hash: Hash) !void {
+        const t = try db.tx();
+        if (!db.pending.active) return error.NothingApplied;
+        try db.waitSync();
+        try t.drop(db.undo);
+        try db.writeHead(t, .{ .number = number, .hash = hash, .state_root = db.pending.root });
+        try db.commitTxn();
     }
 
     pub fn abort(db: *Db) void {
         const t = db.txn orelse return;
         db.txn = null;
+        db.pending.reset();
         t.abort();
+    }
+
+    fn commitTxn(db: *Db) !void {
+        const t = db.txn orelse return;
+        db.txn = null;
+        const wrote = db.dirty;
+        db.pending.reset();
+        try t.commit();
+        if (db.opts.overlap_sync and wrote) db.startSync();
+    }
+
+    fn syncMain(env: lmdb.Env, rc: *c_int) void {
+        rc.* = lmdb.syncRaw(env);
+    }
+
+    fn startSync(db: *Db) void {
+        std.debug.assert(db.sync_thread == null);
+        if (db.sync_rc.* != 0) return;
+        db.sync_thread = std.Thread.spawn(.{}, syncMain, .{ db.env, db.sync_rc }) catch {
+            syncMain(db.env, db.sync_rc);
+            return;
+        };
+    }
+
+    /// Overlapped sync: before the first write of a transaction, wait until
+    /// the previous commit is durable.
+    fn waitSync(db: *Db) !void {
+        if (db.sync_thread) |th| {
+            const t0 = nowNs();
+            th.join();
+            db.sync_thread = null;
+            db.timing.sync_wait += nowNs() - t0;
+        }
+        if (db.sync_rc.* != 0) {
+            try lmdb.checkCode(db.sync_rc.*);
+            return error.Lmdb;
+        }
+    }
+
+    fn writeHead(db: *Db, t: lmdb.Txn, h: Head) !void {
+        var v: [72]u8 = undefined;
+        std.mem.writeInt(u64, v[0..8], h.number, .big);
+        v[8..40].* = h.hash;
+        v[40..72].* = h.state_root;
+        db.dirty = true;
+        try t.put(db.meta, "head", &v, 0);
+    }
+
+    /// Delete the changesets of blocks ≤ head − history.
+    fn pruneChangesets(db: *Db, t: lmdb.Txn, head: u64) !void {
+        if (head < db.opts.history) return;
+        const limit = head - db.opts.history;
+        const c = try t.cursor(db.undo);
+        defer c.close();
+        var it = try c.get(.first, null, null);
+        while (it) |kv| {
+            if (kv.key.len != 8 or std.mem.readInt(u64, kv.key[0..8], .big) > limit) break;
+            db.dirty = true;
+            try c.del(false);
+            it = try c.get(.next, null, null); // NEXT after a delete yields the following item
+        }
     }
 
     // ------------------------------------------------------------------
@@ -284,14 +544,152 @@ pub const Db = struct {
         return .{ .number = std.mem.readInt(u64, v[0..8], .big), .hash = v[8..40].*, .state_root = v[40..72].* };
     }
 
-    pub fn putHead(db: *Db, h: Head) !void {
-        var v: [72]u8 = undefined;
-        std.mem.writeInt(u64, v[0..8], h.number, .big);
-        v[8..40].* = h.hash;
-        v[40..72].* = h.state_root;
+    // ------------------------------------------------------------------
+    // Changesets and unwinding
+    // ------------------------------------------------------------------
+
+    /// Undo committed blocks until the head is block `to` (the state, branch
+    /// records, code table and head become exactly what they were after
+    /// that block). One transaction per undone block, so a crash part-way
+    /// leaves the store at an intermediate block. Fails without changing
+    /// anything if a needed changeset was pruned (`error.ChangesetPruned`).
+    /// The open transaction must not hold writes.
+    pub fn unwind(db: *Db, to: u64) !void {
+        if (db.txn != null and db.dirty) return error.UncommittedChanges;
+        const head = try db.getHead() orelse return error.NoHead;
+        if (to > head.number) return error.UnwindAhead;
+        {
+            const t = try db.tx();
+            var n = to + 1;
+            while (n <= head.number) : (n += 1) {
+                if (try t.get(db.undo, &blockKey(n)) == null) return error.ChangesetPruned;
+            }
+        }
+        var n = head.number;
+        while (n > to) : (n -= 1) try db.unwindOne(n);
+    }
+
+    fn unwindOne(db: *Db, number: u64) !void {
+        errdefer db.abort();
+        var arena_state = std.heap.ArenaAllocator.init(db.gpa);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
         const t = try db.tx();
-        db.dirty = true;
-        try t.put(db.meta, "head", &v, 0);
+        const head = try db.getHead() orelse return error.NoHead;
+        if (head.number != number) return error.Corrupt;
+        const key = blockKey(number);
+        const raw = try t.get(db.undo, &key) orelse return error.ChangesetPruned;
+        const cs = try decodeChangeset(ar, try ar.dupe(u8, raw));
+        if (!std.mem.eql(u8, &cs.hash, &head.hash) or !std.mem.eql(u8, &cs.root, &head.state_root)) return error.Corrupt;
+        db.recording = false;
+        defer db.recording = true;
+        const root = try db.apply(cs.changes);
+        const want = if (cs.prev) |p| p.state_root else cs.pre_root;
+        if (want) |w| if (!std.mem.eql(u8, &root, &w)) return error.UnwindRootMismatch;
+        for (cs.codes) |h| _ = try t.del(db.code, &h, null);
+        _ = try t.del(db.undo, &key, null);
+        if (cs.prev) |p| try db.writeHead(t, p) else _ = try t.del(db.meta, "head", null);
+        try db.commitTxn();
+    }
+
+    /// The stored changeset of block `number` (null: none). Copied into `ar`.
+    pub fn changeset(db: *Db, ar: Allocator, number: u64) !?Changeset {
+        const raw = try (try db.tx()).get(db.undo, &blockKey(number)) orelse return null;
+        return try decodeChangeset(ar, try ar.dupe(u8, raw));
+    }
+
+    /// Record the transaction-start value of account `key` (first touch).
+    /// Returns its entry, or null if the account was absent (undone by
+    /// deleting it: nothing more to record).
+    fn recordAccount(db: *Db, t: lmdb.Txn, pa: Allocator, key: *const Hash) !?*PendingAcct {
+        const gop = try db.pending.accounts.getOrPut(pa, key.*);
+        if (!gop.found_existing) {
+            var pre: ?Account = null;
+            if (try t.get(db.acct, key)) |v| {
+                var a = try decodeAccount(v);
+                a.storage_root = trie.empty_root; // recomputed on undo
+                pre = a;
+            }
+            gop.value_ptr.* = .{ .pre = pre };
+        }
+        return if (gop.value_ptr.pre == null) null else gop.value_ptr;
+    }
+
+    /// Before a wipe: every slot not yet recorded still has its
+    /// transaction-start value.
+    fn recordAllSlots(c: lmdb.Cursor, pa: Allocator, e: *PendingAcct, key: *const Hash) !void {
+        var it = try c.get(.set, key, null);
+        while (it) |kv| : (it = try c.get(.next_dup, null, null)) {
+            const g = try e.slots.getOrPut(pa, kv.val[0..32].*);
+            if (!g.found_existing) g.value_ptr.* = beInt(kv.val[32..]);
+        }
+        e.complete = true;
+    }
+
+    /// Changeset value:
+    ///   flags u8 (1: previous head follows, 2: pre-state root follows)
+    ///   block hash [32], state root after the block [32]
+    ///   [previous head: number u64 BE, hash [32], state root [32]] | [pre-state root [32]]
+    ///   varint n, n × account (sorted by key):
+    ///     key [32], flags u8 (1: existed, 2: complete storage),
+    ///     if existed: len u8 + slim account (no storage root), varint m,
+    ///                 m × slot (sorted): key [32], len u8 + minimal BE value
+    ///                 (len 0 = absent; complete storage lists non-zero slots only)
+    ///   varint k, k × inserted code hash [32]
+    fn encodeChangeset(db: *Db, ar: Allocator, head: Head, prev: ?Head) ![]u8 {
+        const p = &db.pending;
+        var out: std.ArrayList(u8) = .empty;
+        const pre_root: ?Hash = if (prev) |h| h.state_root else p.pre_root;
+        try out.append(ar, if (prev != null) 1 else if (pre_root != null) 2 else 0);
+        try out.appendSlice(ar, &head.hash);
+        try out.appendSlice(ar, &head.state_root);
+        if (prev) |h| {
+            try out.appendSlice(ar, &blockKey(h.number));
+            try out.appendSlice(ar, &h.hash);
+            try out.appendSlice(ar, &h.state_root);
+        } else if (pre_root) |r| try out.appendSlice(ar, &r);
+
+        const keys = p.accounts.keys();
+        const order = try ar.alloc(u32, keys.len);
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        std.sort.pdq(u32, order, keys, struct {
+            fn f(k: []const Hash, a: u32, b: u32) bool {
+                return hashLess({}, k[a], k[b]);
+            }
+        }.f);
+        try putVarint(&out, ar, keys.len);
+        var abuf: [max_account_len]u8 = undefined;
+        for (order) |i| {
+            const e = &p.accounts.values()[i];
+            try out.appendSlice(ar, &keys[i]);
+            const pre = e.pre orelse {
+                try out.append(ar, 0);
+                continue;
+            };
+            try out.append(ar, if (e.complete) 3 else 1);
+            const enc = encodeAccount(&abuf, pre);
+            try out.append(ar, @intCast(enc.len));
+            try out.appendSlice(ar, enc);
+            const skeys = e.slots.keys();
+            const svals = e.slots.values();
+            var sorder: std.ArrayList(u32) = try .initCapacity(ar, skeys.len);
+            for (svals, 0..) |v, j| if (!e.complete or v != 0) sorder.appendAssumeCapacity(@intCast(j));
+            std.sort.pdq(u32, sorder.items, skeys, struct {
+                fn f(k: []const Hash, a: u32, b: u32) bool {
+                    return hashLess({}, k[a], k[b]);
+                }
+            }.f);
+            try putVarint(&out, ar, sorder.items.len);
+            for (sorder.items) |j| {
+                try out.appendSlice(ar, &skeys[j]);
+                const mb = minBytes(u256, svals[j]);
+                try out.append(ar, @intCast(mb.len));
+                try out.appendSlice(ar, mb.slice());
+            }
+        }
+        try putVarint(&out, ar, p.codes.items.len);
+        for (p.codes.items) |h| try out.appendSlice(ar, &h);
+        return out.items;
     }
 
     // ------------------------------------------------------------------
@@ -315,6 +713,12 @@ pub const Db = struct {
         }
         const wt = try db.tx();
         const snap = !db.dirty;
+        if (db.recording and !db.pending.active) {
+            // The transaction's first apply: it becomes a block on commit.
+            db.pending.pre_root = if (try db.getHead()) |h| h.state_root else if ((try wt.stat(db.acct)).entries == 0) trie.empty_root else null;
+            db.pending.active = true;
+        }
+        if (!snap) try db.waitSync(); // (snapshot path: before the flat writes, below)
         db.dirty = true; // from here on the transaction holds (on error: may hold) writes
         for (db.workers) |*wk| _ = wk.arena.reset(.{ .retain_with_limit = 64 << 20 });
         const ar = db.workers[0].arena.allocator();
@@ -360,6 +764,8 @@ pub const Db = struct {
                 t: lmdb.Txn,
                 changes: []const AccountChange,
                 fn run(m: @This()) !void {
+                    // The roots are computed from read snapshots meanwhile.
+                    try m.db.waitSync();
                     try m.db.writeFlat(m.t, m.changes);
                 }
             };
@@ -398,6 +804,7 @@ pub const Db = struct {
             for (sjobs) |*j| try db.writeRecords(wt, j);
             try db.writeRecords(wt, &ajob);
         }
+        if (db.recording) db.pending.root = ajob.root;
         return ajob.root;
     }
 
@@ -407,8 +814,14 @@ pub const Db = struct {
         var vbuf: [64]u8 = undefined;
         const stor_cur = try t.cursor(db.stor);
         defer stor_cur.close();
+        // Changeset: the transaction-start value of everything overwritten
+        // here (the account records are written later, by writeAccounts).
+        const record = db.recording and db.opts.history > 0;
+        const pa = db.pending.arena.allocator();
         for (changes) |ch| {
+            const rec: ?*PendingAcct = if (record) try db.recordAccount(t, pa, &ch.key) else null;
             if (ch.wipe_storage or ch.account == null) {
+                if (rec) |e| if (!e.complete) try recordAllSlots(stor_cur, pa, e, &ch.key);
                 _ = try t.del(db.stor, &ch.key, null);
                 try deletePrefix(t, db.strie, &ch.key);
             }
@@ -417,9 +830,17 @@ pub const Db = struct {
                 continue;
             };
             for (ch.slots) |s| {
+                var prev: u256 = 0;
                 if (try stor_cur.get(.get_both_range, &ch.key, &s.key)) |kv| {
-                    if (std.mem.eql(u8, kv.val[0..32], &s.key)) try stor_cur.del(false);
+                    if (std.mem.eql(u8, kv.val[0..32], &s.key)) {
+                        prev = beInt(kv.val[32..]);
+                        try stor_cur.del(false);
+                    }
                 }
+                if (rec) |e| if (!e.complete) {
+                    const g = try e.slots.getOrPut(pa, s.key);
+                    if (!g.found_existing) g.value_ptr.* = prev;
+                };
                 if (s.value != 0) {
                     const mb = minBytes(u256, s.value);
                     @memcpy(vbuf[0..32], &s.key);
@@ -427,10 +848,14 @@ pub const Db = struct {
                     try t.put(db.stor, &ch.key, vbuf[0 .. 32 + mb.len], 0);
                 }
             }
-            if (ch.code) |code| t.put(db.code, &a.code_hash, code, lmdb.flags.nooverwrite) catch |e| switch (e) {
-                error.LmdbKeyExist => {},
-                else => return e,
-            };
+            if (ch.code) |code| {
+                if (t.put(db.code, &a.code_hash, code, lmdb.flags.nooverwrite)) |_| {
+                    if (record) try db.pending.codes.append(pa, a.code_hash);
+                } else |e| switch (e) {
+                    error.LmdbKeyExist => {},
+                    else => return e,
+                }
+            }
         }
     }
 
@@ -627,7 +1052,8 @@ pub const Db = struct {
         slots: usize,
         records_account: usize,
         records_storage: usize,
-        bytes: [6]usize, // meta, acct, stor, code, atrie, strie (B-tree pages × page size)
+        changesets: usize,
+        bytes: [7]usize, // meta, acct, stor, code, atrie, strie, undo (B-tree pages × page size)
         file_bytes: usize, // pages in use × page size
     };
 
@@ -641,7 +1067,7 @@ pub const Db = struct {
     pub fn sizes(db: *Db) !Sizes {
         const t = try db.tx();
         var s: Sizes = undefined;
-        inline for (.{ db.meta, db.acct, db.stor, db.code, db.atrie, db.strie }, 0..) |d, i| {
+        inline for (.{ db.meta, db.acct, db.stor, db.code, db.atrie, db.strie, db.undo }, 0..) |d, i| {
             const st = try t.stat(d);
             s.bytes[i] = (st.branch_pages + st.leaf_pages + st.overflow_pages) * st.psize;
             switch (i) {
@@ -649,6 +1075,7 @@ pub const Db = struct {
                 2 => s.slots = st.entries,
                 4 => s.records_account = st.entries,
                 5 => s.records_storage = st.entries,
+                6 => s.changesets = st.entries,
                 else => {},
             }
         }
@@ -920,6 +1347,75 @@ fn decodeRecord(ar: Allocator, b: []const u8) !Record {
     if (o != b.len) return error.Corrupt;
     r.children = ch;
     return r;
+}
+
+/// See `Db.encodeChangeset`. `b` must outlive the result.
+fn decodeChangeset(ar: Allocator, b: []const u8) !Changeset {
+    const need = struct {
+        fn f(buf: []const u8, at: usize, n: usize) !void {
+            if (at + n > buf.len) return error.Corrupt;
+        }
+    }.f;
+    try need(b, 0, 65);
+    const fl = b[0];
+    var cs: Changeset = .{ .hash = b[1..33].*, .root = b[33..65].*, .prev = null, .pre_root = null, .changes = &.{}, .codes = &.{} };
+    var o: usize = 65;
+    if (fl & 1 != 0) {
+        try need(b, o, 72);
+        const h: Head = .{ .number = std.mem.readInt(u64, b[o..][0..8], .big), .hash = b[o + 8 ..][0..32].*, .state_root = b[o + 40 ..][0..32].* };
+        cs.prev = h;
+        cs.pre_root = h.state_root;
+        o += 72;
+    } else if (fl & 2 != 0) {
+        try need(b, o, 32);
+        cs.pre_root = b[o..][0..32].*;
+        o += 32;
+    }
+    const n = try getVarint(b, &o);
+    if (n > b.len) return error.Corrupt;
+    const changes = try ar.alloc(AccountChange, @intCast(n));
+    for (changes) |*ch| {
+        try need(b, o, 33);
+        const key = b[o..][0..32].*;
+        const af = b[o + 32];
+        o += 33;
+        if (af & 1 == 0) {
+            ch.* = .{ .key = key, .account = null };
+            continue;
+        }
+        try need(b, o, 1);
+        const len = b[o];
+        o += 1;
+        try need(b, o, len);
+        const a = try decodeAccount(b[o..][0..len]);
+        o += len;
+        const m = try getVarint(b, &o);
+        if (m > b.len) return error.Corrupt;
+        const slots = try ar.alloc(SlotChange, @intCast(m));
+        for (slots) |*s| {
+            try need(b, o, 33);
+            s.key = b[o..][0..32].*;
+            const l = b[o + 32];
+            o += 33;
+            if (l > 32) return error.Corrupt;
+            try need(b, o, l);
+            s.value = beInt(b[o..][0..l]);
+            o += l;
+        }
+        ch.* = .{ .key = key, .account = a, .wipe_storage = af & 2 != 0, .slots = slots };
+    }
+    const k = try getVarint(b, &o);
+    if (k > b.len / 32) return error.Corrupt;
+    try need(b, o, @as(usize, @intCast(k)) * 32);
+    const codes = try ar.alloc(Hash, @intCast(k));
+    for (codes) |*h| {
+        h.* = b[o..][0..32].*;
+        o += 32;
+    }
+    if (o != b.len) return error.Corrupt;
+    cs.changes = changes;
+    cs.codes = codes;
+    return cs;
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,49 +1695,49 @@ fn hashLess(_: void, a: Hash, b: Hash) bool {
     return std.mem.order(u8, &a, &b) == .lt;
 }
 
-fn runRandomBlocks(cfg: Options, seed: u64) !void {
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var pbuf: [128]u8 = undefined;
-    const path = tmpPath(&pbuf, &tmp);
-    var opts = cfg;
-    opts.lmdb = .{ .no_sync = true, .map_size = 1 << 30 };
-    var db = try Db.open(gpa, path, opts);
-    defer db.close();
-    var model: Model = .{};
-    defer model.deinit(gpa);
-    var prng = std.Random.DefaultPrng.init(seed);
-    const rnd = prng.random();
+/// Random blocks over small key universes (so prefixes collide and the
+/// structure churns), mirrored in an in-memory model.
+const Gen = struct {
+    prng: std.Random.DefaultPrng,
+    model: Model = .{},
+    akeys: [120]Hash = undefined,
+    skeys: [200]Hash = undefined,
+    /// Accounts with k[2] & 3 == 0 draw slots from a universe sharing the
+    /// first byte: their tries' top branch sits below the root path.
+    skeys_b: [120]Hash = undefined,
 
-    // Small key universes so prefixes collide and structure churns.
-    var akeys: [120]Hash = undefined;
-    for (&akeys, 0..) |*k, i| {
-        rnd.bytes(k);
-        if (i % 3 == 0) k[0] = 0x77;
-        if (i % 9 == 0) k[1] = 0x88;
-    }
-    var skeys: [200]Hash = undefined;
-    for (&skeys, 0..) |*k, i| {
-        rnd.bytes(k);
-        if (i % 4 == 0) k[0] = 0x11;
-    }
-    // Accounts with k[2] & 3 == 0 draw slots from a universe sharing the
-    // first byte: their tries' top branch sits below the root path.
-    var skeys_b: [120]Hash = undefined;
-    for (&skeys_b, 0..) |*k, i| {
-        rnd.bytes(k);
-        k[0] = 0x5a;
-        if (i % 3 == 0) k[1] = 0x33;
+    fn init(seed: u64) Gen {
+        var g: Gen = .{ .prng = .init(seed) };
+        const rnd = g.prng.random();
+        for (&g.akeys, 0..) |*k, i| {
+            rnd.bytes(k);
+            if (i % 3 == 0) k[0] = 0x77;
+            if (i % 9 == 0) k[1] = 0x88;
+        }
+        for (&g.skeys, 0..) |*k, i| {
+            rnd.bytes(k);
+            if (i % 4 == 0) k[0] = 0x11;
+        }
+        for (&g.skeys_b, 0..) |*k, i| {
+            rnd.bytes(k);
+            k[0] = 0x5a;
+            if (i % 3 == 0) k[1] = 0x33;
+        }
+        return g;
     }
 
-    for (0..60) |block| {
-        var arena_state = std.heap.ArenaAllocator.init(gpa);
-        defer arena_state.deinit();
-        const ar = arena_state.allocator();
+    fn deinit(g: *Gen, gpa: Allocator) void {
+        g.model.deinit(gpa);
+    }
+
+    /// The changes (sorted, allocated in `ar`) of block `block`; the model
+    /// is updated. Accounts are deleted, wiped, re-created, given code.
+    fn next(g: *Gen, gpa: Allocator, ar: Allocator, block: usize) ![]AccountChange {
+        const rnd = g.prng.random();
+        const model = &g.model;
         var picked: std.AutoArrayHashMapUnmanaged(Hash, void) = .empty;
         const n = 1 + rnd.uintLessThan(usize, if (block == 0) 120 else 25);
-        for (0..n) |_| try picked.put(ar, akeys[rnd.uintLessThan(usize, akeys.len)], {});
+        for (0..n) |_| try picked.put(ar, g.akeys[rnd.uintLessThan(usize, g.akeys.len)], {});
         var changes: std.ArrayList(AccountChange) = .empty;
         for (picked.keys()) |k| {
             const exists = model.accounts.contains(k);
@@ -1269,7 +1765,7 @@ fn runRandomBlocks(cfg: Options, seed: u64) !void {
             var sl: std.AutoArrayHashMapUnmanaged(Hash, u256) = .empty;
             const ns = if (rnd.boolean()) rnd.uintLessThan(usize, if (block < 3) 150 else 12) else 0;
             for (0..ns) |_| {
-                const sk = if (k[2] & 3 == 0) skeys_b[rnd.uintLessThan(usize, skeys_b.len)] else skeys[rnd.uintLessThan(usize, skeys.len)];
+                const sk = if (k[2] & 3 == 0) g.skeys_b[rnd.uintLessThan(usize, g.skeys_b.len)] else g.skeys[rnd.uintLessThan(usize, g.skeys.len)];
                 const v: u256 = if (rnd.uintLessThan(u8, 4) == 0) 0 else rnd.int(u32);
                 try sl.put(ar, sk, v);
                 if (v == 0) _ = e.slots.swapRemove(sk) else try e.slots.put(gpa, sk, v);
@@ -1288,22 +1784,45 @@ fn runRandomBlocks(cfg: Options, seed: u64) !void {
                 return hashLess({}, a.key, b.key);
             }
         }.f);
+        return changes.items;
+    }
+};
+
+fn runRandomBlocks(cfg: Options, seed: u64) !void {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [128]u8 = undefined;
+    const path = tmpPath(&pbuf, &tmp);
+    var opts = cfg;
+    opts.lmdb = .{ .no_sync = true, .map_size = 1 << 30 };
+    var db = try Db.open(gpa, path, opts);
+    defer db.close();
+    var gen = Gen.init(seed);
+    defer gen.deinit(gpa);
+    const model = &gen.model;
+
+    for (0..60) |block| {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
+        const changes = try gen.next(gpa, ar, block);
         const want = try model.root(gpa);
         if (block % 7 == 3) {
             // A rejected block: compute, then abort; nothing may change.
             const before = try db.referenceRoot(gpa);
-            _ = try db.apply(changes.items);
+            _ = try db.apply(changes);
             db.abort();
             try testing.expectEqual(before, try db.referenceRoot(gpa));
             db.abort();
         }
-        const got = try db.apply(changes.items);
+        const got = try db.apply(changes);
         try testing.expectEqual(want, got);
         try testing.expectEqual(want, try db.referenceRoot(gpa));
         if (block % 5 == 1) {
             // Applied again in the same (now dirty) transaction: computed
             // from the transaction itself, idempotent.
-            try testing.expectEqual(want, try db.apply(changes.items));
+            try testing.expectEqual(want, try db.apply(changes));
             try testing.expectEqual(want, try db.referenceRoot(gpa));
         }
         if (block % 10 == 0 or block % 5 == 1) _ = try db.checkRecords(gpa);
@@ -1339,6 +1858,322 @@ test "statedb: random blocks, 3 threads, split from 8 keys, record_min 4" {
 }
 test "statedb: random blocks, 2 threads, split from 4 keys, record_min 16, ref_min 4" {
     try runRandomBlocks(.{ .record_min = 16, .ref_min = 4, .threads = 2, .parallel_min = 0, .split_min = 4 }, 6);
+}
+
+// ---------------------------------------------------------------------------
+// Changesets: unwind to every depth, re-apply, pruning
+// ---------------------------------------------------------------------------
+
+/// Digest of every state table byte for byte (flat state, code, records).
+fn fingerprint(db: *Db) !Hash {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const t = try db.tx();
+    inline for (.{ db.acct, db.stor, db.code, db.atrie, db.strie }, 0..) |d, i| {
+        h.update(&.{@as(u8, i)});
+        const c = try t.cursor(d);
+        defer c.close();
+        var it = try c.get(.first, null, null);
+        while (it) |kv| : (it = try c.get(.next, null, null)) {
+            var lens: [8]u8 = undefined;
+            std.mem.writeInt(u32, lens[0..4], @intCast(kv.key.len), .little);
+            std.mem.writeInt(u32, lens[4..8], @intCast(kv.val.len), .little);
+            h.update(&lens);
+            h.update(kv.key);
+            h.update(kv.val);
+        }
+    }
+    var out: Hash = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn fakeHash(n: u64) Hash {
+    return P.keccak(&blockKey(n));
+}
+
+/// A committed block of the unwind tests: one or two generated blocks'
+/// changes applied in one transaction (the changeset then merges them).
+const TestBlock = struct { lists: []const []const AccountChange, root: Hash, print: Hash };
+
+fn commitTestBlock(db: *Db, b: *const TestBlock, n: u64, twice: bool, reject_first: bool) !void {
+    if (reject_first) {
+        for (b.lists) |l| _ = try db.apply(l);
+        db.abort();
+    }
+    for (b.lists) |l| {
+        _ = try db.apply(l);
+        if (twice) _ = try db.apply(l); // dirty transaction: pre-values must not be re-recorded
+    }
+    try db.commitBlock(n, fakeHash(n));
+}
+
+fn expectAt(db: *Db, n: u64, b: *const TestBlock) !void {
+    const gpa = testing.allocator;
+    const h = (try db.getHead()).?;
+    try testing.expectEqual(n, h.number);
+    try testing.expectEqual(fakeHash(n), h.hash);
+    try testing.expectEqual(b.root, h.state_root);
+    try testing.expectEqual(b.root, try db.referenceRoot(gpa));
+    try testing.expectEqual(b.print, try fingerprint(db));
+    _ = try db.checkRecords(gpa);
+    db.abort();
+}
+
+fn runUnwind(cfg: Options, seed: u64) !void {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [128]u8 = undefined;
+    const path = tmpPath(&pbuf, &tmp);
+    var opts = cfg;
+    opts.history = 1000;
+    opts.lmdb = .{ .no_sync = true, .map_size = 1 << 30 };
+    var db = try Db.open(gpa, path, opts);
+    defer db.close();
+    var gen = Gen.init(seed);
+    defer gen.deinit(gpa);
+    var keep = std.heap.ArenaAllocator.init(gpa);
+    defer keep.deinit();
+    const ka = keep.allocator();
+
+    const N = 36;
+    var blocks: [N]TestBlock = undefined;
+    var g: usize = 0;
+    for (&blocks, 0..) |*b, n| {
+        const k: usize = if (n % 6 == 4) 2 else 1;
+        const lists = try ka.alloc([]const AccountChange, k);
+        for (lists) |*l| {
+            l.* = try gen.next(gpa, ka, g);
+            g += 1;
+        }
+        b.lists = lists;
+        b.root = try gen.model.root(gpa);
+        try commitTestBlock(&db, b, n, n % 5 == 1, n % 7 == 3);
+        b.print = try fingerprint(&db);
+        try expectAt(&db, n, b);
+    }
+    // Changesets live on disk.
+    db.close();
+    db = try Db.open(gpa, path, opts);
+
+    // Every depth, one block at a time.
+    var n: u64 = N - 1;
+    while (n > 0) {
+        n -= 1;
+        try db.unwind(n);
+        try expectAt(&db, n, &blocks[n]);
+    }
+    try testing.expectError(error.UnwindAhead, db.unwind(1));
+    // Re-applied: the same roots, byte for byte.
+    for (1..N) |m| {
+        try commitTestBlock(&db, &blocks[m], m, m % 3 == 0, false);
+        try expectAt(&db, m, &blocks[m]);
+    }
+    // Multi-block unwinds and partial re-applies.
+    var prng = std.Random.DefaultPrng.init(seed ^ 0x5eed);
+    const rnd = prng.random();
+    var head: u64 = N - 1;
+    for (0..10) |_| {
+        const to = rnd.uintLessThan(u64, head + 1);
+        try db.unwind(to);
+        try expectAt(&db, to, &blocks[to]);
+        const up = to + rnd.uintLessThan(u64, N - to);
+        for (to + 1..up + 1) |m| try commitTestBlock(&db, &blocks[m], m, false, false);
+        try expectAt(&db, up, &blocks[up]);
+        head = up;
+    }
+    try testing.expectError(error.NonSequentialBlock, blk: {
+        _ = try db.apply(blocks[0].lists[0]);
+        break :blk db.commitBlock(head + 2, fakeHash(head + 2));
+    });
+    db.abort();
+}
+
+test "changesets: unwind to every depth and re-apply, record_min 2" {
+    try runUnwind(.{ .record_min = 2, .ref_min = 2, .threads = 1 }, 21);
+}
+test "changesets: unwind to every depth and re-apply, record_min 4, 3 threads, split from 8 keys" {
+    try runUnwind(.{ .record_min = 4, .ref_min = 2, .threads = 3, .parallel_min = 0, .split_min = 8 }, 22);
+}
+test "changesets: unwind to every depth and re-apply, record_min 16, ref_min 4, every trie split" {
+    try runUnwind(.{ .record_min = 16, .ref_min = 4, .threads = 2, .parallel_min = 0, .split_min = 1 }, 23);
+}
+test "changesets: unwind with overlapped sync" {
+    try runUnwind(.{ .record_min = 4, .ref_min = 2, .threads = 2, .parallel_min = 0, .split_min = 8, .overlap_sync = true }, 24);
+}
+test "statedb: random blocks with overlapped sync" {
+    try runRandomBlocks(.{ .record_min = 2, .ref_min = 2, .threads = 2, .parallel_min = 0, .split_min = 4, .overlap_sync = true }, 25);
+}
+
+test "changesets: pruned beyond the history depth; commitBase drops them" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [128]u8 = undefined;
+    const path = tmpPath(&pbuf, &tmp);
+    var db = try Db.open(gpa, path, .{ .record_min = 4, .ref_min = 2, .threads = 1, .history = 5, .lmdb = .{ .no_sync = true, .map_size = 1 << 30 } });
+    defer db.close();
+    var gen = Gen.init(31);
+    defer gen.deinit(gpa);
+    var keep = std.heap.ArenaAllocator.init(gpa);
+    defer keep.deinit();
+    const ka = keep.allocator();
+    var roots: [20]Hash = undefined;
+    var prints: [20]Hash = undefined;
+    for (0..20) |n| {
+        _ = try db.apply(try gen.next(gpa, ka, n));
+        try db.commit(); // numbered by the store: 0, 1, ...
+        roots[n] = try gen.model.root(gpa);
+        prints[n] = try fingerprint(&db);
+        const h = (try db.getHead()).?;
+        try testing.expectEqual(@as(u64, n), h.number);
+        try testing.expectEqual(roots[n], h.state_root);
+        try testing.expectEqual(@min(n + 1, 5), (try db.sizes()).changesets);
+        db.abort();
+    }
+    // Blocks 15..19 can be undone: back to 14, not to 13.
+    try testing.expectError(error.ChangesetPruned, db.unwind(13));
+    try testing.expectEqual(prints[19], try fingerprint(&db));
+    try testing.expectEqual(@as(u64, 19), (try db.getHead()).?.number);
+    db.abort();
+    try db.unwind(16);
+    try testing.expectEqual(prints[16], try fingerprint(&db));
+    try db.unwind(14);
+    try testing.expectEqual(roots[14], try db.referenceRoot(gpa));
+    try testing.expectEqual(prints[14], try fingerprint(&db));
+    try testing.expectEqual(@as(usize, 0), (try db.sizes()).changesets);
+    try testing.expectError(error.ChangesetPruned, db.unwind(13));
+    db.abort();
+    // A new base: no way back past it.
+    _ = try db.apply(try gen.next(gpa, ka, 99));
+    try db.commitBase(1000, fakeHash(1000));
+    try testing.expectEqual(@as(u64, 1000), (try db.getHead()).?.number);
+    try testing.expectEqual(@as(usize, 0), (try db.sizes()).changesets);
+    try testing.expectError(error.ChangesetPruned, db.unwind(999));
+    db.abort();
+}
+
+test "statedb: format version (v1 upgraded in place, unknown versions refused)" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [128]u8 = undefined;
+    const path = tmpPath(&pbuf, &tmp);
+    const opts: Options = .{ .threads = 1, .lmdb = .{ .no_sync = true, .map_size = 1 << 26 } };
+    {
+        var db = try Db.open(gpa, path, opts);
+        defer db.close();
+        const t = try db.tx();
+        try testing.expectEqual(format_version, std.mem.readInt(u32, (try t.get(db.meta, "version")).?[0..4], .big));
+        _ = try t.del(db.meta, "version", null); // as written by version 1
+        db.dirty = true;
+        try db.commit();
+    }
+    {
+        var db = try Db.open(gpa, path, opts);
+        defer db.close();
+        const t = try db.tx();
+        try testing.expectEqual(format_version, std.mem.readInt(u32, (try t.get(db.meta, "version")).?[0..4], .big));
+        var v: [4]u8 = undefined;
+        std.mem.writeInt(u32, &v, format_version + 1, .big);
+        try t.put(db.meta, "version", &v, 0);
+        db.dirty = true;
+        try db.commit();
+    }
+    try testing.expectError(error.UnsupportedFormat, Db.open(gpa, path, opts));
+}
+
+test "overlapped sync: killed at random points, the store reopens at a committed block" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const N = 400;
+    // Expected state root after each block, from the model alone.
+    const roots = try gpa.alloc(Hash, N);
+    defer gpa.free(roots);
+    {
+        var gen = Gen.init(41);
+        defer gen.deinit(gpa);
+        for (roots, 0..) |*r, n| {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            _ = try gen.next(gpa, arena_state.allocator(), n);
+            r.* = try gen.model.root(gpa);
+        }
+    }
+    const opts: Options = .{ .record_min = 4, .ref_min = 2, .threads = 2, .parallel_min = 0, .split_min = 8, .overlap_sync = true, .lmdb = .{ .map_size = 1 << 30 } };
+    // The child publishes [0] the block it is committing, [1] the last block
+    // whose `commit` returned (-1: none).
+    const shared: *[2]std.atomic.Value(i64) = @ptrCast(@alignCast(std.c.mmap(null, 4096, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0)));
+    var recovered: usize = 0;
+    for (0..8) |trial| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pbuf: [128]u8 = undefined;
+        const path = tmpPath(&pbuf, &tmp);
+        shared[0].store(-1, .seq_cst);
+        shared[1].store(-1, .seq_cst);
+        const pid = std.c.fork();
+        if (pid == 0) {
+            // Child: commit blocks until killed.
+            const a = std.heap.page_allocator;
+            var db = Db.open(a, path, opts) catch std.c._exit(2);
+            var gen = Gen.init(41);
+            var n: usize = 0;
+            while (true) : (n += 1) {
+                if (n == N) {
+                    const ts: std.c.timespec = .{ .sec = 10, .nsec = 0 };
+                    _ = std.c.nanosleep(&ts, null);
+                    continue;
+                }
+                var arena_state = std.heap.ArenaAllocator.init(a);
+                defer arena_state.deinit();
+                _ = db.apply(gen.next(a, arena_state.allocator(), n) catch std.c._exit(3)) catch std.c._exit(4);
+                shared[0].store(@intCast(n), .seq_cst);
+                db.commit() catch std.c._exit(5);
+                shared[1].store(@intCast(n), .seq_cst);
+            }
+        }
+        try testing.expect(pid > 0);
+        const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast((5 + trial * 23) * std.time.ns_per_ms) };
+        _ = std.c.nanosleep(&ts, null);
+        _ = std.c.kill(pid, .KILL);
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+        try testing.expect(status & 0x7f == 9); // killed, not exited with an error
+        try testing.expect(lmdb.fileExists(path, unsynced_marker));
+        var db = try Db.open(gpa, path, opts);
+        defer db.close();
+        // Rolled back to the previous snapshot: one commit behind the last
+        // one that landed (the page cache survives a killed process, so the
+        // newest is intact here; after a power loss it may not be). Killed
+        // inside `commit`, LMDB's commit may or may not have landed.
+        const committing = shared[0].load(.seq_cst);
+        const done = shared[1].load(.seq_cst);
+        const head = try db.getHead();
+        const got: i64 = if (head) |x| @intCast(x.number) else -1;
+        if (committing == done) {
+            try testing.expectEqual(@max(done - 1, -1), got);
+        } else {
+            try testing.expect(got == @max(done - 1, -1) or got == done);
+        }
+        const h = head orelse {
+            db.abort();
+            continue;
+        };
+        recovered += 1;
+        try testing.expectEqual(roots[h.number], h.state_root);
+        try testing.expectEqual(h.state_root, try db.referenceRoot(gpa));
+        _ = try db.checkRecords(gpa);
+        db.abort();
+        if (h.number > 0) {
+            // Changesets survived too.
+            const to = h.number - @min(h.number, 3);
+            try db.unwind(to);
+            try testing.expectEqual(roots[to], try db.referenceRoot(gpa));
+            db.abort();
+        }
+    }
+    try testing.expect(recovered >= 4);
 }
 
 /// Key whose first byte is `b0` (so its first nibble is b0 >> 4).
