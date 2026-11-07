@@ -2,19 +2,23 @@
 //! (milestone 5a). Input: files written by `tools/fetch-witness.py` from a local
 //! reth (read-only), plus that directory's `config.json` (`eth_config`).
 //!
-//!   zest-import [--verbose] [--repeat N] <dir-or-file.json>...
+//!   zest-import [--verbose] [--repeat N] [--check-preload] <dir-or-file.json>...
 //!
-//! `--repeat N` executes each block N times on fresh copies of the preloaded
-//! pre-state and reports the fastest run (for profiling execution alone).
+//! `--repeat N` executes each block N times, each on a fresh state, and reports
+//! the fastest run (for profiling execution alone). `--check-preload` also
+//! loads every listed key eagerly (the pre-lazy loader) and requires the lazy
+//! reads to agree with it on every key (see `checkPreload`).
 //!
-//! For each block: build the pre-state from what the witness proves (every
-//! listed address and slot, each account with its storage root), start the
-//! state/storage tries as partial tries at the parent's state root, then run
-//! the normal block pipeline: header validation against the parent, all
+//! For each block: index the witness nodes and bytecode by hash, start a state
+//! whose tries are partial tries at the parent's state root, then run the
+//! normal block pipeline: header validation against the parent, all
 //! transactions, and every header commitment, including the exact post-state
-//! root, which only matches if every touched account, slot and trie node was
-//! handled exactly as on mainnet. Anything the witness does not cover is a hard
-//! error (missing trie node) or a root mismatch, never silently accepted.
+//! root. Nothing is preloaded: `State` proves each account (against the parent
+//! state root) and each slot (against the account's storage root) on its first
+//! read. Anything the witness does not cover is a hard error — an unprovable
+//! account or slot read, bytecode that execution needs but the witness lacks,
+//! or a missing trie node during the root update — or a root mismatch, never
+//! silently accepted (an unproven read is never taken as absent or zero).
 
 const std = @import("std");
 const zest = @import("zest");
@@ -71,7 +75,7 @@ pub fn main(init: std.process.Init) !void {
     var fail: usize = 0;
     var gas_total: u64 = 0;
     var exec_ns_total: u64 = 0;
-    var phase: [6]u64 = @splat(0); // parse, decode, preload, (hash, accounts, storage)
+    var phase: [4]u64 = @splat(0); // parse, decode, index, check-preload
     // One arena for all blocks, reset (keeping its pages) after each: the file
     // buffer and decode scratch are ~15 MB per block, and fresh pages for them
     // every block cost page faults + zeroing.
@@ -90,21 +94,20 @@ pub fn main(init: std.process.Init) !void {
             phase[0] += r.parse_ns;
             phase[1] += r.decode_ns;
             phase[2] += r.preload_ns;
-            phase[3] += r.hash_ns;
-            phase[4] += r.accounts_ns;
-            phase[5] += r.storage_ns;
-            try out.print("{d:<10} ok  {d:>4} txs {d:>6.2} Mgas  preload {d:>6.1} ms  exec+root {d:>6.1} ms  ({d:.0} Mgas/s)\n", .{
+            phase[3] += r.check_ns;
+            try out.print("{d:<10} ok  {d:>4} txs {d:>6.2} Mgas  index {d:>6.1} ms  exec+root {d:>6.1} ms  ({d:.0} Mgas/s)\n", .{
                 r.number, r.txs, @as(f64, @floatFromInt(r.gas)) / 1e6, ms(r.preload_ns), ms(r.exec_ns),
                 @as(f64, @floatFromInt(r.gas)) / 1e6 / (ms(r.exec_ns) / 1e3),
             });
         }
-        if (verbose) try out.print("    nodes {d} codes {d} accounts {d} (code not in witness {d}) slots {d} unprovable {d}  read+parse {d:.1} ms  decode+senders {d:.1} ms\n", .{ r.nodes, r.codes, r.accounts, r.codeless, r.slots, r.unprovable, ms(r.parse_ns), ms(r.decode_ns) });
+        if (verbose) try out.print("    nodes {d} codes {d}  proven reads: accounts {d} slots {d}  read+parse {d:.1} ms  decode+senders {d:.1} ms\n", .{ r.nodes, r.codes, r.accounts, r.slots, ms(r.parse_ns), ms(r.decode_ns) });
+        if (verbose and check_preload) if (r.check) |c| try out.print("    check-preload: accounts {d} (code not in witness {d}) absent {d} unprovable {d}  slots {d}  pairs {d} (unprovable {d})  lazy reads agree  {d:.1} ms\n", .{ c.accounts, c.codeless, c.absent, c.unprovable, c.slots, c.pairs, c.unprovable_pairs, ms(r.check_ns) });
         try out.flush();
     }
     try out.print("TOTAL: ok {d}  fail {d}", .{ ok, fail });
     if (ok > 0) try out.print("  —  {d:.1} Mgas in {d:.1} ms exec+root ({d:.0} Mgas/s)", .{ @as(f64, @floatFromInt(gas_total)) / 1e6, ms(exec_ns_total), @as(f64, @floatFromInt(gas_total)) / 1e6 / (ms(exec_ns_total) / 1e3) });
     try out.print("\n", .{});
-    if (verbose) try out.print("PHASES: read+parse {d:.1} ms  decode+senders {d:.1} ms  preload {d:.1} ms (hash {d:.1} accounts {d:.1} storage {d:.1})  exec+root {d:.1} ms\n", .{ ms(phase[0]), ms(phase[1]), ms(phase[2]), ms(phase[3]), ms(phase[4]), ms(phase[5]), ms(exec_ns_total) });
+    if (verbose) try out.print("PHASES: read+parse {d:.1} ms  decode+senders {d:.1} ms  index {d:.1} ms  exec+root (incl. proof reads) {d:.1} ms  check-preload {d:.1} ms\n", .{ ms(phase[0]), ms(phase[1]), ms(phase[2]), ms(exec_ns_total), ms(phase[3]) });
     try out.flush();
     if (fail > 0) std.process.exit(1);
 }
@@ -137,20 +140,18 @@ const Result = struct {
     err: ?[]const u8 = null,
     txs: usize = 0,
     gas: u64 = 0,
+    /// Witness index: hashing nodes + codes, ancestor headers.
     preload_ns: u64 = 0,
-    /// Parts of preload: hashing witness nodes + codes, account proofs, storage walks.
-    hash_ns: u64 = 0,
-    accounts_ns: u64 = 0,
-    storage_ns: u64 = 0,
+    check_ns: u64 = 0,
+    check: ?CheckStats = null,
     parse_ns: u64 = 0,
     decode_ns: u64 = 0,
     exec_ns: u64 = 0,
     nodes: usize = 0,
     codes: usize = 0,
+    /// Proof lookups done by the checked run (account / slot cache misses).
     accounts: usize = 0,
     slots: usize = 0,
-    unprovable: usize = 0,
-    codeless: usize = 0,
 };
 
 /// Decode the hex digits starting at `buf[start]` (after an optional 0x) up to
@@ -351,7 +352,7 @@ fn parseWitnessFile(ar: Allocator, buf: []u8) !WitnessFile {
     return f;
 }
 
-/// Storage preload: walk one storage trie through the witness nodes, following
+/// Eager storage preload (`--check-preload` only): walk one storage trie through the witness nodes, following
 /// only paths that lead to witness slot keys (all keys at once, sorted by hashed
 /// key, so a node shared by several key paths is decoded once). Loads exactly
 /// what `mpt.lookup` per (account, slot) pair would: the same nodes are visited
@@ -449,17 +450,80 @@ const SlotWalk = struct {
     }
 };
 
-/// `--check-preload`: cross-check the storage walk against the reference
-/// (one `mpt.lookup` per account × slot key) and fail on any difference.
+/// `--check-preload`: cross-check the lazy, proof-checked reads `State` does in
+/// witness mode against the old eager preload, on every key the witness lists.
+/// The preload proves each listed address against the pre-state root and loads
+/// each listed slot by one guided walk per storage trie (`SlotWalk`), itself
+/// cross-checked against one `mpt.lookup` per (account, slot) pair. Then a
+/// fresh witness-mode `State` must answer every listed address and every
+/// (account with storage, slot) pair identically: same account fields and
+/// code, proven-absent accounts and zero slots without error, and a hard read
+/// error exactly where the preload found the key unprovable.
 var check_preload = false;
 
-fn checkPreload(st: *State, nodes: *const mpt.NodeMap, slot_keys: []const u256, with_storage: []const P.Address) !void {
+const CheckStats = struct { accounts: usize = 0, absent: usize = 0, unprovable: usize = 0, codeless: usize = 0, slots: usize = 0, pairs: usize = 0, unprovable_pairs: usize = 0 };
+
+fn checkPreload(ar: Allocator, nodes: *const mpt.NodeMap, codes: *const zest.evm.state.CodeMap, keys: []const []const u8, pre_root: P.Hash) !CheckStats {
     const gpa = std.heap.smp_allocator;
-    for (with_storage) |addr| {
-        const a = st.accounts.getPtr(addr).?;
+    var cs: CheckStats = .{};
+    // 1. The old eager preload.
+    var full = State.init(gpa);
+    defer full.deinit();
+    var slot_keys: std.ArrayList(u256) = .empty;
+    var walk_keys: std.ArrayList(SlotWalk.SlotKey) = .empty;
+    var with_storage: std.ArrayList(P.Address) = .empty;
+    var absent: std.ArrayList(P.Address) = .empty;
+    var unprovable: std.ArrayList(P.Address) = .empty;
+    for (keys) |k| {
+        if (k.len == 32) {
+            const key = P.u256FromSlice(k);
+            try slot_keys.append(ar, key);
+            try walk_keys.append(ar, .{ .hk = P.keccak(k), .key = key });
+            continue;
+        }
+        if (k.len != 20) return error.BadWitnessKey;
+        const addr: P.Address = k[0..20].*;
+        if (full.accounts.contains(addr)) continue;
+        const leaf = mpt.lookup(nodes, pre_root, &P.keccak(&addr)) catch |e| switch (e) {
+            error.MissingTrieNode => {
+                try unprovable.append(ar, addr);
+                continue;
+            },
+            else => return e,
+        } orelse {
+            try absent.append(ar, addr);
+            continue;
+        };
+        const a = try full.getOrCreate(addr);
+        a.* = try zest.evm.state.decodeAccountLeaf(leaf);
+        if (!std.mem.eql(u8, &a.code_hash, &P.empty_code_hash)) {
+            if (codes.get(a.code_hash)) |c| a.code = c else cs.codeless += 1;
+        }
+        if (!std.mem.eql(u8, &a.storage_root, &zest.trie.empty_root)) try with_storage.append(ar, addr);
+        cs.accounts += 1;
+    }
+    std.sort.pdq(SlotWalk.SlotKey, walk_keys.items, {}, SlotWalk.lessThan);
+    var distinct: usize = 0;
+    for (walk_keys.items) |k| {
+        if (distinct > 0 and std.mem.eql(u8, &walk_keys.items[distinct - 1].hk, &k.hk)) continue;
+        walk_keys.items[distinct] = k;
+        distinct += 1;
+    }
+    if (distinct > 0) for (with_storage.items) |addr| {
+        const a = full.accounts.getPtr(addr).?;
+        const top = nodes.get(a.storage_root) orelse continue; // storage not in the witness
+        var w: SlotWalk = .{ .nodes = nodes, .keys = walk_keys.items[0..distinct], .acct = a, .gpa = gpa };
+        try w.node(try rlp.decode(top), 0, 0, distinct);
+        cs.slots += w.loaded;
+    };
+    full.endTx();
+
+    // 2. The guided walk against one lookup per (account, slot) pair.
+    for (with_storage.items) |addr| {
+        const a = full.accounts.getPtr(addr).?;
         var seen: std.AutoHashMapUnmanaged(u256, void) = .empty;
         defer seen.deinit(gpa);
-        for (slot_keys) |key| {
+        for (slot_keys.items) |key| {
             const hk = P.keccak(&P.u256ToBytes(key));
             const leaf = mpt.lookup(nodes, a.storage_root, &hk) catch |e| switch (e) {
                 error.MissingTrieNode => continue,
@@ -472,6 +536,51 @@ fn checkPreload(st: *State, nodes: *const mpt.NodeMap, slot_keys: []const u256, 
         }
         if (seen.count() != a.storage.count()) return error.PreloadMismatch;
     }
+
+    // 3. Lazy reads of a fresh witness-mode state agree with the preload.
+    var lz = State.init(gpa);
+    defer lz.deinit();
+    try lz.enableWitnessTracking(pre_root, nodes, codes);
+    var fit = full.accounts.iterator();
+    while (fit.next()) |kv| {
+        const f = kv.value_ptr;
+        const l = lz.get(kv.key_ptr.*) orelse return error.LazyMismatch;
+        if (l.nonce != f.nonce or l.balance != f.balance or !std.mem.eql(u8, &l.code_hash, &f.code_hash) or
+            !std.mem.eql(u8, &l.storage_root, &f.storage_root) or !std.mem.eql(u8, l.code, f.code) or l.fresh or
+            l.code_missing != (f.code.len == 0 and !std.mem.eql(u8, &f.code_hash, &P.empty_code_hash)))
+            return error.LazyMismatch;
+    }
+    for (absent.items) |addr| if (lz.get(addr) != null) return error.LazyMismatch;
+    cs.absent = absent.items.len;
+    if (lz.read_error != null) return error.LazyMismatch;
+    for (unprovable.items) |addr| {
+        if (lz.get(addr) != null or lz.read_error == null) return error.LazyMismatch;
+        lz.read_error = null;
+    }
+    cs.unprovable = unprovable.items.len;
+    for (with_storage.items) |addr| {
+        const f = full.accounts.getPtr(addr).?;
+        for (slot_keys.items) |key| {
+            const v = lz.sload(addr, key);
+            cs.pairs += 1;
+            if (lz.read_error != null) {
+                // Unprovable for the lazy reader: the preload must not have it either,
+                // and the reference lookup must agree it is missing.
+                if (f.storage.get(key) != null) return error.LazyMismatch;
+                _ = mpt.lookup(nodes, f.storage_root, &P.keccak(&P.u256ToBytes(key))) catch |e| switch (e) {
+                    error.MissingTrieNode => {
+                        lz.read_error = null;
+                        cs.unprovable_pairs += 1;
+                        continue;
+                    },
+                    else => return e,
+                };
+                return error.LazyMismatch;
+            }
+            if (v != (f.storage.get(key) orelse 0)) return error.LazyMismatch;
+        }
+    }
+    return cs;
 }
 
 fn runBlock(io: std.Io, ar: Allocator, cfg: *const blk.Config, path: []const u8, repeat: usize) !Result {
@@ -486,14 +595,15 @@ fn runBlock(io: std.Io, ar: Allocator, cfg: *const blk.Config, path: []const u8,
     r.parse_ns = @intCast(t_parse.durationTo(t_dec).toNanoseconds());
     r.decode_ns = @intCast(t_dec.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
 
+    // Witness index: nodes and bytecode by hash. Nothing is preloaded: `State`
+    // proves each account and slot from the nodes on its first read.
     const t_pre = std.Io.Clock.awake.now(io);
     var nodes: mpt.NodeMap = .empty;
     try nodes.ensureTotalCapacity(ar, @intCast(wf.state.items.len));
     for (wf.state.items) |b| nodes.putAssumeCapacity(P.keccak(b), b);
-    var codes: std.AutoHashMapUnmanaged(P.Hash, []const u8) = .empty;
+    var codes: zest.evm.state.CodeMap = .empty;
     for (wf.codes.items) |b| try codes.put(ar, P.keccak(b), b);
     r.nodes = nodes.count();
-    r.hash_ns = @intCast(t_pre.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
     r.codes = codes.count();
 
     // Ancestors: the parent (header validation, state root) and BLOCKHASH targets.
@@ -509,90 +619,45 @@ fn runBlock(io: std.Io, ar: Allocator, cfg: *const blk.Config, path: []const u8,
     const par = parent orelse return error.ParentNotInWitness;
     const hashes = try ar.alloc(P.Hash, block.header.number - lowest);
     for (hashes, 0..) |*h, i| h.* = by_number.get(lowest + i) orelse @splat(0);
-
-    // Pre-state: every listed address (20-byte keys) and slot (32-byte keys) the nodes prove.
-    var st = State.init(gpa);
-    defer st.deinit();
-    var slot_keys: std.ArrayList(u256) = .empty;
-    var walk_keys: std.ArrayList(SlotWalk.SlotKey) = .empty;
-    var with_storage: std.ArrayList(P.Address) = .empty;
-    for (wf.keys.items) |k| {
-        if (k.len == 32) {
-            const key = P.u256FromSlice(k);
-            try slot_keys.append(ar, key);
-            try walk_keys.append(ar, .{ .hk = P.keccak(k), .key = key });
-            continue;
-        }
-        if (k.len != 20) return error.BadWitnessKey;
-        const addr: P.Address = k[0..20].*;
-        if (st.accounts.contains(addr)) continue;
-        const leaf = mpt.lookup(&nodes, par.state_root, &P.keccak(&addr)) catch |e| switch (e) {
-            error.MissingTrieNode => {
-                r.unprovable += 1;
-                continue;
-            },
-            else => return e,
-        } orelse continue; // proven absent
-        var it = try (try rlp.decode(leaf)).list();
-        const a = try st.getOrCreate(addr);
-        a.nonce = try (try it.next()).?.uint(u64);
-        a.balance = try (try it.next()).?.uint(u256);
-        a.storage_root = (try (try it.next()).?.bytes())[0..32].*;
-        a.code_hash = (try (try it.next()).?.bytes())[0..32].*;
-        a.fresh = false;
-        // Witnesses carry only bytecode that execution loads; an account whose
-        // balance alone is read comes without code. Keep its hash (EXTCODEHASH)
-        // and leave the body empty: if execution did need it, the root fails.
-        if (!std.mem.eql(u8, &a.code_hash, &P.empty_code_hash)) {
-            if (codes.get(a.code_hash)) |c| a.code = c else r.codeless += 1;
-        }
-        if (!std.mem.eql(u8, &a.storage_root, &zest.trie.empty_root)) try with_storage.append(ar, addr);
-        r.accounts += 1;
-    }
-    const t_storage = std.Io.Clock.awake.now(io);
-    r.accounts_ns = @as(u64, @intCast(t_pre.durationTo(t_storage).toNanoseconds())) - r.hash_ns;
-    // Slot keys sorted by hashed key, duplicates dropped (the witness lists a
-    // slot once per account that touched it, unattributed).
-    std.sort.pdq(SlotWalk.SlotKey, walk_keys.items, {}, SlotWalk.lessThan);
-    var distinct: usize = 0;
-    for (walk_keys.items) |k| {
-        if (distinct > 0 and std.mem.eql(u8, &walk_keys.items[distinct - 1].hk, &k.hk)) continue;
-        walk_keys.items[distinct] = k;
-        distinct += 1;
-    }
-    if (distinct > 0) for (with_storage.items) |addr| {
-        const a = st.accounts.getPtr(addr).?;
-        const top = nodes.get(a.storage_root) orelse continue; // storage not in the witness
-        var w: SlotWalk = .{ .nodes = &nodes, .keys = walk_keys.items[0..distinct], .acct = a, .gpa = gpa };
-        try w.node(try rlp.decode(top), 0, 0, distinct);
-        r.slots += w.loaded;
-    };
-    r.storage_ns = @intCast(t_storage.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
-    if (check_preload) try checkPreload(&st, &nodes, slot_keys.items, with_storage.items);
-    st.endTx();
     r.preload_ns = @intCast(t_pre.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
+
+    if (check_preload) {
+        const t_chk = std.Io.Clock.awake.now(io);
+        r.check = checkPreload(ar, &nodes, &codes, wf.keys.items, par.state_root) catch |e| {
+            r.err = try std.fmt.allocPrint(ar, "--check-preload: {t}", .{e});
+            return r;
+        };
+        r.check_ns = @intCast(t_chk.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
+    }
 
     blk.validateHeader(cfg, &block.header, &par) catch |e| {
         r.err = @errorName(e);
         return r;
     };
-    // Extra timed runs on copies of the pre-state (profiling); the last run is the checked one.
+    // Extra timed runs, each on a fresh state (cold caches: every read is
+    // proven again); the last run is the checked one.
     var best: u64 = std.math.maxInt(u64);
     for (1..repeat) |_| {
-        var copy = try st.clone();
+        var copy = State.init(gpa);
         defer copy.deinit();
         var run_arena = std.heap.ArenaAllocator.init(gpa);
         defer run_arena.deinit();
-        try copy.enableWitnessTracking(par.state_root, &nodes);
+        try copy.enableWitnessTracking(par.state_root, &nodes, &codes);
         const t0 = std.Io.Clock.awake.now(io);
         try blk.execute(gpa, run_arena.allocator(), cfg, &copy, &block, hashes, lowest, raw.len);
         best = @min(best, @as(u64, @intCast(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())));
     }
-    try st.enableWitnessTracking(par.state_root, &nodes);
+    var st = State.init(gpa);
+    defer st.deinit();
+    try st.enableWitnessTracking(par.state_root, &nodes, &codes);
     const t_exec = std.Io.Clock.awake.now(io);
     blk.execute(gpa, ar, cfg, &st, &block, hashes, lowest, raw.len) catch |e| {
         r.err = @errorName(e);
         if (e == error.StateStore) {
+            if (st.read_error) |re| {
+                r.err = try std.fmt.allocPrint(ar, "{f}", .{re});
+                return r;
+            }
             // Name the key whose update needed an unknown node.
             const lm = mpt.last_missing;
             var who: []const u8 = "unknown key";
@@ -607,5 +672,7 @@ fn runBlock(io: std.Io, ar: Allocator, cfg: *const blk.Config, path: []const u8,
         return r;
     };
     r.exec_ns = @min(best, @as(u64, @intCast(t_exec.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())));
+    r.accounts = st.witness_reads.accounts;
+    r.slots = st.witness_reads.slots;
     return r;
 }

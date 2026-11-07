@@ -8,6 +8,8 @@
 //! with every account/slot and starts its tries as partial tries at the parent
 //! root (`enableWitnessTracking`). It must reach the same verdict as the normal
 //! path, and a rejected block must roll back to exactly the pre-block root.
+//! `--witness-lazy` does the same but preloads nothing: every account, slot
+//! and bytecode is read through the State's proof-checked witness reads.
 //!
 //! `--db` runs every test against a fresh on-disk state database (LMDB)
 //! created under <scratch-dir> instead of the in-memory state; `--cold`
@@ -46,6 +48,7 @@ const Ctx = struct {
     verbose: bool,
     verify_root: bool = false,
     witness: bool = false,
+    witness_lazy: bool = false,
     db_dir: ?[]const u8 = null,
     cold: bool = false,
     record_min: u64 = 64,
@@ -61,6 +64,7 @@ pub fn main(init: std.process.Init) !void {
     var verbose = false;
     var verify_root = false;
     var witness = false;
+    var witness_lazy = false;
     var db_dir: ?[]const u8 = null;
     var cold = false;
     var record_min: u64 = 64;
@@ -76,6 +80,9 @@ pub fn main(init: std.process.Init) !void {
             verify_root = true;
         } else if (std.mem.eql(u8, args[i], "--witness")) {
             witness = true;
+        } else if (std.mem.eql(u8, args[i], "--witness-lazy")) {
+            witness = true;
+            witness_lazy = true;
         } else if (std.mem.eql(u8, args[i], "--record-min")) {
             i += 1;
             record_min = try std.fmt.parseInt(u64, args[i], 10);
@@ -91,7 +98,7 @@ pub fn main(init: std.process.Init) !void {
 
     const per_file = try arena.alloc(Stats, files.items.len);
     @memset(per_file, .{});
-    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .witness = witness, .db_dir = db_dir, .cold = cold, .record_min = record_min, .per_file = per_file };
+    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .witness = witness, .witness_lazy = witness_lazy, .db_dir = db_dir, .cold = cold, .record_min = record_min, .per_file = per_file };
     const n = @min(std.Thread.getCpuCount() catch 4, 32);
     const threads = try arena.alloc(std.Thread, n);
     for (threads) |*t| t.* = try std.Thread.spawn(.{ .stack_size = 256 << 20 }, worker, .{&ctx});
@@ -145,18 +152,23 @@ const WitnessResult = struct { accepted: bool = false, err: ?[]const u8 = null }
 
 /// Execute `block` statelessly on partial tries built from the current full
 /// state of `st` (see `--witness`). `st` is not modified.
-fn witnessRun(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State, block: *const blk.Block, hashes: []const P.Hash, raw_len: usize, pre_root: P.Hash) !WitnessResult {
+fn witnessRun(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State, block: *const blk.Block, hashes: []const P.Hash, raw_len: usize, pre_root: P.Hash, lazy: bool) !WitnessResult {
     var nodes: zest.mpt.NodeMap = .empty;
     try st.account_trie.?.exportNodes(&nodes, ar);
     if (!std.mem.eql(u8, &(try st.account_trie.?.rootHash()), &pre_root)) return .{ .err = "account trie root != parent state root" };
     var sit = st.storage_tries.iterator();
     while (sit.next()) |kv| try kv.value_ptr.exportNodes(&nodes, ar);
 
+    var codes: zest.evm.state.CodeMap = .empty;
     var w = State.init(gpa);
     defer w.deinit();
     var ait = st.accounts.iterator();
     while (ait.next()) |kv| {
         const src = kv.value_ptr;
+        if (lazy) {
+            if (src.code.len > 0) try codes.put(ar, src.code_hash, src.code);
+            continue;
+        }
         const a = try w.getOrCreate(kv.key_ptr.*);
         a.nonce = src.nonce;
         a.balance = src.balance;
@@ -168,9 +180,12 @@ fn witnessRun(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State,
         while (it.next()) |s| try a.storage.put(gpa, s.key_ptr.*, s.value_ptr.*);
     }
     w.endTx();
-    try w.enableWitnessTracking(pre_root, &nodes);
+    try w.enableWitnessTracking(pre_root, &nodes, if (lazy) &codes else null);
     blk.execute(gpa, ar, cfg, &w, block, hashes, 0, raw_len) catch |e| {
-        if (e == error.StateStore) return .{ .err = "state store failure (missing witness node?)" };
+        if (e == error.StateStore) {
+            if (w.read_error) |re| return .{ .err = try std.fmt.allocPrint(ar, "state store failure: {f}", .{re}) };
+            return .{ .err = "state store failure (missing witness node?)" };
+        }
         try w.rollbackBlock();
         if (!std.mem.eql(u8, &(try w.commitRoot()), &pre_root)) return .{ .err = "rollback did not restore the pre-block root" };
         return .{ .accepted = false };
@@ -236,7 +251,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, net: Network) !?[]const 
         };
         var witness_accepted: ?bool = null;
         if (ctx.witness and db_path == null) {
-            const w = try witnessRun(gpa, ar, cfg, &st, &block, hashes.items, raw.len, head.state_root);
+            const w = try witnessRun(gpa, ar, cfg, &st, &block, hashes.items, raw.len, head.state_root, ctx.witness_lazy);
             if (w.err) |msg| return try std.fmt.allocPrint(ar, "block {d}: witness path: {s}", .{ bi, msg });
             witness_accepted = w.accepted;
         }

@@ -28,6 +28,7 @@ cd ../zest-vectors/eest-develop/fixtures/blockchain_tests && ../../../../zest/zi
 zest-blocktest --fork Osaka --db /tmp/zbt --cold --verify-root .     # all reads hit LMDB
 zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --verify-root .  # exercises branch records
 zest-blocktest --fork Osaka --witness .                                   # every block again on partial tries
+zest-blocktest --fork Osaka --witness-lazy .                              # same, nothing preloaded (lazy proof reads)
 # engine tests (the same chains fed as engine_newPayloadV4 calls)
 cd ../zest-vectors/eest/fixtures/blockchain_tests_engine         && ../../../../zest/zig-out/bin/zest-enginetest --fork Prague --verify-root --negative .
 cd ../zest-vectors/eest-develop/fixtures/blockchain_tests_engine && ../../../../zest/zig-out/bin/zest-enginetest --fork Osaka --verify-root --negative .
@@ -45,11 +46,27 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    `sudo python3 -I tools/fetch-witness.py <dir> <first> <count>` → `zest-import <dir>`. reth's HTTP
    RPC has no `debug` namespace; its IPC socket (`/proc/<pid>/root/tmp/reth.ipc`, host-only) serves
    `debug_executionWitness` + `debug_getRawBlock` + `eth_config` with no config change. Witness keys
-   = addresses (20 B) + slots (32 B); slots are matched to accounts by one guided walk per storage trie over all slot keys (sorted by
-   hashed key; `SlotWalk` in `tools/import.zig`); `--check-preload` re-checks it against per-pair `mpt.lookup`.
+   = addresses (20 B) + slots (32 B). **Nothing is preloaded (11-07):** `State` in witness mode
+   (`enableWitnessTracking(root, nodes, codes)`) proves each account on its first read through the
+   partial account trie (`mpt.Trie.get`, expansions reused by the root update) and each slot through
+   the account's partial storage trie; results are cached (proven-absent accounts in `absent`, zero
+   slots as explicit zeros). An unprovable read (missing/malformed node) or bytecode that execution
+   needs (`State.code`/`codeOf`: CALL, EXTCODESIZE/COPY, sender/authority checks, system calls) but
+   the witness lacks is recorded in `State.read_error`; `blk.execute` then returns `error.StateStore`
+   whatever the block did with the placeholder. Never read as absent/zero. Hash-only uses (EIP-161
+   emptiness, EXTCODEHASH, CREATE collision) need no bytes. `--check-preload` runs the old eager
+   preload (account proofs + `SlotWalk`, itself checked against per-pair `mpt.lookup`) and requires the
+   lazy reader to agree on every listed key, including a hard error exactly where the preload found
+   the key unprovable. `tools/witness-negative.py <zest-import> <block.json> <scratch>` drops the
+   coinbase's account leaf / the EIP-4788 slot leaf / the EIP-4788 bytecode from a real witness and
+   requires a FAIL naming that account / slot / bytecode (the pre-lazy binary instead reported
+   InvalidTransaction, a put-time missing node, and InvalidStateRoot: wrong verdicts).
+   `zest-blocktest --witness-lazy` runs the witness path with no preload at all.
    The witness JSON is parsed by a fixed-shape reader that hex-decodes in place; `--verbose` prints a PHASES line.
    Lessons: witnesses omit bytecode that execution never loads (keep the code hash, empty body);
-   a touched-but-never-existing account (SYSTEM_ADDRESS after system calls) must not be deleted
+   reth's witnesses carry no proof for SYSTEM_ADDRESS, so system calls must not read it: a zero-value
+   CALL no longer debits/touches the caller (geth: `SubBalance(0)` is a no-op; every other caller is
+   non-empty, so this is unobservable). A touched-but-never-existing account must not be deleted
    from the trie (no-op, and the witness has no absence proof for it).
    **5b (open): full-state import** into the disk store, using `State.attach(db)`.
    Needs: a head/genesis bootstrap (no snap yet → start from a small chain or a state export),
@@ -62,7 +79,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    **`zest-blocktest --witness`** runs every EEST block a second time on partial tries built from an
    exported witness (same verdict required; rejected blocks must roll back to the exact pre-root):
    Osaka 21,667 / Prague 20,859 pass; mutation (drop storage nodes) → 5,569 failures.
-   Still open: lazy on-miss witness reads in State (unprovable reads must hard-fail).
+   ✅ Lazy, proof-checked witness reads in State (item 3).
    Full review: /home/eth/zest-vectors/review-argon-2026-11-07.md (outside the repo).
 4. **Disk-store speed** (~180 ms/block on the synthetic bench vs 44 ms in RAM; breakdown in README):
    parallel storage-root computation, multi-lane Keccak, record size, overlapped commit.

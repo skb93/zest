@@ -11,6 +11,12 @@
 //!    Misses load from the database; a block's changes are written in one
 //!    LMDB transaction by `commitRoot` and committed by `finalizeBlock` or
 //!    discarded by `rollbackBlock`.
+//!  * witness (`enableWitnessTracking`): `accounts` is a cache over an
+//!    execution witness. Misses are resolved by a proof lookup in the witness
+//!    nodes (accounts against the pre-state root, slots against the account's
+//!    storage root); a read the witness cannot prove (missing node, malformed
+//!    node, bytecode needed but not supplied) is recorded in `read_error` and
+//!    `blk.execute` turns the block into `error.StateStore`. Never read as zero.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -36,6 +42,10 @@ pub const Account = struct {
     fresh: bool = true,
     /// Disk mode: storage root in the database when loaded.
     storage_root: Hash = trie.empty_root,
+    /// Witness mode: the bytecode behind `code_hash` was not supplied (witnesses
+    /// omit code that execution never loads). `code` is empty; reading it
+    /// through `State.code`/`codeOf` is an unprovable read.
+    code_missing: bool = false,
 
     /// EIP-161 emptiness. Uses the code *hash*: a witness-loaded account may
     /// carry its hash without its bytecode (witnesses omit code never loaded).
@@ -45,6 +55,30 @@ pub const Account = struct {
 };
 
 pub const SlotKey = struct { addr: Address, key: u256 };
+
+/// Witness bytecode by code hash.
+pub const CodeMap = std.AutoHashMapUnmanaged(Hash, []const u8);
+
+/// A state read the witness could not answer (first one of the block).
+pub const ReadError = struct {
+    what: enum { account, slot, code },
+    addr: Address,
+    key: u256 = 0,
+    err: anyerror,
+    /// `error.MissingTrieNode`: the node the proof needed.
+    node: Hash = P.zero_hash,
+
+    pub fn format(e: ReadError, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (e.what) {
+            .account => try w.print("unprovable read of account {x}", .{&e.addr}),
+            .slot => try w.print("unprovable read of slot {x} of {x}", .{ e.key, &e.addr }),
+            .code => try w.print("bytecode of {x} needed but not in the witness", .{&e.addr}),
+        }
+        try w.print(" ({t}", .{e.err});
+        if (e.err == error.MissingTrieNode) try w.print(" {x}", .{&e.node});
+        try w.writeAll(")");
+    }
+};
 
 pub const Log = struct {
     address: Address,
@@ -56,7 +90,7 @@ const Entry = union(enum) {
     created: Address,
     balance: struct { addr: Address, prev: u256 },
     nonce: struct { addr: Address, prev: u64 },
-    code: struct { addr: Address, prev: []const u8, prev_hash: Hash },
+    code: struct { addr: Address, prev: []const u8, prev_hash: Hash, prev_missing: bool },
     storage: struct { addr: Address, key: u256, prev: u256 },
     transient: struct { slot: SlotKey, prev: u256 },
     warm_addr: Address,
@@ -76,9 +110,13 @@ const AccountPre = struct {
     balance: u256 = 0,
     code: []const u8 = "",
     code_hash: Hash = P.empty_code_hash,
+    code_missing: bool = false,
     /// Disk/witness modes: block-start storage root and `fresh` flag.
     storage_root: Hash = trie.empty_root,
     fresh: bool = true,
+    /// Witness mode, after `rollbackBlock`: the storage trie and cache were reset
+    /// to the block-start image, so this block's slot entries are no-ops.
+    storage_reset: bool = false,
     /// Block-start storage of an account deleted during the block (owned here
     /// until the block is finalised or rolled back).
     moved_storage: ?Storage = null,
@@ -125,6 +163,15 @@ pub const State = struct {
     storage_tries: std.AutoHashMapUnmanaged(Address, mpt.Trie) = .empty,
     /// Witness mode: the tries are partial (`mpt.Trie.fromRoot`) and expand from these nodes.
     witness_nodes: ?*const mpt.NodeMap = null,
+    /// Witness mode: root the account reads are proven against (the pre-state root).
+    witness_root: Hash = trie.empty_root,
+    /// Witness mode: bytecode by hash (null: none supplied).
+    witness_codes: ?*const CodeMap = null,
+    /// Witness mode: first read the witness could not prove. Sticky: once set,
+    /// every block executed on this state fails with `error.StateStore`.
+    read_error: ?ReadError = null,
+    /// Witness mode: proof lookups done (cache misses), for diagnostics.
+    witness_reads: struct { accounts: usize = 0, slots: usize = 0 } = .{},
     /// `syncTries` ran since the last `clearUndo`: the tries may hold this block's values.
     tries_synced: bool = false,
 
@@ -227,6 +274,72 @@ pub const State = struct {
         return c;
     }
 
+    fn failRead(s: *State, e: ReadError) void {
+        if (s.read_error != null) return;
+        var r = e;
+        if (r.err == error.MissingTrieNode) r.node = mpt.last_missing.node;
+        s.read_error = r;
+    }
+
+    /// Witness mode, account cache miss: prove it against the pre-state root.
+    /// The proof walks the partial account trie (expanding its nodes, which
+    /// the block's root update then reuses); once this block's changes are in
+    /// the trie (`tries_synced`), against `witness_root` in the witness nodes.
+    /// Proven-absent accounts are cached in `absent`. An unprovable account
+    /// reads as absent after recording `read_error` (the block then fails).
+    fn loadWitness(s: *State, nodes: *const mpt.NodeMap, addr: Address) ?*Account {
+        if (s.tracking and s.block_accounts.contains(addr)) return null; // deleted / never existed this block
+        if (s.absent.contains(addr)) return null;
+        s.witness_reads.accounts += 1;
+        const key = P.keccak(&addr);
+        const found = if (s.tries_synced) mpt.lookup(nodes, s.witness_root, &key) else s.account_trie.?.get(&key);
+        const leaf = (found catch |e| return s.failAccount(addr, e)) orelse {
+            s.absent.put(s.gpa, addr, {}) catch |e| return s.failAccount(addr, e);
+            return null;
+        };
+        var a = decodeAccountLeaf(leaf) catch |e| return s.failAccount(addr, e);
+        if (!std.mem.eql(u8, &a.code_hash, &P.empty_code_hash)) {
+            if (s.witness_codes) |cm| if (cm.get(a.code_hash)) |c| {
+                a.code = c;
+            };
+            a.code_missing = a.code.len == 0;
+        }
+        const gop = s.accounts.getOrPut(s.gpa, addr) catch |e| return s.failAccount(addr, e);
+        gop.value_ptr.* = a;
+        return gop.value_ptr;
+    }
+
+    fn failAccount(s: *State, addr: Address, e: anyerror) ?*Account {
+        s.failRead(.{ .what = .account, .addr = addr, .err = e });
+        return null;
+    }
+
+    /// Witness mode, slot cache miss of a non-fresh account: prove it against
+    /// its block-start storage root, through the account's partial storage
+    /// trie (created here at `a.storage_root` if needed; `syncTries` reuses it)
+    /// or, once this block is synced, in the witness nodes. Null (after
+    /// recording `read_error`) if unprovable.
+    fn witnessSlot(s: *State, nodes: *const mpt.NodeMap, addr: Address, a: *const Account, key: u256) ?u256 {
+        s.witness_reads.slots += 1;
+        const hk = P.keccak(&P.u256ToBytes(key));
+        const found = if (s.tries_synced) mpt.lookup(nodes, a.storage_root, &hk) else blk: {
+            const gop = s.storage_tries.getOrPut(s.gpa, addr) catch |e| break :blk e;
+            if (!gop.found_existing) gop.value_ptr.* = mpt.Trie.fromRoot(s.gpa, a.storage_root, nodes) catch |e| {
+                s.storage_tries.removeByPtr(gop.key_ptr);
+                break :blk e;
+            };
+            break :blk gop.value_ptr.get(&hk);
+        };
+        const leaf = (found catch |e| {
+            s.failRead(.{ .what = .slot, .addr = addr, .key = key, .err = e });
+            return null;
+        }) orelse return 0;
+        return decodeSlotLeaf(leaf) catch |e| {
+            s.failRead(.{ .what = .slot, .addr = addr, .key = key, .err = e });
+            return null;
+        };
+    }
+
     // ------------------------------------------------------------------
     // Reads
     // ------------------------------------------------------------------
@@ -235,8 +348,9 @@ pub const State = struct {
     /// account (including `get` of another address in disk mode).
     pub fn get(s: *State, addr: Address) ?*Account {
         if (s.accounts.getPtr(addr)) |a| return a;
-        const db = s.backend orelse return null;
-        return s.load(db, addr);
+        if (s.backend) |db| return s.load(db, addr);
+        if (s.witness_nodes) |wn| return s.loadWitness(wn, addr);
+        return null;
     }
 
     pub fn exists(s: *State, addr: Address) bool {
@@ -268,8 +382,17 @@ pub const State = struct {
         return if (s.get(addr)) |a| a.nonce else 0;
     }
 
+    /// The bytecode of `addr`. Witness mode: bytecode the witness did not
+    /// supply is an unprovable read (`read_error`), not empty code.
     pub fn code(s: *State, addr: Address) []const u8 {
-        return if (s.get(addr)) |a| a.code else "";
+        const a = s.get(addr) orelse return "";
+        return s.codeOf(addr, a);
+    }
+
+    /// `a.code` for the account `a` of `addr` (checked like `code`).
+    pub inline fn codeOf(s: *State, addr: Address, a: *const Account) []const u8 {
+        if (a.code_missing) s.failRead(.{ .what = .code, .addr = addr, .err = error.CodeNotInWitness });
+        return a.code;
     }
 
     /// EXTCODEHASH semantics: 0 for dead accounts.
@@ -282,10 +405,17 @@ pub const State = struct {
     pub fn sload(s: *State, addr: Address, key: u256) u256 {
         const a = s.get(addr) orelse return 0;
         if (a.storage.get(key)) |v| return v;
-        const db = s.backend orelse return 0;
         if (a.fresh) return 0;
-        const v = db.getStorage(&P.keccak(&addr), &P.keccak(&P.u256ToBytes(key))) catch |e| fatal(e);
-        a.storage.put(s.gpa, key, v) catch |e| fatal(e); // cache, zeros included
+        if (s.backend) |db| {
+            const v = db.getStorage(&P.keccak(&addr), &P.keccak(&P.u256ToBytes(key))) catch |e| fatal(e);
+            a.storage.put(s.gpa, key, v) catch |e| fatal(e); // cache, zeros included
+            return v;
+        }
+        const wn = s.witness_nodes orelse return 0;
+        const v = s.witnessSlot(wn, addr, a, key) orelse return 0;
+        a.storage.put(s.gpa, key, v) catch |e| { // cache, zeros included
+            s.failRead(.{ .what = .slot, .addr = addr, .key = key, .err = e });
+        };
         return v;
     }
 
@@ -345,9 +475,10 @@ pub const State = struct {
 
     pub fn setCode(s: *State, addr: Address, new_code: []const u8) !void {
         const a = try s.getOrCreate(addr);
-        try s.record(.{ .code = .{ .addr = addr, .prev = a.code, .prev_hash = a.code_hash } });
+        try s.record(.{ .code = .{ .addr = addr, .prev = a.code, .prev_hash = a.code_hash, .prev_missing = a.code_missing } });
         a.code = try s.arena.allocator().dupe(u8, new_code);
         a.code_hash = P.keccak(new_code);
+        a.code_missing = false;
     }
 
     pub fn sstore(s: *State, addr: Address, key: u256, value: u256) !void {
@@ -361,10 +492,10 @@ pub const State = struct {
         try s.putSlot(&a.storage, key, value);
     }
 
-    /// In-memory mode stores only non-zero slots; disk mode caches zeros too
-    /// (an absent entry means "look in the database").
+    /// In-memory mode stores only non-zero slots; disk and witness modes cache
+    /// zeros too (an absent entry means "look in the database / witness").
     fn putSlot(s: *State, st: *Storage, key: u256, value: u256) !void {
-        if (value == 0 and s.backend == null) {
+        if (value == 0 and s.backend == null and s.witness_nodes == null) {
             _ = st.remove(key);
         } else try st.put(s.gpa, key, value);
     }
@@ -446,6 +577,7 @@ pub const State = struct {
                     const a = s.accounts.getPtr(x.addr).?;
                     a.code = x.prev;
                     a.code_hash = x.prev_hash;
+                    a.code_missing = x.prev_missing;
                 },
                 .storage => |x| {
                     const a = s.accounts.getPtr(x.addr).?;
@@ -523,6 +655,7 @@ pub const State = struct {
             .balance = a.balance,
             .code = a.code,
             .code_hash = a.code_hash,
+            .code_missing = a.code_missing,
             .storage_root = a.storage_root,
             .fresh = a.fresh,
         } else .{ .existed = false };
@@ -577,6 +710,7 @@ pub const State = struct {
         errdefer t.deinit();
         var it = a.storage.iterator();
         while (it.next()) |kv| {
+            if (kv.value_ptr.* == 0) continue; // witness mode caches zeros
             try slotValue(buf, s.gpa, kv.value_ptr.*);
             try t.put(&P.keccak(&P.u256ToBytes(kv.key_ptr.*)), buf.items);
         }
@@ -612,14 +746,19 @@ pub const State = struct {
         s.tracking = true;
     }
 
-    /// Stateless execution: the pre-state holds only what an execution witness
-    /// proves (loaded by the caller, each account with its `storage_root`), and
-    /// the tries start as partial tries at `state_root` that expand from `nodes`
-    /// on the paths a block changes. `nodes` must outlive the state.
-    pub fn enableWitnessTracking(s: *State, state_root: Hash, nodes: *const mpt.NodeMap) !void {
+    /// Stateless execution from an execution witness: the tries start as
+    /// partial tries at `state_root` that expand from `nodes` on the paths a
+    /// block reads or changes. The state may be empty: every account/slot
+    /// cache miss is then proven from `nodes` (`loadWitness`, `witnessSlot`),
+    /// bytecode comes from `codes` by hash. A caller may still preload accounts
+    /// (`fresh = false`, with their `storage_root`) and slots it has proven
+    /// itself. `nodes` and `codes` must outlive the state.
+    pub fn enableWitnessTracking(s: *State, state_root: Hash, nodes: *const mpt.NodeMap, codes: ?*const CodeMap) !void {
         std.debug.assert(s.backend == null and !s.tracking);
         s.account_trie = try mpt.Trie.fromRoot(s.gpa, state_root, nodes);
         s.witness_nodes = nodes;
+        s.witness_root = state_root;
+        s.witness_codes = codes;
         s.tracking = true;
     }
 
@@ -637,6 +776,7 @@ pub const State = struct {
             const a = s.accounts.getPtr(slot.addr) orelse continue;
             const pre = s.block_accounts.getPtr(slot.addr).?;
             if (!pre.existed or pre.deleted_in_block) continue; // rebuilt in full below
+            if (pre.storage_reset) continue; // trie already at the block-start root
             const v = a.storage.get(slot.key) orelse 0;
             if (skip_unchanged and v == v0) continue;
             pre.storage_changed = true;
@@ -757,6 +897,13 @@ pub const State = struct {
                     a.storage_root = if (try db.getAccount(&P.keccak(&addr))) |da| da.storage_root else trie.empty_root;
                 }
             }
+        } else if (s.witness_nodes != null) {
+            // A miss after a sync is proven against the original pre-state root
+            // (`witness_root`): an account deleted in this block must not be
+            // read back from it.
+            for (s.block_accounts.keys()) |addr| {
+                if (!s.accounts.contains(addr)) try s.absent.put(s.gpa, addr, {});
+            }
         }
         s.clearUndo();
     }
@@ -801,6 +948,7 @@ pub const State = struct {
             a.balance = pre.balance;
             a.code = pre.code;
             a.code_hash = pre.code_hash;
+            a.code_missing = pre.code_missing;
             a.storage_root = pre.storage_root;
             a.fresh = pre.fresh;
             if (pre.moved_storage) |ms| {
@@ -810,7 +958,9 @@ pub const State = struct {
             }
             // Witness mode: a deleted account's storage is only partly known, so
             // `syncTries` must not rebuild it from `storage`; return its trie to
-            // the block-start root instead (the slot replay below is then a no-op).
+            // the block-start root instead. Its cache is now the block-start
+            // cache, and its slot entries (whose block-start value may be unknown:
+            // recorded after the deletion) are skipped below and by `syncTries`.
             if (pre.deleted_in_block) if (s.witness_nodes) |wn| {
                 if (s.storage_tries.fetchRemove(addr)) |kv| {
                     var t = kv.value;
@@ -818,11 +968,12 @@ pub const State = struct {
                 }
                 try s.storage_tries.put(s.gpa, addr, try mpt.Trie.fromRoot(s.gpa, pre.storage_root, wn));
                 pre.deleted_in_block = false;
+                pre.storage_reset = true;
             };
         }
         for (s.block_slots.keys(), s.block_slots.values()) |slot, v| {
             const pre = s.block_accounts.get(slot.addr).?;
-            if (!pre.existed) continue;
+            if (!pre.existed or pre.storage_reset) continue;
             try s.putSlot(&s.accounts.getPtr(slot.addr).?.storage, slot.key, v);
         }
         try s.syncTries();
@@ -861,12 +1012,36 @@ pub const State = struct {
     }
 };
 
+/// Account trie leaf value `[nonce, balance, storage_root, code_hash]` → account
+/// (code not attached, `fresh` false). Strict: exactly four canonical fields.
+pub fn decodeAccountLeaf(leaf: []const u8) !Account {
+    var it = try (try rlp.decode(leaf)).list();
+    var a: Account = .{ .fresh = false };
+    a.nonce = try ((try it.next()) orelse return error.BadAccountLeaf).uint(u64);
+    a.balance = try ((try it.next()) orelse return error.BadAccountLeaf).uint(u256);
+    const sr = try ((try it.next()) orelse return error.BadAccountLeaf).bytes();
+    const ch = try ((try it.next()) orelse return error.BadAccountLeaf).bytes();
+    if (sr.len != 32 or ch.len != 32 or it.rest.len != 0) return error.BadAccountLeaf;
+    a.storage_root = sr[0..32].*;
+    a.code_hash = ch[0..32].*;
+    return a;
+}
+
+/// Storage trie leaf value (RLP of a non-zero integer) → slot value.
+pub fn decodeSlotLeaf(leaf: []const u8) !u256 {
+    const v = try (try rlp.decode(leaf)).uint(u256);
+    if (v == 0) return error.BadSlotLeaf; // zero slots are absent from the trie
+    return v;
+}
+
 pub fn storageTrieRoot(ar: Allocator, st: *const Storage) !Hash {
     if (st.count() == 0) return trie.empty_root;
     const entries = try ar.alloc(trie.Entry, st.count());
     var it = st.iterator();
     var i: usize = 0;
-    while (it.next()) |kv| : (i += 1) {
+    while (it.next()) |kv| {
+        if (kv.value_ptr.* == 0) continue; // cached zero (disk / witness modes)
+        defer i += 1;
         const kb = P.u256ToBytes(kv.key_ptr.*);
         const key = try ar.create(Hash);
         key.* = P.keccak(&kb);
@@ -874,7 +1049,7 @@ pub fn storageTrieRoot(ar: Allocator, st: *const Storage) !Hash {
         try rlp.appendUint(&enc, ar, kv.value_ptr.*);
         entries[i] = .{ .key = key, .value = enc.items };
     }
-    return trie.root(ar, entries);
+    return trie.root(ar, entries[0..i]);
 }
 
 /// keccak256(rlp(logs)) as used by state tests.
@@ -976,7 +1151,7 @@ test "witness: hasStorage sees storage known only by its root (EIP-7610)" {
     a.storage_root = fx.sroot;
     a.fresh = false;
     w.endTx();
-    try w.enableWitnessTracking(fx.root, &nodes);
+    try w.enableWitnessTracking(fx.root, &nodes, null);
     try std.testing.expect(w.hasStorage(addr));
 }
 
@@ -994,7 +1169,7 @@ test "witness: rollback of a deleted account restores its storage trie" {
     a.fresh = false;
     try a.storage.put(gpa, 1, 10); // the witness proved only one of its 5 slots
     w.endTx();
-    try w.enableWitnessTracking(fx.root, &nodes);
+    try w.enableWitnessTracking(fx.root, &nodes, null);
     try w.addBalance(addr, 0); // touch → empty account deleted at end of tx
     w.endTx();
     try std.testing.expect(!w.exists(addr));
@@ -1002,4 +1177,181 @@ test "witness: rollback of a deleted account restores its storage trie" {
     try std.testing.expect(!std.mem.eql(u8, &deleted_root, &fx.root));
     try w.rollbackBlock(); // e.g. the header's state root did not match
     try std.testing.expectEqual(fx.root, try w.commitRoot());
+}
+
+// --- lazy, proof-checked witness reads -------------------------------------
+
+const lazy_eoa: Address = @splat(0x10);
+const lazy_contract: Address = @splat(0x20);
+const lazy_absent: Address = @splat(0x30);
+const lazy_code = "\x60\x01\x60\x00\x55\x00"; // PUSH1 1 PUSH1 0 SSTORE STOP
+
+/// The full pre-state of the lazy-read tests (an EOA and a contract with 20
+/// slots), with tracking enabled; `nodes` gets every trie node of it.
+fn lazyFixture(gpa: Allocator, ar: Allocator, nodes: *mpt.NodeMap) !State {
+    var full = State.init(gpa);
+    errdefer full.deinit();
+    try full.setNonce(lazy_eoa, 3);
+    try full.addBalance(lazy_eoa, 1000);
+    try full.setCode(lazy_contract, lazy_code);
+    for (1..21) |k| try full.sstore(lazy_contract, k, k * 7);
+    full.endTx();
+    try full.enableTracking();
+    try full.account_trie.?.exportNodes(nodes, ar);
+    try full.storage_tries.getPtr(lazy_contract).?.exportNodes(nodes, ar);
+    return full;
+}
+
+/// Remove from `nodes` a node (other than `root`) that the proof of `key` needs.
+fn dropNodeOnPath(ar: Allocator, nodes: *mpt.NodeMap, root: Hash, key: *const Hash) !Hash {
+    var hs: std.ArrayList(Hash) = .empty;
+    var it = nodes.keyIterator();
+    while (it.next()) |h| try hs.append(ar, h.*);
+    for (hs.items) |h| {
+        if (std.mem.eql(u8, &h, &root)) continue;
+        const v = nodes.get(h).?;
+        _ = nodes.remove(h);
+        if (mpt.lookup(nodes, root, key)) |_| {} else |e| if (e == error.MissingTrieNode) return h;
+        try nodes.put(ar, h, v);
+    }
+    return error.NoSuchNode;
+}
+
+test "witness lazy: accounts, slots and code are proven on first read; root matches" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var nodes: mpt.NodeMap = .empty;
+    var full = try lazyFixture(gpa, arena.allocator(), &nodes);
+    defer full.deinit();
+    const root = try full.commitRoot();
+    try full.finalizeBlock();
+    var codes: CodeMap = .empty;
+    try codes.put(arena.allocator(), P.keccak(lazy_code), lazy_code);
+
+    var w = State.init(gpa); // nothing preloaded
+    defer w.deinit();
+    try w.enableWitnessTracking(root, &nodes, &codes);
+    try std.testing.expectEqual(@as(u64, 3), w.nonce(lazy_eoa));
+    try std.testing.expectEqual(@as(u256, 1000), w.balance(lazy_eoa));
+    try std.testing.expectEqualStrings(lazy_code, w.code(lazy_contract));
+    try std.testing.expectEqual(@as(u256, 35), w.sload(lazy_contract, 5));
+    try std.testing.expectEqual(@as(u256, 0), w.sload(lazy_contract, 999)); // proven zero
+    try std.testing.expect(!w.exists(lazy_absent)); // proven absent
+    try std.testing.expect(w.hasStorage(lazy_contract));
+    try std.testing.expectEqual(@as(?ReadError, null), w.read_error);
+    _ = w.sload(lazy_contract, 5);
+    _ = w.sload(lazy_contract, 999);
+    _ = w.exists(lazy_absent);
+    try std.testing.expectEqual(@as(usize, 2), w.witness_reads.slots); // cached, zeros included
+    try std.testing.expectEqual(@as(usize, 3), w.witness_reads.accounts); // absent cached too
+
+    // The same block on both: clear a slot (the cached zero must not fall back
+    // to the witness), write an unread slot, credit both accounts, create one.
+    for ([_]*State{ &full, &w }) |s| {
+        try s.sstore(lazy_contract, 5, 0);
+        try s.sstore(lazy_contract, 7, 1);
+        try s.addBalance(lazy_eoa, 1);
+        try s.addBalance(lazy_absent, 2);
+        s.endTx();
+    }
+    try std.testing.expectEqual(@as(u256, 0), w.sload(lazy_contract, 5));
+    try std.testing.expectEqual(@as(u256, 1), w.sload(lazy_contract, 7));
+    try std.testing.expectEqual(@as(u256, 14), w.sload(lazy_contract, 2)); // untouched, still proven
+    const want = try full.commitRoot();
+    try std.testing.expectEqual(want, try w.commitRoot());
+    try std.testing.expectEqual(want, try full.stateRoot(gpa));
+    // Rejected after its root (e.g. bad header root): back to the pre-state.
+    try w.rollbackBlock();
+    try std.testing.expectEqual(root, try w.commitRoot());
+    try std.testing.expectEqual(@as(u256, 35), w.sload(lazy_contract, 5));
+    try std.testing.expect(!w.exists(lazy_absent));
+    try std.testing.expectEqual(@as(?ReadError, null), w.read_error);
+}
+
+test "witness lazy: an unprovable account read is a hard error, not absent" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var nodes: mpt.NodeMap = .empty;
+    var full = try lazyFixture(gpa, arena.allocator(), &nodes);
+    defer full.deinit();
+    const root = try full.commitRoot();
+    const dropped = try dropNodeOnPath(arena.allocator(), &nodes, root, &P.keccak(&lazy_eoa));
+
+    var w = State.init(gpa);
+    defer w.deinit();
+    try w.enableWitnessTracking(root, &nodes, null);
+    try std.testing.expectEqual(@as(u256, 0), w.balance(lazy_eoa)); // a placeholder...
+    const re = w.read_error orelse return error.TestExpectedReadError; // ...and recorded
+    try std.testing.expectEqual(.account, re.what);
+    try std.testing.expectEqual(lazy_eoa, re.addr);
+    try std.testing.expectEqual(error.MissingTrieNode, re.err);
+    try std.testing.expectEqual(dropped, re.node);
+    try std.testing.expect(!w.absent.contains(lazy_eoa)); // not cached as proven-absent
+}
+
+test "witness lazy: an unprovable slot read is a hard error, not zero" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var nodes: mpt.NodeMap = .empty;
+    var full = try lazyFixture(gpa, arena.allocator(), &nodes);
+    defer full.deinit();
+    const root = try full.commitRoot();
+    const sroot = try full.storage_tries.getPtr(lazy_contract).?.rootHash();
+    _ = try dropNodeOnPath(arena.allocator(), &nodes, sroot, &P.keccak(&P.u256ToBytes(9)));
+
+    var w = State.init(gpa);
+    defer w.deinit();
+    try w.enableWitnessTracking(root, &nodes, null);
+    try std.testing.expectEqual(@as(u256, 7), w.sload(lazy_contract, 1)); // still provable
+    try std.testing.expectEqual(@as(?ReadError, null), w.read_error);
+    _ = w.sload(lazy_contract, 9);
+    const re = w.read_error orelse return error.TestExpectedReadError;
+    try std.testing.expectEqual(.slot, re.what);
+    try std.testing.expectEqual(lazy_contract, re.addr);
+    try std.testing.expectEqual(@as(u256, 9), re.key);
+    try std.testing.expectEqual(error.MissingTrieNode, re.err);
+    try std.testing.expect(w.get(lazy_contract).?.storage.get(9) == null); // not cached as zero
+    // Writing the slot needs its block-start value too (undo log): same error.
+    var w2 = State.init(gpa);
+    defer w2.deinit();
+    try w2.enableWitnessTracking(root, &nodes, null);
+    try w2.sstore(lazy_contract, 9, 1);
+    try std.testing.expectEqual(.slot, (w2.read_error orelse return error.TestExpectedReadError).what);
+}
+
+test "witness lazy: bytecode needed but not in the witness is a hard error" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var nodes: mpt.NodeMap = .empty;
+    var full = try lazyFixture(gpa, arena.allocator(), &nodes);
+    defer full.deinit();
+    const root = try full.commitRoot();
+
+    var w = State.init(gpa);
+    defer w.deinit();
+    try w.enableWitnessTracking(root, &nodes, null); // no bytecode supplied
+    // Hash-only uses need no bytes: emptiness, EXTCODEHASH, balance.
+    try std.testing.expect(!w.isDead(lazy_contract));
+    try std.testing.expectEqual(P.keccak(lazy_code), w.codeHash(lazy_contract));
+    try std.testing.expect(w.get(lazy_contract).?.code_missing);
+    try std.testing.expectEqual(@as(?ReadError, null), w.read_error);
+    try std.testing.expectEqualStrings("", w.code(lazy_contract)); // a placeholder...
+    const re = w.read_error orelse return error.TestExpectedReadError; // ...and recorded
+    try std.testing.expectEqual(.code, re.what);
+    try std.testing.expectEqual(lazy_contract, re.addr);
+
+    // Replacing the code (CREATE / EIP-7702) makes it known; a revert restores "missing".
+    var w2 = State.init(gpa);
+    defer w2.deinit();
+    try w2.enableWitnessTracking(root, &nodes, null);
+    const cp = w2.checkpoint();
+    try w2.setCode(lazy_contract, "\x00");
+    try std.testing.expectEqualStrings("\x00", w2.code(lazy_contract));
+    w2.revert(cp);
+    try std.testing.expect(w2.get(lazy_contract).?.code_missing);
+    try std.testing.expectEqual(@as(?ReadError, null), w2.read_error);
 }
