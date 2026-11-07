@@ -151,9 +151,11 @@ pub fn lookup(nodes: *const NodeMap, root: Hash, key: *const Hash) NodeError!?[]
         }
         const rest = path[pos..];
         const second = (try it.next()).?;
-        if (hp[0] >> 4 >= 2) { // leaf
+        if (hp[0] >> 4 >= 2) { // leaf: holds exactly the rest of the key
+            if (n != rest.len) return error.BadTrieNode;
             return if (std.mem.eql(u8, seg[0..n], rest)) try second.bytes() else null;
         }
+        if (n == 0 or n >= rest.len) return error.BadTrieNode; // an extension leaves a nibble for its branch
         if (!std.mem.startsWith(u8, rest, seg[0..n])) return null;
         pos += n;
         item = (try resolveRef(nodes, second)) orelse return error.BadTrieNode;
@@ -446,9 +448,9 @@ pub const Trie = struct {
         var pos: usize = 0;
         while (true) {
             const f = Full.of(cur);
+            if (!fits(f, key_nibbles - pos)) return error.BadTrieNode;
             switch (cur.kind) {
                 .branch => {
-                    if (pos >= key_nibbles) return error.BadTrieNode;
                     const i = path[pos];
                     pos += 1;
                     const c = try t.expand(f.body.branch[i] orelse return null);
@@ -467,6 +469,21 @@ pub const Trie = struct {
                 .hashed => unreachable, // expanded above
             }
         }
+    }
+
+    /// Whether node `f`, reached with `rem` key nibbles left, can hold them: a
+    /// leaf holds exactly the rest, an extension leaves at least one nibble for
+    /// the branch below it, a branch consumes one. Nodes built here always fit;
+    /// a witness node that does not is malformed (`fill` cannot check depth).
+    /// Every walk checks this before indexing the path (found by zest-fuzz `mpt`:
+    /// a grafted subtree panicked in `insert` and `remove`).
+    fn fits(f: *const Full, rem: usize) bool {
+        return switch (f.node.kind) {
+            .leaf => f.node.path_len == rem,
+            .ext => f.node.path_len < rem,
+            .branch => rem > 0,
+            .hashed => unreachable,
+        };
     }
 
     /// Insert or replace. `value` must be non-empty (use `delete` to remove).
@@ -491,8 +508,9 @@ pub const Trie = struct {
             t.count += 1;
             return t.newLeaf(path, value);
         });
-        n.dirty = true;
         const f = Full.of(n);
+        if (!fits(f, path.len)) return error.BadTrieNode;
+        n.dirty = true;
         switch (n.kind) {
             .leaf => {
                 const np = f.pathSlice();
@@ -555,6 +573,7 @@ pub const Trie = struct {
     fn remove(t: *Trie, node: ?*Node, path: []const u8) !Removed {
         const n = try t.expand(node orelse return .{ .node = null, .changed = false });
         const f = Full.of(n);
+        if (!fits(f, path.len)) return error.BadTrieNode;
         switch (n.kind) {
             .leaf => {
                 if (!std.mem.eql(u8, f.pathSlice(), path)) return .{ .node = n, .changed = false };
@@ -564,7 +583,12 @@ pub const Trie = struct {
             .ext => {
                 const np = f.pathSlice();
                 if (!std.mem.startsWith(u8, path, np)) return .{ .node = n, .changed = false };
-                const r = try t.remove(f.body.ext, path[np.len..]);
+                // An extension sits on a branch; anything else (a malformed
+                // witness) could vanish below and leave the extension empty.
+                const child = try t.expand(f.body.ext);
+                f.body.ext = child;
+                if (child.kind != .branch) return error.BadTrieNode;
+                const r = try t.remove(child, path[np.len..]);
                 f.body.ext = r.node.?; // a branch with ≥2 children never vanishes
                 if (!r.changed) return .{ .node = n, .changed = false };
                 const c = r.node.?; // the child branch or what it collapsed into: expanded
@@ -599,7 +623,12 @@ pub const Trie = struct {
                             live += 1;
                             if (i != nib) other = i;
                         };
-                        if (live == 2) f.body.branch[other] = try t.expand(f.body.branch[other].?);
+                        if (live == 2) {
+                            const s = try t.expand(f.body.branch[other].?);
+                            f.body.branch[other] = s;
+                            // The survivor absorbs this branch's nibble: it must fit.
+                            if (!fits(Full.of(s), path.len - 1)) return error.BadTrieNode;
+                        }
                     }
                 }
                 const r = try t.remove(f.body.branch[nib], path[1..]);
@@ -649,6 +678,10 @@ pub const Trie = struct {
 
     fn exportFrom(t: *Trie, n: *Node, out: *NodeMap, ar: Allocator) !void {
         if (n.kind == .hashed) return;
+        // A clean node expanded from a witness keeps its embedded children
+        // dirty (their refs are never needed for its own hash): compute them
+        // before reading `cached` (found by zest-fuzz `mpt`).
+        _ = try t.refOf(n);
         const f = Full.of(n);
         switch (n.kind) {
             .leaf, .hashed => {},
@@ -1087,6 +1120,142 @@ test "partial trie: non-canonical witness nodes are rejected" {
         defer part.deinit();
         const k: Hash = @splat(0x01);
         try testing.expectError(error.BadTrieNode, part.put(&k, "x"));
+    }
+}
+
+// --- Regression tests from zest-fuzz `mpt` (malformed but hash-linked witnesses) ---
+
+/// RLP of a leaf / extension node over `path` (nibbles) with an already encoded second item.
+fn testShort(ar: Allocator, path: []const u8, is_leaf: bool, second_rlp: []const u8) ![]u8 {
+    var hp: [33]u8 = undefined;
+    const n = trie.hexPrefix(&hp, path, is_leaf);
+    var b: std.ArrayList(u8) = .empty;
+    try rlp.appendListHeader(&b, ar, rlp.bytesLen(hp[0..n]) + second_rlp.len);
+    try rlp.appendBytes(&b, ar, hp[0..n]);
+    try b.appendSlice(ar, second_rlp);
+    return b.items;
+}
+
+fn testLeaf(ar: Allocator, path: []const u8, value: []const u8) ![]u8 {
+    var v: std.ArrayList(u8) = .empty;
+    try rlp.appendBytes(&v, ar, value);
+    return testShort(ar, path, true, v.items);
+}
+
+/// A branch with hash children at the given nibbles; returns its RLP.
+fn testBranch(ar: Allocator, kids: []const struct { u4, Hash }) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try rlp.appendListHeader(&b, ar, 17 + 32 * kids.len);
+    for (0..16) |i| {
+        var found: ?Hash = null;
+        for (kids) |k| {
+            if (k[0] == i) found = k[1];
+        }
+        if (found) |h| {
+            try b.append(ar, 0xa0);
+            try b.appendSlice(ar, &h);
+        } else try b.append(ar, 0x80);
+    }
+    try b.append(ar, 0x80);
+    return b.items;
+}
+
+fn hashRef(ar: Allocator, h: Hash) ![]u8 {
+    const r = try ar.alloc(u8, 33);
+    r[0] = 0xa0;
+    r[1..33].* = h;
+    return r;
+}
+
+test "partial trie: nodes at the wrong depth are BadTrieNode, never a panic" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const v: [40]u8 = @splat(7);
+    var nodes: NodeMap = .empty;
+    var path: [64]u8 = undefined;
+    for (&path, 0..) |*p, i| p.* = @intCast((i * 7) % 16);
+
+    // 1. A 64-nibble leaf (a root-level leaf) grafted one level down: under the
+    //    root branch only 63 nibbles remain. Was: index out of bounds in `insert`.
+    const leaf64 = try testLeaf(ar, &path, &v);
+    const other = try testLeaf(ar, path[1..], &v);
+    const root1 = try testBranch(ar, &.{ .{ 3, trie.keccak(leaf64) }, .{ 9, trie.keccak(other) } });
+    for ([_][]const u8{ leaf64, other, root1 }) |n| try nodes.put(ar, trie.keccak(n), n);
+    var key: Hash = undefined; // nibbles 3, path[0..63]
+    key[0] = 0x30 | path[0];
+    for (1..32) |i| key[i] = (path[2 * i - 1] << 4) | path[2 * i];
+    {
+        var t = try Trie.fromRoot(gpa, trie.keccak(root1), &nodes);
+        defer t.deinit();
+        try testing.expectError(error.BadTrieNode, t.put(&key, "x"));
+        try testing.expectError(error.BadTrieNode, t.get(&key));
+        try testing.expectError(error.BadTrieNode, t.delete(&key));
+        try testing.expectError(error.BadTrieNode, lookup(&nodes, trie.keccak(root1), &key));
+    }
+
+    // 2. An extension over a leaf: deleting that leaf left the extension empty.
+    //    Was: `r.node.?` on null in `remove`.
+    const leaf62 = try testLeaf(ar, path[2..], &v);
+    const ext = try testShort(ar, path[0..2], false, try hashRef(ar, trie.keccak(leaf62)));
+    for ([_][]const u8{ leaf62, ext }) |n| try nodes.put(ar, trie.keccak(n), n);
+    var key2: Hash = undefined;
+    for (0..32) |i| key2[i] = (path[2 * i] << 4) | path[2 * i + 1];
+    {
+        var t = try Trie.fromRoot(gpa, trie.keccak(ext), &nodes);
+        defer t.deinit();
+        try testing.expectError(error.BadTrieNode, t.delete(&key2));
+    }
+
+    // 3. Deleting one child of a two-child branch collapses it into a survivor
+    //    that is one nibble too long. Was: index out of bounds in `prependPath`.
+    const a = try testLeaf(ar, path[1..], &v); // fits under nibble 1
+    const s = try testLeaf(ar, &path, &v); // 64 nibbles under nibble 2: too long
+    const root3 = try testBranch(ar, &.{ .{ 1, trie.keccak(a) }, .{ 2, trie.keccak(s) } });
+    for ([_][]const u8{ a, s, root3 }) |n| try nodes.put(ar, trie.keccak(n), n);
+    var key3: Hash = undefined; // nibble 1, path[1..64]
+    key3[0] = 0x10 | path[1];
+    for (1..32) |i| key3[i] = (path[2 * i] << 4) | path[2 * i + 1];
+    {
+        var t = try Trie.fromRoot(gpa, trie.keccak(root3), &nodes);
+        defer t.deinit();
+        try testing.expectError(error.BadTrieNode, t.delete(&key3));
+        try testing.expectEqual(trie.keccak(root3), try t.rootHash()); // checked before any change
+    }
+}
+
+test "partial trie: exportNodes after expanding nodes with embedded children" {
+    // Expanding a witness node leaves its embedded children dirty (their refs
+    // are not needed for its own, unchanged hash). exportNodes read their
+    // undefined `cached` field (index out of bounds in safe builds, garbage keys
+    // otherwise). Found by zest-fuzz `mpt`.
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var full = Trie.init(gpa);
+    defer full.deinit();
+    var keys: [64]Hash = undefined;
+    for (&keys, 0..) |*k, i| {
+        k.* = @splat(0x5a);
+        k[30] = @intCast(i / 8);
+        k[31] = @intCast(i % 8);
+        try full.put(k, &.{ 1, @intCast(i) }); // tiny values: embedded leaves
+    }
+    const root = try full.rootHash();
+    var nodes: NodeMap = .empty;
+    try full.exportNodes(&nodes, ar);
+    var part = try Trie.fromRoot(gpa, root, &nodes);
+    defer part.deinit();
+    for (keys[0..10]) |*k| _ = try part.get(k);
+    var out: NodeMap = .empty;
+    try part.exportNodes(&out, ar);
+    try testing.expect(out.count() > 0);
+    var it = out.iterator();
+    while (it.next()) |kv| {
+        try testing.expectEqual(trie.keccak(kv.value_ptr.*), kv.key_ptr.*);
+        try testing.expectEqualSlices(u8, nodes.get(kv.key_ptr.*).?, kv.value_ptr.*);
     }
 }
 

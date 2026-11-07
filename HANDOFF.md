@@ -99,6 +99,35 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    `src/` instead of the runner's `Schedule`, `--db` mode in zest-enginetest.
 6. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
 
+## Differential fuzzing (`zig build fuzz` → `zig-out/bin/zest-fuzz`, 11-07)
+Zig 0.17.1's built-in `zig build test --fuzz` fails here ("corrupted coverage file: pcs_len was zero"), so
+`tools/fuzz.zig` is a deterministic seeded driver, built ReleaseSafe (bounds/overflow/unreachable checks on;
+`-Dfuzz-optimize=Debug` for full traces). Targets in `test/fuzz/targets.zig`, oracles written from the specs in
+`test/fuzz/ref.zig` (RLP decoder/encoder, RIPEMD-160, u32-limb modexp + EIP-2565/7883/7823 gas).
+```sh
+zest-fuzz list
+zest-fuzz mpt --seconds 600 --seed 7 --out /scratch/fz      # mismatches/leaks/crashes saved as .bin there
+zest-fuzz mpt --repro /scratch/fz/mpt-crash-7-123.bin       # replay in-process (stack trace)
+zest-fuzz mpt --minimize /scratch/fz/mpt-crash-7-123.bin    # shrink (each try in a forked child) → .min
+```
+Each input is an opaque byte string that a `Gen` turns into structured choices, so a saved file replays exactly;
+a watchdog panics an input that runs > `--timeout` s (default 20) and a counting allocator flags leaks.
+`zig build test` runs `test/fuzz/regress.zig`: oracle self-checks, saved regression inputs, a short smoke run of
+every target. Targets: `rlp` (validate/decode/uint vs the spec decoder, encoders, canonical rejection),
+`mpt` (full trie vs `trie.root`; partial tries with random nodes removed — right answer or `MissingTrieNode`,
+a failed op leaves the root unchanged; hash-linked malformed/grafted nodes must not panic or leak),
+`u256` (bigint + every arithmetic/bitwise opcode run through the interpreter vs u512/i257),
+`bn254` (fast vs `reference` instance, invalid/non-subgroup points), `hashes` (Keccak vs std, RIPEMD-160 vs
+reference, BLAKE2F chained into BLAKE2b-512 vs std, SHA-256/identity gas, ecrecover precompile vs the pure-Zig
+oracle), `secp` (libsecp256k1 vs pure Zig), `modexp` (result + Prague/Osaka gas), `tx` (generated txs of all
+types vs an independent encoder + oracle sender; mutants must not crash, accepted ones re-encode byte-identically).
+Findings (fixed in `src/mpt.zig`, each with a unit test that panics without the fix): `insert`/`remove`/`get`
+indexed the key path out of bounds on a witness node at the wrong depth (a grafted subtree), `remove` unwrapped
+null under an extension whose child is a leaf, a branch collapse overflowed `prependPath`; now `fits()` checks
+every node against the remaining key length (`BadTrieNode`), also in `lookup`. `exportNodes` on a partial trie
+read the undefined `cached` ref of embedded children of an expanded node (never hashed: the parent's hash was
+known) — garbage map entries in ReleaseFast, a panic in safe builds; it now computes refs first.
+
 ## Runner invariants (don't weaken)
 * Every block test ends with: head == `lastblockhash` AND from-scratch root of the final state == head
   state root. The second check caught a deliberately broken rollback (1,190 failures) that the first missed.

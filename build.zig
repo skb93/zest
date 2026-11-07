@@ -8,35 +8,9 @@ pub fn build(b: *std.Build) void {
     const vectors = b.option([]const u8, "vectors", "Path to an ethereum/tests checkout") orelse
         "../zest-vectors/ethereum-tests";
 
-    const zest = b.addModule("zest", .{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-
-    // --- vendored C crypto: one blst (v0.3.17) shared by BLS precompiles and c-kzg ---
-    const blst = b.dependency("blst", .{});
-    const c_flags: []const []const u8 = &.{ "-O2", "-fno-builtin", "-D__BLST_PORTABLE__" };
-    zest.addCSourceFiles(.{ .root = blst.path("."), .files = &.{ "src/server.c", "build/assembly.S" }, .flags = c_flags });
-    zest.addIncludePath(b.path("vendor/blst-include"));
-    zest.addIncludePath(b.path("vendor/c-kzg-4844/src"));
-    zest.addCSourceFiles(.{ .files = &.{"vendor/c-kzg-4844/src/ckzg.c"}, .flags = c_flags });
-    zest.addCSourceFiles(.{ .files = &.{"src/c/kzg_shim.c"}, .flags = c_flags });
-    // --- libsecp256k1 v0.6.0 (ecrecover); portable C, no AVX-512 (downclocks this host's Xeon) ---
-    zest.addCSourceFiles(.{
-        .root = b.path("vendor/libsecp256k1/src"),
-        .files = &.{ "secp256k1.c", "precomputed_ecmult.c", "precomputed_ecmult_gen.c" },
-        .flags = &.{ "-O2", "-DENABLE_MODULE_RECOVERY=1", "-mno-avx512f", "-fno-sanitize=undefined" },
-    });
-    // --- LMDB 0.9.33 (state store) ---
-    const lmdb = b.dependency("lmdb", .{});
-    zest.addCSourceFiles(.{
-        .root = lmdb.path("libraries/liblmdb"),
-        .files = &.{ "mdb.c", "midl.c" },
-        .flags = &.{ "-O2", "-fno-sanitize=undefined", "-w" },
-    });
-    zest.addImport("trusted_setup", trustedSetupModule(b, "vendor/c-kzg-4844/src/trusted_setup.txt"));
+    const setup = trustedSetupModule(b, "vendor/c-kzg-4844/src/trusted_setup.txt");
+    const zest = zestModule(b, target, optimize, setup);
+    b.modules.put(b.graph.arena, "zest", zest) catch @panic("OOM");
 
     const exe = b.addExecutable(.{
         .name = "zest",
@@ -127,9 +101,70 @@ pub fn build(b: *std.Build) void {
         }),
     }));
 
+    // Differential fuzz targets (test/fuzz/): regression inputs + a short smoke run in
+    // `zig build test`; the zest-fuzz driver via `zig build fuzz`: ReleaseSafe (safety checks on) unless
+    // -Dfuzz-optimize=Debug (full stack traces for a crash repro).
+    const fuzz_opt = b.option(std.builtin.OptimizeMode, "fuzz-optimize", "Optimize mode of zest-fuzz (default ReleaseSafe)") orelse .safe;
+    const fuzz_regress = b.addRunArtifact(b.addTest(.{ .root_module = fuzzModule(b, target, optimize, zest, "test/fuzz/regress.zig") }));
+    const safe_zest = zestModule(b, target, fuzz_opt, setup);
+    const fuzz_exe = b.addExecutable(.{
+        .name = "zest-fuzz",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/fuzz.zig"),
+            .target = target,
+            .optimize = fuzz_opt,
+            .imports = &.{.{ .name = "fuzz_targets", .module = fuzzModule(b, target, fuzz_opt, safe_zest, "test/fuzz/targets.zig") }},
+        }),
+    });
+    b.step("fuzz", "Build zig-out/bin/zest-fuzz (ReleaseSafe differential fuzzer)").dependOn(&b.addInstallArtifact(fuzz_exe, .{}).step);
+
     const test_step = b.step("test", "Run unit + conformance tests");
     test_step.dependOn(&unit.step);
     test_step.dependOn(&conf.step);
+    test_step.dependOn(&fuzz_regress.step);
+}
+
+/// The zest library: Zig sources + vendored C crypto and LMDB, for one optimize mode.
+fn zestModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, setup: *std.Build.Module) *std.Build.Module {
+    const zest = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
+    // --- vendored C crypto: one blst (v0.3.17) shared by BLS precompiles and c-kzg ---
+    const blst = b.dependency("blst", .{});
+    const c_flags: []const []const u8 = &.{ "-O2", "-fno-builtin", "-D__BLST_PORTABLE__" };
+    zest.addCSourceFiles(.{ .root = blst.path("."), .files = &.{ "src/server.c", "build/assembly.S" }, .flags = c_flags });
+    zest.addIncludePath(b.path("vendor/blst-include"));
+    zest.addIncludePath(b.path("vendor/c-kzg-4844/src"));
+    zest.addCSourceFiles(.{ .files = &.{"vendor/c-kzg-4844/src/ckzg.c"}, .flags = c_flags });
+    zest.addCSourceFiles(.{ .files = &.{"src/c/kzg_shim.c"}, .flags = c_flags });
+    // --- libsecp256k1 v0.6.0 (ecrecover); portable C, no AVX-512 (downclocks this host's Xeon) ---
+    zest.addCSourceFiles(.{
+        .root = b.path("vendor/libsecp256k1/src"),
+        .files = &.{ "secp256k1.c", "precomputed_ecmult.c", "precomputed_ecmult_gen.c" },
+        .flags = &.{ "-O2", "-DENABLE_MODULE_RECOVERY=1", "-mno-avx512f", "-fno-sanitize=undefined" },
+    });
+    // --- LMDB 0.9.33 (state store) ---
+    const lmdb = b.dependency("lmdb", .{});
+    zest.addCSourceFiles(.{
+        .root = lmdb.path("libraries/liblmdb"),
+        .files = &.{ "mdb.c", "midl.c" },
+        .flags = &.{ "-O2", "-fno-sanitize=undefined", "-w" },
+    });
+    zest.addImport("trusted_setup", setup);
+    return zest;
+}
+
+fn fuzzModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, zest: *std.Build.Module, root: []const u8) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path(root),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zest", .module = zest }},
+    });
 }
 
 /// Convert c-kzg's trusted_setup.txt into embedded binary blobs at build time.
