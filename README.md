@@ -3,15 +3,18 @@
 A combined Ethereum **execution + consensus** client in **Zig**: one process, one binary, one
 data directory. Priorities, in order: correctness, block-processing latency, disk footprint.
 
-> Status: **milestones 1–3 done (of 8)** — zest decodes, validates and executes real blocks. EEST v5.4.0:
+> Status: **milestones 1–4 done (of 8)** — zest decodes, validates and executes real blocks, with state on disk.
+> EEST v5.4.0:
 >
 > | suite | Osaka (mainnet) | Prague |
 > |---|---|---|
 > | state tests | 19,517 / 19,517 | 18,869 / 18,869 |
-> | blockchain tests | 21,558 / 21,558 | 20,859 / 20,859 |
+> | blockchain tests | 21,667 / 21,667 | 20,859 / 20,859 |
 >
-> 0 failures. Only fork-*transition* blockchain tests (e.g. `PragueToOsakaAtTime15k`) are skipped and
-> reported as unsupported. Not a networked node yet (no p2p, no persistence).
+> 0 failures. Osaka includes the fork-transition tests `PragueToOsakaAtTime15k` and the blob-parameter-only
+> transitions `OsakaToBPO1` … `BPO3ToBPO4` (fork picked per block by timestamp). Only transitions from forks
+> zest does not implement (98 `CancunToPragueAtTime15k` cases) are reported as unsupported. Not a networked
+> node yet (no p2p).
 
 ## Why Zig / why combined
 

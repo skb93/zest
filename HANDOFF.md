@@ -30,7 +30,10 @@ zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --verify-root .  # exer
 Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (state + blockchain tests only).
 
 ## Known gaps / next steps (in order)
-1. **Fork transitions** (`*ToOsakaAtTime15k`): pick `Fork` per block by timestamp — runner reports them unsupported.
+1. ✅ **Fork transitions** (11-07): the runner picks the fork per block by timestamp (`Network` in
+   `tools/blocktest.zig`); Prague→Osaka and BPO1–4 (Osaka rules + own blob schedule) pass. A transition runs under
+   `--fork` of the fork it ends in. Mutation check: switch at 15,001 instead of 15,000 → 33 Osaka failures.
+   Production code still takes one `Config`; M5 needs the same per-block choice from a chain spec.
 2. **Side chains / reorgs**: the block runner requires each block to extend the head.
 3. **Milestone 5: import from the local reth** over RPC (read-only!), using `State.attach(db)`.
    Needs: a head/genesis bootstrap (no snap yet → start from a small chain or a state export),

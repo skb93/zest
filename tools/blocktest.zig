@@ -12,8 +12,11 @@
 //! block must be rejected iff the fixture says `expectException`. A valid
 //! block must reproduce every header commitment (state/tx/receipt/withdrawal
 //! roots, bloom, gas, blob gas, requests hash). Finally the chain head must
-//! equal `lastblockhash`. Transition networks (e.g. CancunToPragueAtTime15k)
-//! are counted as unsupported.
+//! equal `lastblockhash`. Transition networks `<A>To<B>AtTime15k` pick the
+//! fork per block (B from timestamp 15,000) and run under `--fork` B; they are
+//! supported when both sides are Prague, Osaka or a blob-parameter-only fork
+//! (BPO1.., EIP-7892: Osaka rules + their own blob schedule). Others (e.g.
+//! CancunToPragueAtTime15k) are counted as unsupported.
 
 const std = @import("std");
 const zest = @import("zest");
@@ -172,6 +175,30 @@ fn hexHash(s: []const u8) !P.Hash {
     return a;
 }
 
+/// `<A>To<B>AtTime15k` or a single fork name.
+const Network = struct {
+    from: []const u8,
+    to: ?[]const u8 = null,
+
+    const switch_time: u64 = 15_000;
+    const suffix = "AtTime15k";
+
+    fn parse(s: []const u8) Network {
+        if (std.mem.endsWith(u8, s, suffix)) {
+            if (std.mem.indexOf(u8, s, "To")) |i| return .{ .from = s[0..i], .to = s[i + 2 .. s.len - suffix.len] };
+        }
+        return .{ .from = s };
+    }
+};
+
+/// Execution rules for a fork name; BPO forks only change the blob schedule.
+fn forkOf(name: []const u8) ?zest.evm.interpreter.Fork {
+    if (std.mem.eql(u8, name, "Prague")) return .prague;
+    if (std.mem.eql(u8, name, "Osaka")) return .osaka;
+    if (name.len == 4 and std.mem.startsWith(u8, name, "BPO") and std.ascii.isDigit(name[3])) return .osaka;
+    return null;
+}
+
 fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     const gpa = std.heap.smp_allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -185,13 +212,17 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     while (it.next()) |kv| {
         const t = kv.value_ptr.object;
         const network = t.get("network").?.string;
-        if (!std.mem.eql(u8, network, ctx.fork)) {
-            if (std.mem.indexOf(u8, network, ctx.fork) != null) stats.unsupported += 1; // transition networks
+        const net = Network.parse(network);
+        const from_f = forkOf(net.from);
+        const to_f = forkOf(net.to orelse net.from);
+        if (from_f == null or to_f == null) {
+            if (std.mem.indexOf(u8, network, ctx.fork) != null) stats.unsupported += 1;
             continue;
         }
+        if (to_f.? != ctx.fork_id) continue; // a transition runs under the fork it ends in
         var case_arena = std.heap.ArenaAllocator.init(gpa);
         defer case_arena.deinit();
-        if (try runCase(ctx, case_arena.allocator(), t)) |reason| {
+        if (try runCase(ctx, case_arena.allocator(), t, net)) |reason| {
             stats.fail += 1;
             if (ctx.verbose or ctx.printed.fetchAdd(1, .monotonic) < 40)
                 std.debug.print("FAIL {s}\n     {s}\n     {s}\n", .{ path, kv.key_ptr.*, reason });
@@ -200,12 +231,10 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     return stats;
 }
 
-fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap) !?[]const u8 {
-    const gpa = std.heap.smp_allocator;
-    const cfg_j = t.get("config").?.object;
-    const sched = cfg_j.get("blobSchedule").?.object.get(ctx.fork).?.object;
-    const cfg: blk.Config = .{
-        .fork = ctx.fork_id,
+fn forkConfig(cfg_j: json.ObjectMap, name: []const u8) !blk.Config {
+    const sched = (cfg_j.get("blobSchedule").?.object.get(name) orelse return error.MissingBlobSchedule).object;
+    return .{
+        .fork = forkOf(name).?,
         .chain_id = try hexU256(cfg_j.get("chainid").?.string),
         .blobs = .{
             .target = try hexU64(sched.get("target").?.string),
@@ -213,6 +242,13 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap) !?[]const u8 {
             .update_fraction = try hexU64(sched.get("baseFeeUpdateFraction").?.string),
         },
     };
+}
+
+fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, net: Network) !?[]const u8 {
+    const gpa = std.heap.smp_allocator;
+    const cfg_j = t.get("config").?.object;
+    const cfg_from = try forkConfig(cfg_j, net.from);
+    const cfg_to = if (net.to) |name| try forkConfig(cfg_j, name) else cfg_from;
 
     var st = State.init(gpa);
     defer st.deinit();
@@ -271,18 +307,20 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap) !?[]const u8 {
         const expect_invalid = b.get("expectException") != null;
         const raw = try hexBytes(ar, b.get("rlp").?.string);
 
-        const block = blk.decodeBlock(ar, raw, cfg.chain_id) catch |e| {
+        const block = blk.decodeBlock(ar, raw, cfg_from.chain_id) catch |e| {
             if (expect_invalid) continue;
             return try std.fmt.allocPrint(ar, "block {d}: decode failed: {t}", .{ bi, e });
         };
         if (!std.mem.eql(u8, &block.header.parent_hash, &head.hash) and !expect_invalid)
             return try std.fmt.allocPrint(ar, "block {d}: not a child of the head (side chains unsupported)", .{bi});
-        blk.validateHeader(&cfg, &block.header, &head) catch |e| {
+        // The fork is chosen by the block's own timestamp; its parent may still be on the old fork.
+        const cfg = if (block.header.timestamp >= Network.switch_time) &cfg_to else &cfg_from;
+        blk.validateHeader(cfg, &block.header, &head) catch |e| {
             if (expect_invalid) continue;
             return try std.fmt.allocPrint(ar, "block {d}: header rejected: {t}", .{ bi, e });
         };
 
-        blk.execute(gpa, ar, &cfg, &st, &block, hashes.items, raw.len) catch |e| {
+        blk.execute(gpa, ar, cfg, &st, &block, hashes.items, raw.len) catch |e| {
             if (e == error.StateStore) return "state store failure";
             try st.rollbackBlock();
             if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
