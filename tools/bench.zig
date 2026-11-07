@@ -47,6 +47,8 @@ pub fn main(init: std.process.Init) !void {
         return diskBench(gpa, io, out, args[2], record_min);
     }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "keccak")) return keccakBench(io, out);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "stateroot")) return stateRootBench(gpa, io, out);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "rootab")) return rootAbBench(gpa, io, out);
 
     var res: std.ArrayList(u8) = .empty;
     defer res.deinit(gpa);
@@ -152,6 +154,35 @@ fn keccakBench(io: std.Io, out: *std.Io.Writer) !void {
             try out.flush();
         }
     }
+    // Batch API: ns per message, keccakMany over n independent messages vs n scalar calls.
+    var outs: [64][32]u8 = undefined;
+    var ins: [64][]const u8 = undefined;
+    for ([_]usize{ 32, 64, 110, 136, 300, 532 }) |len| {
+        for ([_]usize{ 2, 3, 4, 16, 64 }) |n| {
+            for (0..n) |k| ins[k] = data[k * 8 ..][0..len];
+            var res: [2]f64 = undefined;
+            inline for (.{ "scalar", "many" }, 0..) |which, wi| {
+                var samples: [7]f64 = undefined;
+                const iters: usize = 100_000_000 / (len + 200) / n / 8;
+                for (&samples) |*sm| {
+                    const t0 = std.Io.Timestamp.now(io, .awake);
+                    for (0..iters) |_| {
+                        if (comptime std.mem.eql(u8, which, "many")) {
+                            zest.keccak.keccakMany(ins[0..n], outs[0..n]);
+                        } else {
+                            for (ins[0..n], outs[0..n]) |in, *o| o.* = zest.keccak.hash(in);
+                        }
+                        data[0..8].* = outs[n - 1][0..8].*; // chain: next round's inputs depend on this one
+                    }
+                    sm.* = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / @as(f64, @floatFromInt(iters * n));
+                }
+                std.sort.pdq(f64, &samples, {}, std.sort.asc(f64));
+                res[wi] = samples[3];
+            }
+            try out.print("keccakMany {d:>4} B x{d:<3} scalar {d:>7.1} ns/msg  many {d:>7.1} ns/msg  ({d:.2}x)\n", .{ len, n, res[0], res[1], res[0] / res[1] });
+            try out.flush();
+        }
+    }
 }
 
 /// Synthetic state: 200k EOAs + one contract with 200k slots. A "block"
@@ -209,6 +240,62 @@ fn stateRootBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void
     try out.print("  block (1k acct, 2k slots):\n", .{});
     try out.print("    incremental               {d:>10.1} ms\n", .{inc_ms});
     try out.print("    from scratch              {d:>10.1} ms\n", .{full2_ms});
+    try out.flush();
+}
+
+/// Same-process A/B of batched (4-way) vs scalar node hashing in the
+/// incremental state root: a mainnet-like block (600 accounts, 1,600 slots
+/// spread over 150 small storage tries + 200 in one big one) on 100k accounts,
+/// 500 contracts x 100 slots and one contract with 100k slots. Blocks
+/// alternate between the two modes; median commitRoot time per mode.
+fn rootAbBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void {
+    const State = zest.evm.State;
+    var st = State.init(gpa);
+    defer st.deinit();
+    var prng = std.Random.DefaultPrng.init(11);
+    const rnd = prng.random();
+    const n_accounts = 100_000;
+    const n_contracts = 500;
+    const addrs = try gpa.alloc(zest.primitives.Address, n_accounts);
+    defer gpa.free(addrs);
+    for (addrs, 0..) |*a, i| {
+        rnd.bytes(a);
+        const acct = try st.getOrCreate(a.*);
+        acct.nonce = rnd.int(u8);
+        acct.balance = rnd.int(u64);
+        if (i < n_contracts) for (0..100) |k| try acct.storage.put(gpa, k, rnd.int(u64) | 1);
+    }
+    const big: zest.primitives.Address = @splat(0xcc);
+    const c = try st.getOrCreate(big);
+    c.nonce = 1;
+    for (0..100_000) |i| try c.storage.put(gpa, i, rnd.int(u64) | 1);
+    st.endTx();
+    try st.enableTracking();
+    _ = try st.commitRoot();
+    try st.finalizeBlock();
+
+    const blocks = 40;
+    var times: [2][blocks / 2]f64 = undefined;
+    for (0..blocks) |b| {
+        const mode = b % 2; // 0 = batched, 1 = scalar
+        for (0..600) |_| try st.addBalance(addrs[rnd.uintLessThan(usize, n_accounts)], 1);
+        for (0..150) |_| {
+            const a = addrs[rnd.uintLessThan(usize, n_contracts)];
+            for (0..10) |_| try st.sstore(a, rnd.uintLessThan(u256, 100), rnd.int(u64) | 1);
+        }
+        for (0..200) |_| try st.sstore(big, rnd.uintLessThan(u256, 100_000), rnd.int(u64) | 1);
+        st.endTx();
+        zest.keccak.force_scalar = mode == 1;
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        _ = try st.commitRoot();
+        times[mode][b / 2] = ms(io, t0);
+        zest.keccak.force_scalar = false;
+        try st.finalizeBlock();
+    }
+    for (&times) |*t| std.sort.pdq(f64, t, {}, std.sort.asc(f64));
+    try out.print("incremental root, mainnet-like block (600 acct, 1.6k slots in 151 tries), {d} blocks per mode:\n", .{blocks / 2});
+    try out.print("  batched (4-way)   median {d:>7.2} ms  (min {d:.2})\n", .{ times[0][blocks / 4], times[0][0] });
+    try out.print("  scalar            median {d:>7.2} ms  (min {d:.2})\n", .{ times[1][blocks / 4], times[1][0] });
     try out.flush();
 }
 

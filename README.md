@@ -145,6 +145,28 @@ Levers left: a multi-lane Keccak over each branch's leaf children, leaf refs in 
 (`ref_min` 1: no leaf re-hashing, ~+30 B/leaf), overlapped commit, more cores (threads default
 to the affinity mask, ≤ 8).
 
+**4-way Keccak for trie hashing (11-07).** `src/keccak_simd.zig` runs four Keccak-f[1600] states
+in `@Vector(4, u64)` (AVX2). It is its own build module compiled for the host CPU *minus every
+AVX-512 feature* (`noAvx512` in build.zig; a `@compileError` guards it): 0 zmm / EVEX instructions
+in the kernel (`objdump -d zest-import`: 593 ymm, no ymm16+, no `vprolq`/`vpternlogq`; the binary's
+other 1,489 zmm uses predate this and come from the native-target build of everything else).
+`keccak.keccakMany` sorts a batch by block count and hashes four at a time (leftover singletons
+scalar). `mpt.Trie` re-hashes dirty nodes level by level (height above the dirty leaves) so
+siblings and cousins share 4-way groups, and `State.syncTries` hashes all changed storage tries in
+one pass (`mpt.Trie.hashRoots`): on mainnet-50, 94.6k full 4-lane groups vs 514 partial ones,
+97.5% of lane-blocks useful. Measured (host shared with other agents; `taskset -c 18`):
+* `zest-bench keccak`: keccakMany 2.4–2.6× per message at ≥ 4 messages (32–532 B), 1.25× at 2,
+  1.8–2.0× at 3 (2.9–3.1× when the host was loaded and the scalar path ran at half speed).
+* `zest-bench rootab` (same process, blocks alternate batched/scalar node hashing; 600 accounts +
+  1.6k slots in 151 storage tries per block): median 22.6 / 24.3 ms vs 27.5 / 29.4 ms (−18%).
+* `zest-bench stateroot` incremental block: 26–40 ms vs 52–53 ms before. The one-off full build
+  (400k dirty leaves) is not faster (1.6–1.9 s vs 1.5–1.7 s): the level order loses the DFS's locality.
+* mainnet-50 import: `instructions:u` per exec+root pass 21.94 G → 18.37 G (−16.3%, exact
+  across runs); `cycles:u` of `--repeat 4` 106.4/121.1/123.9 G (old) vs 105.9/121.1/112.8 G (new),
+  i.e. inside the ±8% run-to-run noise of the loaded host; TOTAL 228–254 vs 245–263 Mgas/s
+  alternated. In the profile the 4-way kernel costs ~2,970 cycles per 4-lane permutation in situ
+  (~1,900 in the microbenchmark), so the end-to-end win is smaller than the instruction drop.
+
 Still open: cyclotomic squaring in the final exponentiation (~470 µs), endomorphism-based G2
 subgroup check (~235 µs/pair). ecrecover: libsecp256k1 is ~3.8× faster than the old pure-Zig path
 (58 vs 220 µs/op in the same loaded-host session, where the README's 134 µs figure measured ~220).

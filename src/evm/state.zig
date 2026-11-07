@@ -793,6 +793,16 @@ pub const State = struct {
                 try gop.value_ptr.put(&k, buf.items);
             }
         }
+        // All changed storage roots in one pass (their nodes share 4-way Keccak
+        // groups); `storageRootFor` below then hits the cache.
+        {
+            var changed: std.ArrayList(*mpt.Trie) = .empty;
+            defer changed.deinit(s.gpa);
+            for (s.block_accounts.keys(), s.block_accounts.values()) |addr, pre| {
+                if (pre.storage_changed) if (s.storage_tries.getPtr(addr)) |t| try changed.append(s.gpa, t);
+            }
+            try mpt.Trie.hashRoots(changed.items);
+        }
         for (s.block_accounts.keys(), s.block_accounts.values()) |addr, pre| {
             const key = P.keccak(&addr);
             if (s.accounts.getPtr(addr)) |a| {

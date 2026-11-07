@@ -37,6 +37,13 @@ pub fn build(b: *std.Build) void {
         .flags = &.{ "-O2", "-fno-sanitize=undefined", "-w" },
     });
     zest.addImport("trusted_setup", trustedSetupModule(b, "vendor/c-kzg-4844/src/trusted_setup.txt"));
+    // 4-way Keccak (src/keccak_simd.zig) as its own module, compiled without any AVX-512
+    // feature even when the rest targets the native Xeon (licence downclock; see README).
+    zest.addImport("keccak_simd", b.createModule(.{
+        .root_source_file = b.path("src/keccak_simd.zig"),
+        .target = noAvx512(b, target),
+        .optimize = optimize,
+    }));
 
     const exe = b.addExecutable(.{
         .name = "zest",
@@ -162,4 +169,22 @@ fn hexPoints(gpa: std.mem.Allocator, it: anytype, count: usize, comptime size: u
         _ = std.fmt.hexToBytes(out[i * size ..][0..size], hex) catch @panic("bad hex in trusted setup");
     }
     return out;
+}
+
+/// `target` with every AVX-512 feature removed (x86 only; other targets unchanged).
+fn noAvx512(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.ResolvedTarget {
+    if (!target.result.cpu.arch.isX86()) return target;
+    var q = target.query;
+    // The default query's CPU model is serialized to the compiler as "baseline"
+    // once features are subtracted (SSE2 only: the kernel was then no faster than scalar).
+    if (q.cpu_arch == null and q.cpu_model == .determined_by_arch_os) q.cpu_model = .native;
+    const F = std.Target.x86.Feature;
+    // All of them explicitly: a feature left enabled (e.g. avx512vl) would re-enable avx512f.
+    for ([_]F{
+        .avx512f,         .avx512bw,   .avx512cd,     .avx512dq,    .avx512vl,
+        .avx512vnni,      .avx512bf16, .avx512bitalg, .avx512er,    .avx512fp16,
+        .avx512ifma,      .avx512pf,   .avx512vbmi,   .avx512vbmi2, .avx512vp2intersect,
+        .avx512vpopcntdq, .amx_avx512, .avx10_1,      .avx10_2,
+    }) |f| q.cpu_features_sub.addFeature(@backingInt(f));
+    return b.resolveTargetQuery(q);
 }

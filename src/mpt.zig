@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 const rlp = @import("rlp.zig");
 const trie = @import("trie.zig");
 const NodeRef = trie.NodeRef;
+const keccak = @import("keccak.zig");
 
 pub const Hash = [32]u8;
 const key_nibbles = 64;
@@ -98,6 +99,12 @@ const first_chunk = 4096;
 const max_chunk = 1 << 20;
 /// Largest encoding refOf builds on the stack: a full branch is 3 + 16·33 + 1 bytes.
 const stack_enc = 544;
+/// Nodes encoded per `keccakMany` call in `hashDirty`.
+const hash_batch = 32;
+/// Upper bound on a node's height above its dirty descendants: 64 branch levels
+/// plus an extension above each, plus the leaf.
+const max_height = 2 * key_nibbles + 2;
+const Pending = struct { n: *Node, t: *Trie, h: u8 };
 
 /// Read-only proof walk: the value at `key` under `root`, null if the nodes
 /// prove it absent, `error.MissingTrieNode` if the path leaves the known nodes.
@@ -192,6 +199,9 @@ pub const Trie = struct {
     end: usize = 0,
     next_chunk: usize = first_chunk,
     free_full: ?*FreeSlot = null,
+    // `hashDirty` scratch: dirty nodes with their heights, then sorted by height.
+    pend: std.ArrayList(Pending) = .empty,
+    order: std.ArrayList(Pending) = .empty,
 
     pub fn init(gpa: Allocator) Trie {
         return .{ .gpa = gpa };
@@ -213,6 +223,8 @@ pub const Trie = struct {
             t.gpa.free(words[0..ch.words]);
         }
         t.scratch.deinit(t.gpa);
+        t.pend.deinit(t.gpa);
+        t.order.deinit(t.gpa);
         t.* = undefined;
     }
 
@@ -670,20 +682,96 @@ pub const Trie = struct {
 
     fn refOf(t: *Trie, n: *Node) Allocator.Error!NodeRef {
         if (!n.dirty) return n.cached;
+        t.pend.clearRetainingCapacity();
+        try t.hashPending(try t.collect(t, n));
+        return n.cached;
+    }
+
+    /// Bring the roots of all `tries` up to date in one pass, so the dirty
+    /// nodes of many small tries (a block's storage tries) share 4-way hash
+    /// groups. Afterwards `rootHash` of each is a cache hit.
+    pub fn hashRoots(tries: []const *Trie) Allocator.Error!void {
+        if (tries.len == 0) return;
+        const d = tries[0]; // owns the pass's scratch lists
+        d.pend.clearRetainingCapacity();
+        var max_h: u8 = 0;
+        for (tries) |t| if (t.root) |r| if (r.dirty) {
+            max_h = @max(max_h, try d.collect(t, r));
+        };
+        try d.hashPending(max_h);
+    }
+
+    /// Re-hash the dirty nodes in `pend`, level by level: a node's height is
+    /// 1 + the largest height of its dirty children (dirty leaves and nodes
+    /// with only clean children are 0), so all nodes of one height are
+    /// independent and go through `keccak.keccakMany` together (4-way SIMD).
+    fn hashPending(d: *Trie, max_h: u8) Allocator.Error!void {
+        // Counting sort by height.
+        var start: [max_height + 2]u32 = @splat(0);
+        for (d.pend.items) |p| start[p.h + 1] += 1;
+        for (1..@as(usize, max_h) + 2) |h| start[h] += start[h - 1];
+        try d.order.resize(d.gpa, d.pend.items.len);
+        const order = d.order.items;
+        for (d.pend.items) |p| {
+            order[start[p.h]] = p;
+            start[p.h] += 1;
+        }
+        // `start[h]` is now the end of height h.
+        var i: usize = 0;
+        for (0..@as(usize, max_h) + 1) |h| {
+            const end = start[h];
+            while (i < end) {
+                const m = @min(end - i, hash_batch);
+                try hashLevel(order[i..][0..m]);
+                i += m;
+            }
+        }
+    }
+
+    /// Appends the dirty subtree under `n` (dirty, in trie `t`) to `d.pend`; returns `n`'s height.
+    fn collect(d: *Trie, t: *Trie, n: *Node) Allocator.Error!u8 {
         const f = Full.of(n);
-        // Children first (their refs go into this node's encoding).
+        var h: u8 = 0;
         switch (n.kind) {
             .leaf => {},
-            .ext => _ = try t.refOf(f.body.ext),
-            .branch => for (f.body.branch) |c| if (c) |x| {
-                _ = try t.refOf(x);
+            .ext => if (f.body.ext.dirty) {
+                h = try d.collect(t, f.body.ext) + 1;
+            },
+            .branch => for (f.body.branch) |c| if (c) |x| if (x.dirty) {
+                h = @max(h, try d.collect(t, x) + 1);
             },
             .hashed => unreachable, // never dirty
         }
-        var buf: [stack_enc]u8 = undefined;
-        n.cached = NodeRef.of(try t.encode(f, &buf));
-        n.dirty = false;
-        return n.cached;
+        try d.pend.append(d.gpa, .{ .n = n, .t = t, .h = h });
+        return h;
+    }
+
+    /// Encode and hash independent dirty nodes whose children are all clean.
+    fn hashLevel(nodes: []const Pending) Allocator.Error!void {
+        var bufs: [hash_batch][stack_enc]u8 = undefined;
+        var ins: [hash_batch][]const u8 = undefined;
+        var which: [hash_batch]*Node = undefined;
+        var outs: [hash_batch]Hash = undefined;
+        var m: usize = 0;
+        for (nodes, 0..) |p, k| {
+            const n = p.n;
+            const enc = try p.t.encode(Full.of(n), &bufs[k]);
+            // Embedded refs need no hash; an oversized leaf lives in its trie's
+            // `scratch` (reused by the next encode), so hash it right away.
+            if (enc.len < 32 or enc.ptr != @as([*]const u8, &bufs[k])) {
+                n.cached = NodeRef.of(enc);
+                n.dirty = false;
+                continue;
+            }
+            ins[m] = enc;
+            which[m] = n;
+            m += 1;
+        }
+        keccak.keccakMany(ins[0..m], outs[0..m]);
+        for (which[0..m], outs[0..m]) |n, h| {
+            n.cached = .{ .len = 32, .is_hash = true, .buf = h };
+            n.dirty = false;
+        }
     }
 
     /// RLP of `f`; children must be clean. Uses `buf` when it fits, else `scratch`.
@@ -1116,6 +1204,49 @@ test "mpt: values longer than the inline capacity" {
             for (&entries, 0..) |*e, j| e.* = .{ .key = &keys[j], .value = vals[j][0..lens[j]] };
             try testing.expectEqual(try trie.root(gpa, &entries), try t.rootHash());
         }
+    }
+}
+
+test "mpt: wide batched re-hash (many changes per root, embedded/hashed/oversized nodes mixed)" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x62617463);
+    const rnd = prng.random();
+    var t = Trie.init(gpa);
+    defer t.deinit();
+    const n_keys = 600;
+    const keys = try gpa.alloc(Hash, n_keys);
+    defer gpa.free(keys);
+    const vals = try gpa.alloc([1200]u8, n_keys);
+    defer gpa.free(vals);
+    var lens: [n_keys]usize = @splat(0);
+    for (keys, 0..) |*k, i| {
+        rnd.bytes(k);
+        if (i % 4 == 0) k[0..2].* = .{ 0xab, 0xcd }; // shared prefixes: extensions + deep branches
+    }
+    for (0..40) |_| {
+        // Between roots: up to 300 changes, values from 1 byte (embedded leaves)
+        // to 1200 bytes (encodings beyond the stack buffer).
+        for (0..rnd.uintAtMost(usize, 300)) |_| {
+            const i = rnd.uintLessThan(usize, n_keys);
+            if (rnd.uintLessThan(u8, 5) == 0) {
+                try t.delete(&keys[i]);
+                lens[i] = 0;
+            } else {
+                const len: usize = switch (rnd.uintLessThan(u8, 4)) {
+                    0 => 1,
+                    1 => 1 + rnd.uintLessThan(usize, 30),
+                    2 => 30 + rnd.uintLessThan(usize, 110),
+                    else => 1 + rnd.uintLessThan(usize, 1200),
+                };
+                rnd.bytes(vals[i][0..len]);
+                try t.put(&keys[i], vals[i][0..len]);
+                lens[i] = len;
+            }
+        }
+        var entries: std.ArrayList(trie.Entry) = .empty;
+        defer entries.deinit(gpa);
+        for (keys, 0..) |*k, j| if (lens[j] != 0) try entries.append(gpa, .{ .key = k, .value = vals[j][0..lens[j]] });
+        try testing.expectEqual(try trie.root(gpa, entries.items), try t.rootHash());
     }
 }
 

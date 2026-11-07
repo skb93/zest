@@ -101,6 +101,85 @@ pub fn hash(data: []const u8) Hash {
 }
 
 // ---------------------------------------------------------------------------
+// Batch hashing: four independent messages per 4-way permutation (AVX2).
+
+const simd = @import("keccak_simd");
+
+/// Inputs per sorting window of `keccakMany` (stack-sized bookkeeping).
+const window = 64;
+/// Benchmark switch (`zest-bench rootab`): hash every batch with the scalar
+/// hasher, for same-process A/B runs. The results are identical either way.
+pub var force_scalar = false;
+/// Groups with fewer real messages than this go to the scalar hasher.
+pub const min_simd_group = 2;
+
+/// Padded block count of a message.
+inline fn blocksOf(len: usize) usize {
+    return len / rate + 1;
+}
+
+/// `outputs[i] = hash(inputs[i])` for independent messages of any length.
+/// Messages are grouped four at a time, sorted by block count within windows
+/// of 64 so the lanes of one 4-way permutation finish together; a lane that
+/// finishes early just rides along. Leftover singletons are hashed scalar.
+pub fn keccakMany(inputs: []const []const u8, outputs: []Hash) void {
+    std.debug.assert(inputs.len == outputs.len);
+    if (force_scalar) {
+        for (inputs, outputs) |in, *out| out.* = hash(in);
+        return;
+    }
+    var done: usize = 0;
+    while (done < inputs.len) {
+        const n = @min(inputs.len - done, window);
+        manyWindow(inputs[done..][0..n], outputs[done..][0..n]);
+        done += n;
+    }
+}
+
+fn manyWindow(inputs: []const []const u8, outputs: []Hash) void {
+    const n = inputs.len;
+    if (n < min_simd_group or !simd.enabled) {
+        for (inputs, outputs) |in, *out| out.* = hash(in);
+        return;
+    }
+    // Counting sort of the indices by block count (≥ 8 blocks share a bucket).
+    const buckets = 8;
+    var count: [buckets + 1]u8 = @splat(0);
+    for (inputs) |in| count[@min(blocksOf(in.len), buckets)] += 1;
+    var start: [buckets + 1]u8 = undefined;
+    var acc: u8 = 0;
+    for (0..buckets + 1) |b| {
+        start[b] = acc;
+        acc += count[b];
+    }
+    var order: [window]u8 = undefined;
+    for (inputs, 0..) |in, i| {
+        const b = @min(blocksOf(in.len), buckets);
+        order[start[b]] = @intCast(i);
+        start[b] += 1;
+    }
+    var i: usize = 0;
+    while (i < n) {
+        const m = @min(4, n - i);
+        if (m < min_simd_group) {
+            for (order[i..n]) |k| outputs[k] = hash(inputs[k]);
+            return;
+        }
+        var msgs: [4][]const u8 = @splat("");
+        var outs: [4]*Hash = undefined;
+        var discard: [4]Hash = undefined;
+        for (0..4) |j| {
+            if (j < m) {
+                msgs[j] = inputs[order[i + j]];
+                outs[j] = &outputs[order[i + j]];
+            } else outs[j] = &discard[j];
+        }
+        simd.hash4(&msgs, &outs);
+        i += m;
+    }
+}
+
+// ---------------------------------------------------------------------------
 
 const testing = std.testing;
 const StdKeccak = std.crypto.hash.sha3.Keccak256;
@@ -152,5 +231,81 @@ test "permute matches std KeccakF(1600)" {
         ref.permute();
         permute(&s);
         try testing.expectEqual(ref.st, s);
+    }
+}
+
+test "4-way permute matches std KeccakF(1600) per lane" {
+    var prng = std.Random.DefaultPrng.init(0x34776179);
+    const rnd = prng.random();
+    for (0..100) |_| {
+        var lanes: [25][4]u64 = undefined;
+        var ref: [4]std.crypto.core.keccak.KeccakF(1600) = undefined;
+        for (0..25) |i| {
+            for (0..4) |j| {
+                const w = rnd.int(u64);
+                lanes[i][j] = w;
+                ref[j].st[i] = w;
+            }
+        }
+        var s: simd.State = undefined;
+        for (&s, lanes) |*v, l| v.* = l;
+        simd.permute(&s);
+        for (&lanes, s) |*l, v| l.* = v;
+        for (0..4) |j| {
+            ref[j].permute();
+            for (0..25) |i| try testing.expectEqual(ref[j].st[i], lanes[i][j]);
+        }
+    }
+}
+
+/// Batch result must equal both the scalar hasher and std, message by message.
+fn checkBatch(inputs: []const []const u8) !void {
+    var outs: [200]Hash = undefined;
+    keccakMany(inputs, outs[0..inputs.len]);
+    for (inputs, outs[0..inputs.len]) |in, o| {
+        try testing.expectEqual(stdHash(in), o);
+        try testing.expectEqual(hash(in), o);
+    }
+}
+
+test "keccakMany matches scalar and std: every batch size, mixed lengths 0..2000, unaligned" {
+    var prng = std.Random.DefaultPrng.init(0x6d616e79);
+    const rnd = prng.random();
+    const pool = try testing.allocator.alloc(u8, 2100 * 8);
+    defer testing.allocator.free(pool);
+    rnd.bytes(pool);
+    const boundaries = [_]usize{ 0, 1, 31, 32, 33, 135, 136, 137, 271, 272, 273, 407, 408, 409, 543, 544, 545, 1087, 1088, 1089, 2000 };
+    var inputs: [200][]const u8 = undefined;
+    // Batch sizes 1..140 (crosses the 64-message window twice; every 4-group remainder).
+    for (1..141) |n| {
+        for (0..3) |round_| {
+            for (inputs[0..n], 0..) |*in, k| {
+                const len = switch (round_) {
+                    0 => rnd.uintAtMost(usize, 2000), // mixed lengths
+                    1 => boundaries[rnd.uintLessThan(usize, boundaries.len)],
+                    else => rnd.uintAtMost(usize, 140), // single-block heavy (trie nodes)
+                };
+                const off = rnd.uintAtMost(usize, 7) + (k % 8) * 2100; // unaligned starts
+                in.* = pool[off..][0..len];
+            }
+            try checkBatch(inputs[0..n]);
+        }
+    }
+    // Every length 0..2000 at least once, four equal-length lanes and four consecutive lengths.
+    for (0..2001) |len| {
+        for (0..4) |j| inputs[j] = pool[j * 2100 + (len & 7) ..][0..len];
+        try checkBatch(inputs[0..4]);
+        for (0..4) |j| inputs[j] = pool[j * 2100 + 1 ..][0..@min(len + j, 2000)];
+        try checkBatch(inputs[0..4]);
+    }
+    // Rate boundaries with special byte patterns in every lane position.
+    var fills: [4][600]u8 = undefined;
+    for ([_]u8{ 0x00, 0xff, 0x01, 0x80 }, 0..) |fill, j| @memset(&fills[j], fill);
+    for (boundaries) |len| {
+        if (len > 600) continue;
+        for (0..4) |rot| {
+            for (0..4) |j| inputs[j] = fills[(j + rot) % 4][0..len];
+            try checkBatch(inputs[0..4]);
+        }
     }
 }
