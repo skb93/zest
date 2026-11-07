@@ -11,7 +11,7 @@ State as of 2026-11-07 (commit after this file lands). Read `README.md` first.
 | `src/chain/` | tx decoding + sender recovery (`tx.zig`), header/body decode, validation, block execution (`block.zig`) |
 | `src/db/` | LMDB binding (`lmdb.zig`), stream trie builder with opaque subtrees (`builder.zig`), disk state store (`statedb.zig`) |
 | `tools/` | `zest-statetest`, `zest-blocktest`, `zest-bench` |
-| `vendor/` | c-kzg-4844 v2.1.8 sources + blst v0.3.17 headers (see VENDORED.md in each) |
+| `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
 ```sh
@@ -39,7 +39,9 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (s
    `sudo python3 -I tools/fetch-witness.py <dir> <first> <count>` → `zest-import <dir>`. reth's HTTP
    RPC has no `debug` namespace; its IPC socket (`/proc/<pid>/root/tmp/reth.ipc`, host-only) serves
    `debug_executionWitness` + `debug_getRawBlock` + `eth_config` with no config change. Witness keys
-   = addresses (20 B) + slots (32 B); slots are matched to accounts by proof walks (`mpt.lookup`).
+   = addresses (20 B) + slots (32 B); slots are matched to accounts by one guided walk per storage trie over all slot keys (sorted by
+   hashed key; `SlotWalk` in `tools/import.zig`); `--check-preload` re-checks it against per-pair `mpt.lookup`.
+   The witness JSON is parsed by a fixed-shape reader that hex-decodes in place; `--verbose` prints a PHASES line.
    Lessons: witnesses omit bytecode that execution never loads (keep the code hash, empty body);
    a touched-but-never-existing account (SYSTEM_ADDRESS after system calls) must not be deleted
    from the trie (no-op, and the witness has no absence proof for it).
@@ -50,7 +52,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (s
 4. **Disk-store speed** (~180 ms/block on the synthetic bench vs 44 ms in RAM; breakdown in README):
    parallel storage-root computation, multi-lane Keccak, record size, overlapped commit.
 5. **Engine API payload import** (`blockchain_tests_engine` fixtures) as the CL-facing path.
-6. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254, faster ecrecover.
+6. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
 
 ## Runner invariants (don't weaken)
 * Every block test ends with: head == `lastblockhash` AND from-scratch root of the final state == head

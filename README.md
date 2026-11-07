@@ -36,7 +36,7 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 | Beacon side | Finalized state + recent blocks only; blobs pruned at the 4096-epoch retention boundary |
 | Sync | Checkpoint sync (CL) + snap-style state download (EL) — never full replay from genesis |
 | Execution | Interpreter with per-fork comptime jump tables, stack on a fixed array, gas checked per basic block |
-| Crypto | blst v0.3.17 (hash-pinned Zig package) for BLS12-381; c-kzg-4844 v2.1.8 (vendored, see `vendor/`) for KZG; secp256k1, BN254, RIPEMD-160, BLAKE2f in Zig; Keccak from Zig std (to benchmark vs XKCP) |
+| Crypto | blst v0.3.17 (hash-pinned Zig package) for BLS12-381; c-kzg-4844 v2.1.8 (vendored, see `vendor/`) for KZG; libsecp256k1 v0.6.0 (vendored) for ecrecover, pure-Zig secp256k1 kept as its test oracle; BN254, RIPEMD-160, BLAKE2f in Zig; Keccak from Zig std (to benchmark vs XKCP) |
 
 ## Roadmap
 
@@ -95,7 +95,8 @@ leaf siblings are re-hashed, as in reth), branch-record rewrites (~2 MB/block), 
 Levers: parallel storage roots, a multi-lane Keccak, smaller records, overlapped commit.
 
 Still open: cyclotomic squaring in the final exponentiation (~470 µs), endomorphism-based G2
-subgroup check (~235 µs/pair), libsecp256k1-class ecrecover (134 µs today).
+subgroup check (~235 µs/pair). ecrecover: libsecp256k1 is ~3.8× faster than the old pure-Zig path
+(58 vs 220 µs/op in the same loaded-host session, where the README's 134 µs figure measured ~220).
 
 ## Build / test
 

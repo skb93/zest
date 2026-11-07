@@ -23,6 +23,12 @@ pub fn build(b: *std.Build) void {
     zest.addIncludePath(b.path("vendor/c-kzg-4844/src"));
     zest.addCSourceFiles(.{ .files = &.{"vendor/c-kzg-4844/src/ckzg.c"}, .flags = c_flags });
     zest.addCSourceFiles(.{ .files = &.{"src/c/kzg_shim.c"}, .flags = c_flags });
+    // --- libsecp256k1 v0.6.0 (ecrecover); portable C, no AVX-512 (downclocks this host's Xeon) ---
+    zest.addCSourceFiles(.{
+        .root = b.path("vendor/libsecp256k1/src"),
+        .files = &.{ "secp256k1.c", "precomputed_ecmult.c", "precomputed_ecmult_gen.c" },
+        .flags = &.{ "-O2", "-DENABLE_MODULE_RECOVERY=1", "-mno-avx512f", "-fno-sanitize=undefined" },
+    });
     // --- LMDB 0.9.33 (state store) ---
     const lmdb = b.dependency("lmdb", .{});
     zest.addCSourceFiles(.{

@@ -72,11 +72,19 @@ pub const Iterator = struct {
         return r.item;
     }
 
+    /// Skip the next child (same header validation as `next`); false at the end.
+    pub inline fn skip(self: *Iterator) Error!bool {
+        if (self.rest.len == 0) return false;
+        const h = try header(self.rest);
+        self.rest = self.rest[h.hdr + h.len ..];
+        return true;
+    }
+
     /// Count remaining children (validates headers only, not nested payloads).
     pub fn count(self: Iterator) Error!usize {
         var it = self;
         var n: usize = 0;
-        while (try it.next()) |_| n += 1;
+        while (try it.skip()) n += 1;
         return n;
     }
 };
@@ -86,41 +94,44 @@ pub const Prefix = struct { item: Item, rest: []const u8 };
 /// Decode the first item in `buf`, returning it and the unconsumed remainder.
 /// Validates the header of this item only; nested list contents are not visited.
 pub fn decodePrefix(buf: []const u8) Error!Prefix {
+    const h = try header(buf);
+    const end = h.hdr + h.len;
+    return .{
+        .item = .{
+            .kind = if (buf[0] >= 0xc0) .list else .bytes,
+            // A single byte below 0x80 is its own payload (hdr = 0).
+            .payload = buf[h.hdr..end],
+            .raw = buf[0..end],
+        },
+        .rest = buf[end..],
+    };
+}
+
+/// Header size and payload length of the item starting `buf`; `hdr` is 0 for a
+/// single byte below 0x80 (the byte is its own payload). Rejects truncation and
+/// every non-canonical header.
+const Header = struct { hdr: usize, len: usize };
+
+inline fn header(buf: []const u8) Error!Header {
     if (buf.len == 0) return error.Truncated;
     const b0 = buf[0];
-    var kind: Kind = .bytes;
-    var hdr: usize = 1;
-    var len: usize = 0;
-
-    switch (b0) {
-        0x00...0x7f => {
-            const raw = buf[0..1];
-            return .{ .item = .{ .kind = .bytes, .payload = raw, .raw = raw }, .rest = buf[1..] };
-        },
-        0x80...0xb7 => len = b0 - 0x80,
-        0xb8...0xbf => {
-            hdr += b0 - 0xb7;
-            len = try readLength(buf, b0 - 0xb7);
-        },
-        0xc0...0xf7 => {
-            kind = .list;
-            len = b0 - 0xc0;
-        },
-        0xf8...0xff => {
-            kind = .list;
-            hdr += b0 - 0xf7;
-            len = try readLength(buf, b0 - 0xf7);
-        },
+    if (b0 < 0x80) return .{ .hdr = 0, .len = 1 };
+    if (b0 < 0xb8) { // short string
+        const len: usize = b0 - 0x80;
+        if (buf.len - 1 < len) return error.Truncated;
+        // A single byte below 0x80 must be encoded as itself.
+        if (len == 1 and buf[1] < 0x80) return error.NonCanonical;
+        return .{ .hdr = 1, .len = len };
     }
-
-    if (buf.len - hdr < len) return error.Truncated;
-    const payload = buf[hdr..][0..len];
-    // A single byte below 0x80 must be encoded as itself.
-    if (kind == .bytes and hdr == 1 and len == 1 and payload[0] < 0x80) return error.NonCanonical;
-    return .{
-        .item = .{ .kind = kind, .payload = payload, .raw = buf[0 .. hdr + len] },
-        .rest = buf[hdr + len ..],
-    };
+    if (b0 >= 0xc0 and b0 < 0xf8) { // short list
+        const len: usize = b0 - 0xc0;
+        if (buf.len - 1 < len) return error.Truncated;
+        return .{ .hdr = 1, .len = len };
+    }
+    const lenlen: usize = if (b0 < 0xc0) b0 - 0xb7 else b0 - 0xf7;
+    const len = try readLength(buf, lenlen);
+    if (buf.len - 1 - lenlen < len) return error.Truncated;
+    return .{ .hdr = 1 + lenlen, .len = len };
 }
 
 fn readLength(buf: []const u8, lenlen: usize) Error!usize {
