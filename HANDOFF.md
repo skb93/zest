@@ -124,7 +124,12 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    dir (`snap/gen.py` ctypes + `snap/enc.zig`), not in the repo since libsnappy has no headers here.
    Mutations caught by the unit tests: a flipped header-MAC / header-ct / frame-MAC / frame-ct byte
    (BadMac), a flipped handshake ciphertext byte or the wrong static key (BadHandshake), a changed nonce or
-   auth byte (secrets / MAC init differ).
+   auth byte (secrets / MAC init differ). Code mutations: swapping the nonces in `shared` → the EIP-8
+   secrets test fails; dropping the digest XOR from the frame-MAC seed → **passed every test at first**
+   (geth's golden frame uses a constant fake hash, the in-memory test is symmetric), now caught by a
+   two-frame vector with real keccak MACs produced by `tools/rlpx-testpeer.py`.
+   Loopback interop (`zest-p2p-probe` ↔ `rlpx-testpeer.py`, independent Python code): auth/ack, Hello,
+   eth/69 Status both ways (zest's Snappy copies decoded by the Python decoder), Disconnect, every MAC checked.
    Probe status: zest's own Status claims a genesis-only node (eth/69: blocks 0..0; eth/68: td 2^34) with the
    Frontier fork id `0xfc64ec04`/1150000, which an up-to-date peer accepts as syncing (EIP-2124 rule 2). The
    probe never answers Ping and sends nothing after Status except Disconnect.

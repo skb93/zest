@@ -678,6 +678,32 @@ test "frame codec: go-ethereum TestFrameReadWrite golden frame" {
     try testing.expectEqualSlices(u8, &data, try r.openBody(frame[32..], size));
 }
 
+test "frame codec: two frames with real keccak MACs (vector from tools/rlpx-testpeer.py)" {
+    // aes = keccak(""), mac = keccak("mac"), egress state = keccak.init("egress"). Produced by the
+    // independent Python implementation (rlpx-testpeer.py `Session`, `cryptography` AES); its first
+    // header ciphertext equals go-ethereum's golden frame (same AES key and header). Pins the MAC
+    // seed construction, which the fake-hash golden vector cannot see.
+    const want = hex.bytes(160, "00828ddae471818bb0bfa6b551d1cb42ced4fc52420091dc362284d493a73f25ba628a4ba590cb43f7848f41c4382885" ++
+        "653641827f043369a4d1fee81bafe304348acd09790d44bf3451aa1fa87ad6de7bfb9577651683faaffabf39795269b3" ++
+        "c5a557085e0cb3d3269ef3b7defebf55b9dfd07b7349783b50dfe7f6dcb7854fc1427679f2575ddc6d8750c88a38cefe" ++
+        "1ccabba9e5a7683f12d25f1b173456de");
+    var eg = Keccak256.init(.{});
+    eg.update("egress");
+    var w = KeccakSession.init(keccak(&.{}), keccak(&.{"mac"}), .{ .h = eg }, .{ .h = Keccak256.init(.{}) });
+    const d1 = [_]u8{ 0x08, 0xc4, 0x01, 0x02, 0x03, 0x04 };
+    var d2: [40]u8 = undefined;
+    for (&d2, 0..) |*x, i| x.* = @intCast(i);
+    var out: [160]u8 = undefined;
+    try w.seal(&d1, out[0..64]);
+    try w.seal(&d2, out[64..160]);
+    try testing.expectEqual(want, out);
+    // The receiving side (ingress = the sender's egress init) opens both.
+    var r = KeccakSession.init(keccak(&.{}), keccak(&.{"mac"}), .{ .h = Keccak256.init(.{}) }, .{ .h = eg });
+    var buf = want;
+    try testing.expectEqualSlices(u8, &d1, try r.openBody(buf[32..64], try r.openHeader(buf[0..32])));
+    try testing.expectEqualSlices(u8, &d2, try r.openBody(buf[96..160], try r.openHeader(buf[64..96])));
+}
+
 test "handshake + frames: in-memory initiator/recipient, then MAC mutations fail" {
     const io = testing.io;
     var a = try Handshake.initRandom(io, true, key_a);
