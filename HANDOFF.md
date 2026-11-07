@@ -52,6 +52,8 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    `zest-enginetest` use it (`fixture.caseSpec`), `zest-import` uses `spec.mainnet` per block timestamp and only
    cross-checks `config.json` (`current`/`next`/`last`: time, chain id, blobs, P256VERIFY ⇔ Osaka, fork id).
    When a new fork is scheduled: add it to `mainnet_forks`, and the fork-id test (from reth's `eth_config`).
+   Mutations: fixture switch at 15,001 → 33 Osaka blocktest + 33 enginetest failures (+ unit test); mainnet BPO2
+   +1 s → 2 spec unit tests fail and `zest-import` stops with "config.json `current` … activation time".
 2. ✅ **Side chains / reorgs (in memory)** (11-07): `src/chain/tree.zig` `Tree` — imported blocks by hash, a block
    may extend any known block; `checkout(hash)` moves the working `State` to that block's post-state from the nearest
    ancestor snapshot (`State.clone`; base always, every `snapshot_interval`-th block) or from the current block, by
@@ -60,7 +62,10 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    `lastblockhash` (blocktest: may differ from the import head only if the fixture forked). **EEST v5.4.0 has no side
    branches for Prague/Osaka**: 0 of 63,581 tests (stable 20,957 + develop 42,624 whose network names
    Prague/Osaka/BPO; 68,295 valid + 4,935 invalid blocks, every one a child of the then-head), so the capability is
-   covered by unit tests ("side chain: …": fork at block 1, longer branch wins, reorgs both ways, interval 0/1/2).
+   covered by unit tests ("side chain: …": fork at block 1, longer branch wins, reorgs both ways, interval 0/1/2;
+   blocks sealed on independent linear reference states, balances checked analytically). Mutations: replay that
+   skips re-execution → 2 of 3 fail (the every-block-snapshot case never replays); checkout without the snapshot
+   restore → 3 of 3 fail.
    **Disk mode: not supported** — a committed block cannot be undone; `checkout` of anything but the current block is
    `error.ReorgNeedsChangesets`. Needs per-block changesets (pre-values of every flat account/slot written + the branch
    records rewritten/deleted, keyed by block hash), applied in reverse to unwind to the fork point, then re-execution
