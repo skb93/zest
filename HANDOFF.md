@@ -114,10 +114,16 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    ✅ Lazy, proof-checked witness reads in State (item 3).
    Full review: /home/eth/zest-vectors/review-argon-2026-11-07.md (outside the repo).
 4. **Disk-store speed**: ~52 ms/block on the synthetic bench with 2 threads (was ~130 single-threaded;
-   44 ms in RAM; breakdown in README). Left: multi-lane Keccak for leaf batches, leaf refs in records.
+   44 ms in RAM; breakdown in README). Left: leaf refs in records, batch hashing in the disk builder.
    ✅ Overlapped commit (11-07, opt-in `Options.overlap_sync`): with 30 ms of "execution" between blocks the
    ~19 ms fsync is fully hidden (commit 1.1 ms, wait 0.0 ms); without a gap it only moves into `apply`.
    To use it for real, turn it on where blocks are imported (`zest-import`/the future node), not in tests.
+   ✅ 4-way Keccak exists (11-07, `keccak.keccakMany`, AVX2-only module, see README);
+   the in-memory `mpt.Trie` uses it, `src/db/builder.zig` does not yet: `Builder.node`'s branch loop
+   (`while (i < items.len)`) could encode every single-leaf child group (`items[i..j].len == 1`, no
+   `ref`) into its own buffer and hash them with one `keccakMany` before encoding the branch.
+   Also unbatched: the witness index in `tools/import.zig` (`nodes.putAssumeCapacity(P.keccak(b), b)`
+   over 15–20k independent nodes per block: ~4% of a `--repeat 4` profile, ~11% of a single run).
 5. ✅ **Engine API payload import** (11-07): `src/chain/payload.zig` (`fromJson` → `checkParams` → `toBlock` →
    `newPayload`) + `zest-enginetest`. Osaka 21,686 / Prague 20,878 pass (98 `CancunToPragueAtTime15k` unsupported:
    Cancun not implemented; their first payloads are V3). Order of checks = Engine API: params structure
