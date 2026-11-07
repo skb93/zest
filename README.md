@@ -67,6 +67,27 @@ Mainnet validators **never** point at zest until it has run on Hoodi for an exte
 
 ## Benchmarks
 
+**Mainnet import (stateless, from reth witnesses), 50 consecutive blocks 26,359,721–26,359,770,
+1,517 Mgas**, `taskset -c 42 zest-import --repeat 3`, best of 3 executions per block, original and
+current binaries run alternately (2026-11-07):
+
+| | 84963f4 (M5a) | current | |
+|---|---|---|---|
+| exec + state root | 10.3–10.8 s (140–147 Mgas/s) | 3.4–3.9 s (386–451 Mgas/s) | **2.8×** |
+| whole run (decode, witness load, 3× exec) | 66–69 s | 16–19 s | 3.6–4.2× |
+| peak RSS | 176 MB | 67 MB | |
+
+Where it came from (each measured by its own A/B; instruction counts where wall time was noisy):
+jumpdest analysis cached by code hash, one stack check per op, Knuth-D u256 division (MULMOD/DIV
+had compiled to 256–512-step bit loops) — interpreter −41% instructions; pooled trie nodes with
+40-byte unexpanded nodes (was up to 16 × 264-byte heap nodes per expanded branch); skipping trie
+updates for keys back at their block-start value (+11%); own Keccak (−11–16%); KZG point
+evaluation without loading the full trusted setup (5.8 G → 0.16 G cycles); guided storage-trie
+walk in the witness loader; libsecp256k1 for sender recovery (~4×). Not comparable with reth
+(185–300 Mgas/s on these blocks): zest's state here is preloaded in RAM from the witness, reth
+reads from disk and persists.
+
+
 `zig build -Doptimize=ReleaseFast && taskset -c 6 zig-out/bin/zest-bench` (Xeon Gold 6246, one core,
 median of 7 batches). BN254 history:
 

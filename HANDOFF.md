@@ -49,6 +49,13 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (s
    Needs: a head/genesis bootstrap (no snap yet → start from a small chain or a state export),
    changesets for reorgs (today a committed block cannot be undone), cache eviction smarter than
    "drop everything above `cache_limit`".
+3b. **Speed round (11-07, 5 parallel agents + Gemini 4 Argon review)** — see README Benchmarks:
+   2.8× exec+root on mainnet-50. Open review items to do next (verified, not yet fixed):
+   `Account.isEmpty`/`Evm.create` use `code.len` (witness accounts with omitted code look empty →
+   use `code_hash`); `hasStorage` ignores `storage_root` when `backend == null` (EIP-7610 in witness
+   mode); `rollbackBlock` in witness mode (AccountPre lacks storage_root/fresh); `zest-blocktest
+   --witness` to run all EEST through partial tries; lazy on-miss witness reads in State.
+   Full review: /home/eth/zest-vectors/review-argon-2026-11-07.md (outside the repo).
 4. **Disk-store speed** (~180 ms/block on the synthetic bench vs 44 ms in RAM; breakdown in README):
    parallel storage-root computation, multi-lane Keccak, record size, overlapped commit.
 5. **Engine API payload import** (`blockchain_tests_engine` fixtures) as the CL-facing path.
