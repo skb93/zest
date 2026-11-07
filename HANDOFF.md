@@ -87,8 +87,10 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    ✅ Lazy, proof-checked witness reads in State (item 3).
    Full review: /home/eth/zest-vectors/review-argon-2026-11-07.md (outside the repo).
 4. **Disk-store speed**: ~52 ms/block on the synthetic bench with 2 threads (was ~130 single-threaded;
-   44 ms in RAM; breakdown in README). Left: multi-lane Keccak for leaf batches, leaf refs in records,
-   overlapped commit.
+   44 ms in RAM; breakdown in README). Left: multi-lane Keccak for leaf batches, leaf refs in records.
+   ✅ Overlapped commit (11-07, opt-in `Options.overlap_sync`): with 30 ms of "execution" between blocks the
+   ~19 ms fsync is fully hidden (commit 1.1 ms, wait 0.0 ms); without a gap it only moves into `apply`.
+   To use it for real, turn it on where blocks are imported (`zest-import`/the future node), not in tests.
 5. ✅ **Engine API payload import** (11-07): `src/chain/payload.zig` (`fromJson` → `checkParams` → `toBlock` →
    `newPayload`) + `zest-enginetest`. Osaka 21,686 / Prague 20,878 pass (98 `CancunToPragueAtTime15k` unsupported:
    Cancun not implemented; their first payloads are V3). Order of checks = Engine API: params structure
@@ -146,6 +148,11 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
   checks all needed changesets exist before touching anything, then undoes one block per transaction and
   verifies each resulting root against the stored previous root. Pruning on commit: blocks ≤ head − history.
   `meta/version` = 2; a store without it (version 1) is upgraded in place (additive), a higher one refused.
+  Mutations (unit tests, 11-07): not recording slot pre-values / the full storage before a wipe /
+  account pre-values / first-wins merge, not deleting inserted code, not rewriting records during undo,
+  not restoring the head → each fails 4–6 of the changeset tests. EEST `--unwind` (Osaka, record_min 2):
+  slot pre-values → 2,677 failures; the wipe mutation → 0 (EEST chains hardly ever wipe a pre-existing
+  account's storage: only the unit tests cover it).
 * `unwind` refuses a dirty transaction (`error.UncommittedChanges`): the `Db.dirty` invariant (a clean txn =
   the last commit, so roots come from a read snapshot) is what lets each undo step run the parallel path.
   During `unwind` `recording` is off (nothing is collected; the undo commit writes no changeset).
