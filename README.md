@@ -199,8 +199,10 @@ to the affinity mask, ≤ 8).
 **4-way Keccak for trie hashing (11-07).** `src/keccak_simd.zig` runs four Keccak-f[1600] states
 in `@Vector(4, u64)` (AVX2). It is its own build module compiled for the host CPU *minus every
 AVX-512 feature* (`noAvx512` in build.zig; a `@compileError` guards it): 0 zmm / EVEX instructions
-in the kernel (`objdump -d zest-import`: 593 ymm, no ymm16+, no `vprolq`/`vpternlogq`; the binary's
-other 1,489 zmm uses predate this and come from the native-target build of everything else).
+in the kernel (`objdump -d zest-import`: 593 ymm, no ymm16+, no `vprolq`/`vpternlogq`).
+**Since 11-07 the whole build uses `noAvx512`** (`const target = noAvx512(b, standardTargetOptions)`):
+before that, every binary was native-with-AVX-512 (1,489 zmm in zest-import); now
+`objdump -d --no-show-raw-insn zig-out/bin/* | grep -c zmm` is 0 for every binary, including zest-fuzz.
 `keccak.keccakMany` sorts a batch by block count and hashes four at a time (leftover singletons
 scalar). `mpt.Trie` re-hashes dirty nodes level by level (height above the dirty leaves) so
 siblings and cousins share 4-way groups, and `State.syncTries` hashes all changed storage tries in

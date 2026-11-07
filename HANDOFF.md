@@ -332,6 +332,10 @@ blen = mlen = 1 at ~1.1e10 gas — above any block gas limit, so unobservable (t
 * DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).
 
 ## Gotchas
+- **No AVX-512 anywhere** (11-07): `build.zig` wraps the target in `noAvx512` (native CPU minus every AVX-512
+  feature; the CPU model must be set to native explicitly or Zig serializes "baseline"). Check after build changes:
+  `objdump -d --no-show-raw-insn zig-out/bin/* | grep -c zmm` → 0. This host's Xeon 6246 downclocks under AVX-512
+  and shares cores with live validators.
 * Zig 0.17.1: `zig init` hangs on this host; std APIs differ from older docs (`std.Io`, `@Int`, unmanaged
   containers, no `**` array repetition, `dupeSentinel`/`bufPrintSentinel` instead of the `Z` variants).
 * blst `assembly.S` must go through `addCSourceFiles` (needs the C preprocessor).

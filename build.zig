@@ -1,7 +1,9 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    // Native CPU minus every AVX-512 feature, for ALL zest code: AVX-512 licence downclock on this
+    // host's Xeon 6246 (shared with live validators). Was native-with-AVX-512 before 11-07 (1,489 zmm).
+    const target = noAvx512(b, b.standardTargetOptions(.{}));
     const optimize = b.standardOptimizeOption(.{});
 
     // Official ethereum/tests checkout (sparse: RLPTests, TrieTests, ...).
