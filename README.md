@@ -126,11 +126,24 @@ slots; NVMe; host also runs a validator stack, so timings are ±40 ms noisy):
 | 16 | 178 MB | 83 B | 53 B | 16.6 B/leaf |
 | **64** (default) | **150 MB** | 83 B | 53 B | **3.5 B/leaf** |
 
-Block of 1k account + ~2.3k slot changes: **~170–190 ms apply + roots** (single thread), 20–35 ms
-commit + fsync, 0.6 ms reopen. That is ~4× slower than the all-in-RAM trie (44 ms) and the main
-open performance item: roughly a quarter each goes to the walk (LMDB reads), hashing (unchanged
-leaf siblings are re-hashed, as in reth), branch-record rewrites (~2 MB/block), and flat writes.
-Levers: parallel storage roots, a multi-lane Keccak, smaller records, overlapped commit.
+Block of 1k account + ~2.3k slot changes: **~52–55 ms apply + roots on 2 threads** (`taskset -c
+12,14`; the previous single-threaded code measured 125–144 ms median in the same session,
+binaries alternated, 3 runs each), 20–35 ms commit + fsync on NVMe (<1 ms on tmpfs), 0.6 ms
+reopen. Initial load of the 2.1M entries: 6.9–7.8 s vs 14.2–15.3 s. Single-CPU time is unchanged
+within noise: the gain is the threads. The bench prints the split: storage roots ~30 ms (the
+flat writes, ~11 ms, run alongside on the calling thread), account root ~20 ms (account and
+storage-record writes alongside, ~8 ms), the rest ~6–9 ms (account-trie records, setup).
+
+How: roots are computed from the pre-block state (a read snapshot = the last commit) with the
+block's changes as an in-memory overlay, so walks never read the transaction's own writes and can
+run on worker threads with their own LMDB read transactions while the caller writes; storage tries
+are independent tasks and tries with ≥ 128 changed keys split into their 16 top-level subtrees.
+Blocks under 256 changed keys stay on the calling thread (EEST disk gates: same wall time).
+On-disk format unchanged. In the profile Keccak is now ~23% of block CPU (mostly unchanged leaf
+siblings, re-hashed as in reth), the rest spread over LMDB lookups/COW, walk and builder.
+Levers left: a multi-lane Keccak over each branch's leaf children, leaf refs in records
+(`ref_min` 1: no leaf re-hashing, ~+30 B/leaf), overlapped commit, more cores (threads default
+to the affinity mask, ≤ 8).
 
 Still open: cyclotomic squaring in the final exponentiation (~470 µs), endomorphism-based G2
 subgroup check (~235 µs/pair). ecrecover: libsecp256k1 is ~3.8× faster than the old pure-Zig path

@@ -81,8 +81,9 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    Osaka 21,667 / Prague 20,859 pass; mutation (drop storage nodes) → 5,569 failures.
    ✅ Lazy, proof-checked witness reads in State (item 3).
    Full review: /home/eth/zest-vectors/review-argon-2026-11-07.md (outside the repo).
-4. **Disk-store speed** (~180 ms/block on the synthetic bench vs 44 ms in RAM; breakdown in README):
-   parallel storage-root computation, multi-lane Keccak, record size, overlapped commit.
+4. **Disk-store speed**: ~52 ms/block on the synthetic bench with 2 threads (was ~130 single-threaded;
+   44 ms in RAM; breakdown in README). Left: multi-lane Keccak for leaf batches, leaf refs in records,
+   overlapped commit.
 5. ✅ **Engine API payload import** (11-07): `src/chain/payload.zig` (`fromJson` → `checkParams` → `toBlock` →
    `newPayload`) + `zest-enginetest`. Osaka 21,686 / Prague 20,878 pass (98 `CancunToPragueAtTime15k` unsupported:
    Cancun not implemented; their first payloads are V3). Order of checks = Engine API: params structure
@@ -117,6 +118,15 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
 * A record key is `0x00‖nibbles` (account trie) or `keccak(addr)‖nibbles` (storage); one byte per nibble.
 * `apply()` must get changes sorted by key; it is idempotent within a txn (the runner may call
   `commitRoot` twice with `--verify-root`).
+* `apply()` never reads its own writes: every walk sees a *base* state plus the changes as an overlay
+  (`Walk.scan` merges flat entries with `Job.changed`). On a clean txn the base is a read snapshot (last
+  commit) — worker threads each open a read txn while the caller writes flat state. On a dirty txn
+  (a second `apply` before commit) the base is the write txn itself: single-threaded, all writes after
+  all roots. Mutation (always use the snapshot) → 6 statedb tests fail (blocks left uncommitted).
+* Split tries: 16 per-nibble tasks; the caller rebuilds the root branch from their 16 items and owns the
+  root record (rewrite/delete). Covered by the "root record shrinks away or collapses" test (mutation
+  caught). `Options.threads/parallel_min/split_min`; a build with `parallel_min = 0, split_min = 1`
+  passed the three `--db` EEST gates (~5 s slower: spawns per tiny block).
 * `MDB_WRITEMAP` is on: the data file is *sparse at the map size* (1 TB default). Fine on ext4, but
   keep data dirs out of backup paths; the bench deletes its DB.
 * DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).

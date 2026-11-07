@@ -203,7 +203,6 @@ fn stateRootBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void
     if (!std.mem.eql(u8, &inc, &full2)) return error.RootMismatch;
     try st.finalizeBlock();
 
-
     try out.print("state root, 200k accounts + 200k slots:\n", .{});
     try out.print("  from scratch                {d:>10.1} ms\n", .{full_ms});
     try out.print("  build tries (one-off)       {d:>10.1} ms\n", .{build_ms});
@@ -344,6 +343,7 @@ fn diskBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []con
     std.Io.Dir.cwd().deleteTree(io, cdir) catch {};
 
     // Blocks.
+    db.timing = .{};
     var samples: [20]f64 = undefined;
     var commit_ms: [20]f64 = undefined;
     for (&samples, &commit_ms) |*sm, *cm| {
@@ -389,6 +389,18 @@ fn diskBench(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, dir: []con
     try out.print("block (1k accounts, ~2k big-contract slots, 100×3 small slots):\n", .{});
     try out.print("  apply + roots (median)    {d:>6.1} ms   (min {d:.1}, max {d:.1})\n", .{ samples[10], samples[0], samples[19] });
     try out.print("  commit + fsync (median)   {d:>6.1} ms\n", .{commit_ms[10]});
+    {
+        const tm = db.timing;
+        const avg = struct {
+            fn f(ns: u64, n: u64) f64 {
+                return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(n)) / 1e6;
+            }
+        }.f;
+        try out.print("  apply phases (mean, {d} threads): storage roots {d:.1} ms (flat writes alongside {d:.1}), account root {d:.1} ms (account + storage-record writes alongside {d:.1}), rest {d:.1} ms\n", .{
+            db.workers.len,               avg(tm.storage, tm.applies),        avg(tm.flat_writes, tm.applies),
+            avg(tm.accounts, tm.applies), avg(tm.account_writes, tm.applies), avg(tm.rest, tm.applies),
+        });
+    }
 
     // Reopen.
     db.close();

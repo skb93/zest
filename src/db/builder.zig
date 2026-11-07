@@ -54,8 +54,10 @@ pub const Result = struct {
 pub const Builder = struct {
     gpa: Allocator,
     scratch: std.ArrayList(std.ArrayList(u8)) = .empty,
-    /// Branches built during the last `root` call.
+    /// Branches built during the last `root` call (those with at least
+    /// `min_built` leaves).
     built: std.ArrayList(Built) = .empty,
+    min_built: u64 = 0,
 
     pub fn init(gpa: Allocator) Builder {
         return .{ .gpa = gpa };
@@ -141,7 +143,7 @@ pub const Builder = struct {
         try out.append(gpa, 0x80);
         const ref = NodeRef.of(out.items);
         const path = items[0].path[0..depth];
-        try b.built.append(gpa, .{ .path = path, .ref = ref, .count = count, .children = children });
+        if (count >= b.min_built) try b.built.append(gpa, .{ .path = path, .ref = ref, .count = count, .children = children });
         return .{ .ref = ref, .count = count, .top = .{ .path = path, .ref = ref } };
     }
 };
