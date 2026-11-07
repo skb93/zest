@@ -92,8 +92,11 @@ pub fn delegationTarget(code: []const u8) ?Address {
 
 pub const State = struct {
     gpa: Allocator,
-    /// Owns code bytes and log payloads; freed with the state.
+    /// Owns code bytes; freed with the state.
     arena: std.heap.ArenaAllocator,
+    /// Owns log payloads (topics, data). They stay valid until the block is
+    /// finalised or rolled back (`clearUndo`), or until `deinit`.
+    log_arena: std.heap.ArenaAllocator,
     accounts: std.AutoHashMapUnmanaged(Address, Account) = .empty,
     journal: std.ArrayList(Entry) = .empty,
 
@@ -128,7 +131,7 @@ pub const State = struct {
     cache_limit: usize = 200_000,
 
     pub fn init(gpa: Allocator) State {
-        return .{ .gpa = gpa, .arena = .init(gpa) };
+        return .{ .gpa = gpa, .arena = .init(gpa), .log_arena = .init(gpa) };
     }
 
     /// Deep copy (accounts, storage, code). Used to execute a block
@@ -171,6 +174,7 @@ pub const State = struct {
         s.absent.deinit(s.gpa);
         s.code_cache.deinit(s.gpa);
         s.arena.deinit();
+        s.log_arena.deinit();
     }
 
     /// Use `db` as the backing store (disk mode). The state must be empty.
@@ -403,7 +407,7 @@ pub const State = struct {
     }
 
     pub fn addLog(s: *State, addr: Address, topics: []const Hash, data: []const u8) !void {
-        const ar = s.arena.allocator();
+        const ar = s.log_arena.allocator();
         try s.logs.append(s.gpa, .{
             .address = addr,
             .topics = try ar.dupe(Hash, topics),
@@ -534,6 +538,7 @@ pub const State = struct {
         s.block_accounts.clearRetainingCapacity();
         s.block_slots.clearRetainingCapacity();
         s.tries_synced = false;
+        _ = s.log_arena.reset(.{ .retain_with_limit = 1 << 20 });
     }
 
     fn accountLeaf(buf: *std.ArrayList(u8), gpa: Allocator, a: *const Account, sroot: *const Hash) !void {
