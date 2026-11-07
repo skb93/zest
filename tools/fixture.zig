@@ -134,6 +134,53 @@ pub fn loadAlloc(gpa: Allocator, ar: Allocator, st: *State, alloc: json.ObjectMa
     st.endTx();
 }
 
+/// The genesis header of an engine fixture (`genesisBlockHeader`); its RLP
+/// hash must equal the fixture's `hash`.
+pub fn genesisHeader(ar: Allocator, g: json.ObjectMap) !blk.Header {
+    const s = struct {
+        fn f(o: json.ObjectMap, name: []const u8) ![]const u8 {
+            return (o.get(name) orelse return error.MissingGenesisField).string;
+        }
+    }.f;
+    var h: blk.Header = .{
+        .parent_hash = try hexHash(try s(g, "parentHash")),
+        .ommers_hash = try hexHash(try s(g, "uncleHash")),
+        .coinbase = try hexAddr(try s(g, "coinbase")),
+        .state_root = try hexHash(try s(g, "stateRoot")),
+        .transactions_root = try hexHash(try s(g, "transactionsTrie")),
+        .receipts_root = try hexHash(try s(g, "receiptTrie")),
+        .logs_bloom = try hexFixed(256, try s(g, "bloom")),
+        .difficulty = try hexU256(try s(g, "difficulty")),
+        .number = try hexU64(try s(g, "number")),
+        .gas_limit = try hexU64(try s(g, "gasLimit")),
+        .gas_used = try hexU64(try s(g, "gasUsed")),
+        .timestamp = try hexU64(try s(g, "timestamp")),
+        .extra_data = try hexBytes(ar, try s(g, "extraData")),
+        .prev_randao = try hexHash(try s(g, "mixHash")),
+        .nonce = try hexFixed(8, try s(g, "nonce")),
+        .base_fee = try hexU256(try s(g, "baseFeePerGas")),
+        .withdrawals_root = try hexHash(try s(g, "withdrawalsRoot")),
+        .blob_gas_used = try hexU64(try s(g, "blobGasUsed")),
+        .excess_blob_gas = try hexU64(try s(g, "excessBlobGas")),
+        .parent_beacon_block_root = try hexHash(try s(g, "parentBeaconBlockRoot")),
+        .requests_hash = try hexHash(try s(g, "requestsHash")),
+        .hash = undefined,
+    };
+    h.hash = P.keccak(try blk.encodeHeader(ar, &h));
+    if (!std.mem.eql(u8, &h.hash, &(try hexHash(try s(g, "hash"))))) return error.GenesisHashMismatch;
+    return h;
+}
+
+/// Set up an engine fixture case for a node: its pre-state into `st` (with
+/// code slices in `ar`, which must outlive `st`) and its genesis header, whose
+/// state root `st` must reproduce.
+pub fn loadEngineCase(gpa: Allocator, ar: Allocator, t: json.ObjectMap, st: *State) !blk.Header {
+    try loadAlloc(gpa, ar, st, (t.get("pre") orelse return error.MissingPre).object);
+    const g = try genesisHeader(ar, (t.get("genesisBlockHeader") orelse return error.MissingGenesis).object);
+    if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &g.state_root)) return error.GenesisStateRootMismatch;
+    return g;
+}
+
 // --- networks and fork choice ---
 
 pub const ChainSpec = zest.chain.spec.ChainSpec;

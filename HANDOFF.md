@@ -13,7 +13,8 @@ State as of 2026-11-07 (commit after this file lands). Read `README.md` first.
 | `src/chain/payload.zig` | Engine API `engine_newPayloadV4`: JSON params → payload, payload → block (blockHash + blob versioned hashes), VALID / INVALID / -32602 / -38005 |
 | `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet`, `fromFixture` (EEST networks) |
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution) |
-| `tools/` | `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, totals) |
+| `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`) |
+| `tools/` | `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP); `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -122,9 +123,50 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    (`test_withdrawals_root` only; the requests+hash cases hit -32602 first), 20,410 Osaka with `--negative`;
    no versioned-hash check → **0 fixture failures** (v5.4.0 has no mismatch case; verified by decoding every
    blob tx), 20,407 with `--negative` + unit test; no -32602 requests check → 20 per fork; no rollback → 1,178 Osaka.
-   Open: a real `engine_*` JSON-RPC server (JWT auth, `forkchoiceUpdated` with payload building,
-   `getPayload`, `exchangeCapabilities`), SYNCING handling (unknown parents are answered, not fetched),
-   `--db` mode in zest-enginetest (and disk reorgs, item 2).
+   ✅ **Engine API JSON-RPC server** (11-07): `src/rpc/` + `zest-engine` + `zest-rpcreplay` — see 5c below.
+   Open: SYNCING handling (unknown parents are answered, not fetched), `--db` mode in zest-enginetest (and
+   disk reorgs, item 2).
+5c. ✅ **Engine API server** (11-07). Layers: `jwt.zig` → `jsonrpc.zig` → `engine.zig` (`Node`) → `server.zig`.
+   * **Transport**: HTTP/1.1 POST, keep-alive, thread per connection, all methods under one mutex (in order).
+     Binds loopback only (`isLoopback`: 127/8, ::1) unless `allow_non_loopback` / `--allow-non-loopback`.
+     `Server.stop()` shuts down the listener (wakes `accept`) and every connection, joins all threads.
+     The server sends its FIN first (connLoop shuts the socket down on exit) so TIME_WAIT lands on its
+     SO_REUSEADDR socket — otherwise this host's ephemeral range (32768–60999, which covers 486xx) left client
+     TIME_WAIT sockets that made re-binding a test port fail with AddressInUse (seen: 298 cases).
+   * **JWT**: `Authorization: Bearer`, HS256 only (`none`/others rejected), HMAC checked in constant time before
+     the claims are parsed, `iat` integer within ±60 s, other claims ignored; secret = 64 hex digits (optional 0x).
+     Any failure → HTTP 401 `{"error":"<reason>"}` + connection close, before the body is read.
+   * **JSON-RPC**: single + batch; -32700 (not JSON, id null), -32600 (not a request object, bad `jsonrpc`/
+     `method`/`params`/`id`, empty batch), -32601, -32602 (incl. by-name params); notifications unanswered
+     (all-notification batch → empty 200 body); -32000 carries `data.err`, other errors `data: null`.
+   * **Methods / edge cases**: see the header comment of `src/rpc/engine.zig` (single source of truth).
+     Key choices: newPayloadV4 never answers ACCEPTED (side chains are executed via `tree.checkout`); a payload
+     on a known-INVALID parent → INVALID with that parent's latestValidHash; INVALID from blockHash / tx decode /
+     blob hashes → latestValidHash null, from header/execution → the parent. forkchoiceUpdatedV3 with
+     payloadAttributes applies the forkchoice, then answers -38003 (timestamp ≤ head) or **-32000 "payload
+     building not supported"** (no fake payloadId). getPayloadV4/V5 → -38001. getBlobsV1 → -38005 once the head
+     is Osaka, else nulls; getBlobsV2 → null (no blob pool). safe/finalized must be zero or a known ancestor of
+     the head (-38002). No reorg-depth limit (-38006 never sent). Client code "ZS" (unregistered), commit from
+     `-Dcommit=<8 hex>` (default zeros).
+   * **Small src/chain change**: `payload.newPayloadIn` (block built in a caller-kept arena, execution scratch
+     in another; `newPayload` = both the same) and `Result.on_parent` (INVALID decided on top of the parent).
+     `fixture.genesisHeader` moved from zest-enginetest to `tools/fixture.zig` (+ `loadEngineCase`).
+   * **Tests**: unit — jwt (valid / ±60 s edges / ±61 s / wrong secret / missing / tampered bytes / alg none,
+     HS512, missing alg / missing or string iat / extra claims), jsonrpc (routing, batches, -32700/-32600 forms),
+     server over real sockets on 127.0.0.1:48690–48699 (401 forms, keep-alive, batch, loopback refusal), engine
+     routing + forkchoice edge cases on a genesis-only chain. `zest-rpcreplay` (end to end, HTTP + JWT, a fresh
+     node + server per case on 127.0.0.1:48600–48649, `--node` spawns the real `zest-engine` on 48650–48689 and
+     stops it through stdin EOF): Osaka (develop) **21,686 / 21,686** — 372,762 HTTP requests, 21,686 server
+     start/stops, newPayload VALID 22,889 / INVALID 1,644 / JSON-RPC error 20, forkchoiceUpdated 22,889, 195,174
+     edge checks, 14 auth + 16 framing checks, `zest-engine` binary 50 / 50 cases, no listener or process left
+     afterwards; Prague (stable) **20,878 / 20,878** (98 unsupported). ~45 s for Osaka on 2 cores.
+   * **For a CL to drive zest on a testnet** (missing, in order): a state bootstrap for a real network (genesis
+     JSON with a large alloc, or snap/reth export — `zest-engine` only takes an EEST fixture today); SYNCING with
+     download (devp2p, or keep unknown-parent payloads and import when the parent arrives); block building
+     (`forkchoiceUpdated` attributes → payloadId, `getPayloadV5` with a tx pool and blobs bundle); persistence
+     (`--db` mode + changesets for reorgs; today everything is in memory and every block's arena is kept);
+     pruning below finalized; `eth_` methods a CL actually uses beyond these (`eth_getBlockByNumber` exists;
+     `eth_syncing`, deposit-contract logs pre-Electra are not needed post-Prague); WebSocket/IPC transports.
 6. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
 
 ## Runner invariants (don't weaken)

@@ -92,6 +92,12 @@ pub const Result = struct {
     block: ?blk.Block = null,
     /// `valid` only: RLP size of the block (EIP-7934), for re-execution.
     rlp_len: usize = 0,
+    /// `invalid` only: the payload was rejected by header validation or
+    /// execution on top of its (valid) parent, so the Engine API's
+    /// `latestValidHash` is the parent hash. False for the checks that run
+    /// before the parent is looked at (blockHash, transaction decoding, blob
+    /// versioned hashes), which answer `latestValidHash: null`.
+    on_parent: bool = false,
 
     /// JSON-RPC error code, for the statuses that are errors rather than a PayloadStatus.
     pub fn errorCode(r: Result) ?i32 {
@@ -364,17 +370,26 @@ pub const HardError = error{ OutOfMemory, StateStore };
 /// leaves the block applied but not finalized. Errors are only returned for
 /// faults that say nothing about the payload (memory, state store).
 pub fn newPayload(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State, parent: *const blk.Header, np: *const NewPayload, hashes: []const Hash, hashes_base: u64) HardError!Result {
+    return newPayloadIn(gpa, ar, ar, cfg, st, parent, np, hashes, hashes_base);
+}
+
+/// `newPayload` with separate arenas: the block (`Result.block`: decoded
+/// transactions, withdrawals) is built in `block_ar`, which must outlive it
+/// (e.g. as long as the block tree keeps the block); execution scratch goes
+/// to `ar` and may be freed as soon as this returns. `np` must already live
+/// in `block_ar` (the block keeps slices of its transactions / extra data).
+pub fn newPayloadIn(gpa: Allocator, block_ar: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State, parent: *const blk.Header, np: *const NewPayload, hashes: []const Hash, hashes_base: u64) HardError!Result {
     checkParams(np) catch |e| return .{ .status = .invalid_params, .err = e };
     // zest implements Prague and Osaka only, and both use engine_newPayloadV4.
     if (np.version != 4 or !cfg.fork.atLeast(.prague)) return .{ .status = .unsupported_fork, .err = error.UnsupportedFork };
 
-    const built = toBlock(ar, np, cfg.chain_id) catch |e| switch (e) {
+    const built = toBlock(block_ar, np, cfg.chain_id) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .status = .invalid, .err = e },
     };
     const b = &built.block;
     if (!std.mem.eql(u8, &b.header.parent_hash, &parent.hash)) return .{ .status = .syncing, .err = error.UnknownParent };
-    blk.validateHeader(cfg, &b.header, parent) catch |e| return .{ .status = .invalid, .err = e };
+    blk.validateHeader(cfg, &b.header, parent) catch |e| return .{ .status = .invalid, .err = e, .on_parent = true };
     blk.execute(gpa, ar, cfg, st, b, hashes, hashes_base, built.rlp_len) catch |e| {
         switch (e) {
             error.OutOfMemory => {
@@ -388,7 +403,7 @@ pub fn newPayload(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
             std.log.err("rollback after invalid payload: {t}", .{re});
             return error.StateStore;
         };
-        return .{ .status = .invalid, .err = e };
+        return .{ .status = .invalid, .err = e, .on_parent = true };
     };
     return .{ .status = .valid, .block = built.block, .rlp_len = built.rlp_len };
 }

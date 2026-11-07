@@ -104,6 +104,36 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(import_tool);
 
+    // Engine API server + its HTTP replay driver.
+    const commit = b.option([]const u8, "commit", "8 hex digits reported by engine_getClientVersionV1") orelse "00000000";
+    if (commit.len != 8) @panic("-Dcommit wants 8 hex digits");
+    const engine_opts = b.addOptions();
+    engine_opts.addOption([]const u8, "commit", commit);
+    const engine_server = b.addExecutable(.{
+        .name = "zest-engine",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/engine.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zest", .module = zest },
+                .{ .name = "build_options", .module = engine_opts.createModule() },
+            },
+        }),
+    });
+    b.installArtifact(engine_server);
+
+    const rpcreplay = b.addExecutable(.{
+        .name = "zest-rpcreplay",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/rpcreplay.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(rpcreplay);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
