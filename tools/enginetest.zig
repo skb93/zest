@@ -147,41 +147,6 @@ fn unsupportedVersion(t: json.ObjectMap) ?[]const u8 {
     return null;
 }
 
-fn genesisHeader(ar: Allocator, g: json.ObjectMap) !blk.Header {
-    const s = struct {
-        fn f(o: json.ObjectMap, name: []const u8) ![]const u8 {
-            return (o.get(name) orelse return error.MissingGenesisField).string;
-        }
-    }.f;
-    var h: blk.Header = .{
-        .parent_hash = try fx.hexHash(try s(g, "parentHash")),
-        .ommers_hash = try fx.hexHash(try s(g, "uncleHash")),
-        .coinbase = try fx.hexAddr(try s(g, "coinbase")),
-        .state_root = try fx.hexHash(try s(g, "stateRoot")),
-        .transactions_root = try fx.hexHash(try s(g, "transactionsTrie")),
-        .receipts_root = try fx.hexHash(try s(g, "receiptTrie")),
-        .logs_bloom = try fx.hexFixed(256, try s(g, "bloom")),
-        .difficulty = try fx.hexU256(try s(g, "difficulty")),
-        .number = try fx.hexU64(try s(g, "number")),
-        .gas_limit = try fx.hexU64(try s(g, "gasLimit")),
-        .gas_used = try fx.hexU64(try s(g, "gasUsed")),
-        .timestamp = try fx.hexU64(try s(g, "timestamp")),
-        .extra_data = try fx.hexBytes(ar, try s(g, "extraData")),
-        .prev_randao = try fx.hexHash(try s(g, "mixHash")),
-        .nonce = try fx.hexFixed(8, try s(g, "nonce")),
-        .base_fee = try fx.hexU256(try s(g, "baseFeePerGas")),
-        .withdrawals_root = try fx.hexHash(try s(g, "withdrawalsRoot")),
-        .blob_gas_used = try fx.hexU64(try s(g, "blobGasUsed")),
-        .excess_blob_gas = try fx.hexU64(try s(g, "excessBlobGas")),
-        .parent_beacon_block_root = try fx.hexHash(try s(g, "parentBeaconBlockRoot")),
-        .requests_hash = try fx.hexHash(try s(g, "requestsHash")),
-        .hash = undefined,
-    };
-    h.hash = P.keccak(try blk.encodeHeader(ar, &h));
-    if (!std.mem.eql(u8, &h.hash, &(try fx.hexHash(try s(g, "hash"))))) return error.GenesisHashMismatch;
-    return h;
-}
-
 fn describe(ar: Allocator, r: pl.Result) ![]const u8 {
     if (r.errorCode()) |c| return std.fmt.allocPrint(ar, "JSON-RPC error {d} ({t})", .{ c, r.err.? });
     if (r.err) |e| return std.fmt.allocPrint(ar, "{t} ({t})", .{ r.status, e });
@@ -238,7 +203,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
     defer st.deinit();
     try fx.loadAlloc(gpa, ar, &st, t.get("pre").?.object);
 
-    const genesis = genesisHeader(ar, t.get("genesisBlockHeader").?.object) catch |e|
+    const genesis = fx.genesisHeader(ar, t.get("genesisBlockHeader").?.object) catch |e|
         return try std.fmt.allocPrint(ar, "genesis header: {t}", .{e});
     if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &genesis.state_root)) return "genesis state root mismatch";
 

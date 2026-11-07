@@ -67,7 +67,12 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    ✅ **Engine API payload import** (`src/chain/payload.zig`, `zest-enginetest`): `engine_newPayloadV4`
    params → header (tx/withdrawals roots, requests hash recomputed) → `blockHash` and blob versioned-hash
    checks → the same validation/execution as RLP import; VALID / INVALID (state rolled back) / -32602 / -38005.
-   No JSON-RPC server yet.
+   ✅ **Engine API server** (`src/rpc/`, `zest-engine`): HTTP/1.1 JSON-RPC (single + batch) with JWT HS256
+   auth (±60 s `iat`, 401 otherwise), loopback-only by default; `engine_newPayloadV4`, `engine_forkchoiceUpdatedV3`
+   (head/safe/finalized on the block tree; payload building is *not* supported and says so with -32000),
+   `engine_getBlobsV1/V2` (no blob pool), `engine_exchangeCapabilities`, `engine_getClientVersionV1`, `eth_chainId`,
+   `eth_blockNumber`, `eth_getBlockByNumber/Hash`. Starts from an EEST fixture's genesis + pre-state.
+   `zest-rpcreplay` replays the engine fixtures over HTTP against it (see Build / test).
    ✅ **Chain spec** (`src/chain/spec.zig`): fork schedule by timestamp, built-in mainnet (Prague, Osaka, BPO1, BPO2;
    checked against reth's `eth_config` fork id), EIP-2124 fork id; all runners and `zest-import` choose each block's
    rules from it. ✅ **Block tree** (`src/chain/tree.zig`): side chains and reorgs in memory (snapshots +
@@ -86,7 +91,9 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    answered (ExceedsCapacity, presumably). The mainnet ForkID zest computes (`0x07c9462e`) equals reth's
    `eth_config`. Next: discv4, eth/68 GetBlockHeaders/Bodies, snap/1, sync.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
-8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first.
+8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first. Until zest's own CL exists, the
+   Engine API server (milestone 5) is the EL⇄CL path: an external CL could drive zest on a testnet once state
+   bootstrap, block building and SYNCING-with-download exist (HANDOFF item 5).
 
 Mainnet validators **never** point at zest until it has run on Hoodi for an extended period.
 
@@ -211,6 +218,14 @@ then undoes the chain block by block from its changesets, checking every earlier
 Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague [--verify-root] [--negative] <dir>`
 (`--negative` also submits corrupted copies of every valid payload — flipped `blockHash`, dropped / extra /
 reordered blob versioned hashes — which must all be INVALID with the state untouched).
+
+Engine API server: `zest-engine --jwt-secret <hex file> --fixture <engine fixture.json> [--case <name>] [--port 8551]`
+(127.0.0.1 unless `--addr` + `--allow-non-loopback`; `--exit-on-stdin-eof` for test drivers). Over HTTP:
+`zest-rpcreplay --fork Osaka [--node zig-out/bin/zest-engine --node-cases N --scratch <dir>] <dir>` replays the
+engine fixtures as `engine_newPayloadV4` + `engine_forkchoiceUpdatedV3` calls with JWT against a fresh server per case
+(127.0.0.1:48600–48649; `--node` also drives the real binary on 48650–48689) and checks every status, error code,
+`latestValidHash`, the final head (`eth_getBlockByNumber`), forkchoice edge cases and the state at the head.
+Osaka 21,686 / 21,686 and Prague 20,878 / 20,878 pass over HTTP (98 Cancun-transition cases unsupported).
 
 Osaka cases ship only in `fixtures_develop` (extracted to `../zest-vectors/eest-develop/fixtures`):
 `zest-statetest --fork Osaka .`

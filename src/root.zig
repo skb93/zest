@@ -27,6 +27,12 @@ pub const db = struct {
     pub const statedb = @import("db/statedb.zig");
 };
 pub const p2p = @import("p2p/p2p.zig");
+pub const rpc = struct {
+    pub const jwt = @import("rpc/jwt.zig");
+    pub const jsonrpc = @import("rpc/jsonrpc.zig");
+    pub const engine = @import("rpc/engine.zig");
+    pub const server = @import("rpc/server.zig");
+};
 pub const evm = struct {
     pub const state = @import("evm/state.zig");
     pub const State = state.State;
@@ -44,4 +50,5 @@ test {
     std.testing.refAllDecls(chain);
     std.testing.refAllDecls(db);
     std.testing.refAllDecls(p2p);
+    std.testing.refAllDecls(rpc);
 }
