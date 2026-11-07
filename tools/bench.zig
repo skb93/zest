@@ -46,6 +46,7 @@ pub fn main(init: std.process.Init) !void {
         const record_min = if (args.len >= 4) try std.fmt.parseInt(u64, args[3], 10) else 16;
         return diskBench(gpa, io, out, args[2], record_min);
     }
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "keccak")) return keccakBench(io, out);
 
     var res: std.ArrayList(u8) = .empty;
     defer res.deinit(gpa);
@@ -111,7 +112,46 @@ pub fn main(init: std.process.Init) !void {
     std.mem.doNotOptimizeAway(x);
     std.mem.doNotOptimizeAway(fe);
     std.mem.doNotOptimizeAway(ok);
+    try keccakBench(io, out);
     try stateRootBench(gpa, io, out);
+}
+
+/// keccak256 at the sizes the client hashes most (keys, slot preimages,
+/// trie nodes, code). Chained so the compiler cannot hoist the work; median
+/// of 7 batches, zest's hasher vs Zig std.
+fn keccakBench(io: std.Io, out: *std.Io.Writer) !void {
+    var data: [4096]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 131 +% 7);
+    // Warm-up: let the frequency governor ramp up before the first timing.
+    {
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        while (t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds < 300 * std.time.ns_per_ms) {
+            for (0..1000) |_| data[0..32].* = zest.keccak.hash(data[0..64]);
+        }
+    }
+    for ([_]usize{ 32, 64, 136, 300, 532, 4096 }) |len| {
+        inline for (.{ "zest", "std" }) |which| {
+            var samples: [7]f64 = undefined;
+            const iters: usize = 200_000_000 / (len + 200) / 8;
+            for (&samples) |*sm| {
+                const t0 = std.Io.Timestamp.now(io, .awake);
+                for (0..iters) |_| {
+                    const h = if (comptime std.mem.eql(u8, which, "zest"))
+                        zest.keccak.hash(data[0..len])
+                    else blk: {
+                        var hh: [32]u8 = undefined;
+                        std.crypto.hash.sha3.Keccak256.hash(data[0..len], &hh, .{});
+                        break :blk hh;
+                    };
+                    data[0..32].* = h;
+                }
+                sm.* = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / @as(f64, @floatFromInt(iters));
+            }
+            std.sort.pdq(f64, &samples, {}, std.sort.asc(f64));
+            try out.print("keccak256 {s:<4} {d:>5} B       {d:>10.1} ns/op (min {d:.1})\n", .{ which, len, samples[3], samples[0] });
+            try out.flush();
+        }
+    }
 }
 
 /// Synthetic state: 200k EOAs + one contract with 200k slots. A "block"
