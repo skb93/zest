@@ -864,3 +864,41 @@ pub fn logsHash(gpa: Allocator, logs: []const Log) !Hash {
     rlp.endList(&enc, m);
     return P.keccak(enc.items);
 }
+
+test "syncTries: unchanged keys skipped, rollback after commitRoot restores the root" {
+    const gpa = std.testing.allocator;
+    var s = State.init(gpa);
+    defer s.deinit();
+    const a1: Address = @splat(0x11);
+    const a2: Address = @splat(0x22);
+    (try s.getOrCreate(a1)).balance = 5;
+    try s.sstore(a1, 1, 7);
+    (try s.getOrCreate(a2)).nonce = 1;
+    s.endTx();
+    try s.enableTracking();
+    const r0 = try s.stateRoot(gpa);
+    try std.testing.expectEqual(r0, try s.commitRoot());
+    try s.finalizeBlock();
+
+    // A block whose writes all end at their block-start values.
+    try s.sstore(a1, 1, 9);
+    try s.sstore(a1, 1, 7);
+    try s.addBalance(a2, 0);
+    s.endTx();
+    try std.testing.expectEqual(r0, try s.commitRoot());
+    try s.finalizeBlock();
+
+    // A block rejected after its root was computed (e.g. wrong header state root):
+    // the rollback must push the block-start values back into the tries.
+    try s.sstore(a1, 1, 8);
+    try s.sstore(a1, 2, 3);
+    try s.addBalance(a1, 1);
+    try s.addBalance(a2, 0);
+    s.endTx();
+    const r1 = try s.commitRoot();
+    try std.testing.expectEqual(try s.stateRoot(gpa), r1);
+    try std.testing.expect(!std.mem.eql(u8, &r0, &r1));
+    try s.rollbackBlock();
+    try std.testing.expectEqual(r0, try s.stateRoot(gpa));
+    try std.testing.expectEqual(r0, try s.commitRoot());
+}
