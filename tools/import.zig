@@ -2,7 +2,10 @@
 //! (milestone 5a). Input: files written by `tools/fetch-witness.py` from a local
 //! reth (read-only), plus that directory's `config.json` (`eth_config`).
 //!
-//!   zest-import [--verbose] <dir-or-file.json>...
+//!   zest-import [--verbose] [--repeat N] <dir-or-file.json>...
+//!
+//! `--repeat N` executes each block N times on fresh copies of the preloaded
+//! pre-state and reports the fastest run (for profiling execution alone).
 //!
 //! For each block: build the pre-state from what the witness proves (every
 //! listed address and slot, each account with its storage root), start the
@@ -27,11 +30,17 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var verbose = false;
+    var repeat: usize = 1;
     var files: std.ArrayList([]const u8) = .empty;
     var config_path: ?[]const u8 = null;
-    for (args[1..]) |a| {
+    var ai: usize = 1;
+    while (ai < args.len) : (ai += 1) {
+        const a = args[ai];
         if (std.mem.eql(u8, a, "--verbose")) {
             verbose = true;
+        } else if (std.mem.eql(u8, a, "--repeat")) {
+            ai += 1;
+            repeat = try std.fmt.parseInt(usize, args[ai], 10);
         } else if (std.mem.endsWith(u8, a, ".json")) {
             try files.append(arena, a);
             if (config_path == null) config_path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(a) orelse ".", "config.json" });
@@ -63,7 +72,7 @@ pub fn main(init: std.process.Init) !void {
     for (files.items) |path| {
         var case_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer case_arena.deinit();
-        const r = runBlock(init.io, case_arena.allocator(), &cfg, path) catch |e| Result{ .number = 0, .err = @errorName(e) };
+        const r = runBlock(init.io, case_arena.allocator(), &cfg, path, repeat) catch |e| Result{ .number = 0, .err = @errorName(e) };
         if (r.err) |e| {
             fail += 1;
             try out.print("{s:<14} FAIL  {s}\n", .{ std.fs.path.basename(path), e });
@@ -130,7 +139,7 @@ fn hex(ar: Allocator, s: []const u8) ![]u8 {
     return std.fmt.hexToBytes(out, h);
 }
 
-fn runBlock(io: std.Io, ar: Allocator, cfg: *const blk.Config, path: []const u8) !Result {
+fn runBlock(io: std.Io, ar: Allocator, cfg: *const blk.Config, path: []const u8, repeat: usize) !Result {
     const gpa = std.heap.smp_allocator;
     const src = try std.Io.Dir.cwd().readFileAlloc(io, path, ar, .limited(1 << 31));
     const root = try json.parseFromSliceLeaky(json.Value, ar, src, .{});
@@ -220,13 +229,25 @@ fn runBlock(io: std.Io, ar: Allocator, cfg: *const blk.Config, path: []const u8)
         }
     }
     st.endTx();
-    try st.enableWitnessTracking(par.state_root, &nodes);
     r.preload_ns = @intCast(t_pre.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
 
     blk.validateHeader(cfg, &block.header, &par) catch |e| {
         r.err = @errorName(e);
         return r;
     };
+    // Extra timed runs on copies of the pre-state (profiling); the last run is the checked one.
+    var best: u64 = std.math.maxInt(u64);
+    for (1..repeat) |_| {
+        var copy = try st.clone();
+        defer copy.deinit();
+        var run_arena = std.heap.ArenaAllocator.init(gpa);
+        defer run_arena.deinit();
+        try copy.enableWitnessTracking(par.state_root, &nodes);
+        const t0 = std.Io.Clock.awake.now(io);
+        try blk.execute(gpa, run_arena.allocator(), cfg, &copy, &block, hashes, lowest, raw.len);
+        best = @min(best, @as(u64, @intCast(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())));
+    }
+    try st.enableWitnessTracking(par.state_root, &nodes);
     const t_exec = std.Io.Clock.awake.now(io);
     blk.execute(gpa, ar, cfg, &st, &block, hashes, lowest, raw.len) catch |e| {
         r.err = @errorName(e);
@@ -244,6 +265,6 @@ fn runBlock(io: std.Io, ar: Allocator, cfg: *const blk.Config, path: []const u8)
         }
         return r;
     };
-    r.exec_ns = @intCast(t_exec.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
+    r.exec_ns = @min(best, @as(u64, @intCast(t_exec.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())));
     return r;
 }
