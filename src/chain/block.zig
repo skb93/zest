@@ -200,7 +200,8 @@ pub fn validateHeader(cfg: *const Config, h: *const Header, parent: *const Heade
     if (h.number != parent.number + 1) return error.InvalidNumber;
     if (h.timestamp <= parent.timestamp) return error.InvalidTimestamp;
     const delta = parent.gas_limit / 1024;
-    if (h.gas_limit >= parent.gas_limit + delta or h.gas_limit <= parent.gas_limit - delta or h.gas_limit < 5000)
+    // u128: `parent.gas_limit + delta` must not wrap for limits near 2^64.
+    if (@as(u128, h.gas_limit) >= @as(u128, parent.gas_limit) + delta or h.gas_limit <= parent.gas_limit - delta or h.gas_limit < 5000)
         return error.InvalidGasLimit;
     if (h.gas_used > h.gas_limit) return error.GasUsedAboveLimit;
     if (h.base_fee != baseFee(parent)) return error.InvalidBaseFee;

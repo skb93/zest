@@ -115,6 +115,8 @@ pub fn main(init: std.process.Init) !void {
     }
     try out.print("TOTAL ({s}): pass {d}  fail {d}  unsupported {d}\n", .{ fork, total.pass, total.fail, total.unsupported });
     try out.flush();
+    // Non-zero exit on any failure (or nothing run), so `a && b` verification chains stop.
+    if (total.fail > 0 or total.pass == 0) std.process.exit(1);
 }
 
 fn dirKey(path: []const u8) []const u8 {
