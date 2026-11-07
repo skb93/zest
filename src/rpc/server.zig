@@ -117,7 +117,8 @@ pub const Server = struct {
                 continue;
             };
             c.* = .{ .server = s, .stream = stream };
-            c.thread = std.Thread.spawn(.{ .stack_size = 64 << 20 }, connLoop, .{c}) catch {
+            // Blocks execute on this thread: same stack as the fixture runners (EVM call depth 1024).
+            c.thread = std.Thread.spawn(.{ .stack_size = 256 << 20 }, connLoop, .{c}) catch {
                 stream.close(s.io);
                 s.gpa.destroy(c);
                 continue;

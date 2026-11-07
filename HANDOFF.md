@@ -160,6 +160,10 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      start/stops, newPayload VALID 22,889 / INVALID 1,644 / JSON-RPC error 20, forkchoiceUpdated 22,889, 195,174
      edge checks, 14 auth + 16 framing checks, `zest-engine` binary 50 / 50 cases, no listener or process left
      afterwards; Prague (stable) **20,878 / 20,878** (98 unsupported). ~45 s for Osaka on 2 cores.
+     Mutations (Debug, replay over `osaka/` = 1,362 cases): JWT check removed → unit test "server: JWT required…"
+     fails (73/74) and the replay fails each worker's first case ("no Authorization header: HTTP 200, expected
+     401"); forkchoiceUpdated not moving the head → 1,339 / 1,362 replay failures (the 23 survivors have no VALID
+     payload: their head *is* genesis); the unit tests do not catch that one (no block in the engine unit test).
    * **For a CL to drive zest on a testnet** (missing, in order): a state bootstrap for a real network (genesis
      JSON with a large alloc, or snap/reth export — `zest-engine` only takes an EEST fixture today); SYNCING with
      download (devp2p, or keep unknown-parent payloads and import when the parent arrives); block building
