@@ -378,7 +378,24 @@ fn fillJumpdests(code: []const u8, out: []u64) void {
 // Opcode metadata
 // ---------------------------------------------------------------------------
 
-const OpInfo = struct { defined: bool = false, gas: u16 = 0, pops: u8 = 0, pushes: u8 = 0 };
+/// Static gas and stack bounds of an opcode. The stack is valid for the op iff
+/// `pops <= sp and sp - pops + pushes <= 1024`, folded into one wrapping
+/// compare: `sp -% min_sp <= span` with `min_sp = pops`, `span = 1024 - pushes`.
+/// Undefined opcodes get `min_sp = 0xffff`, which always fails (every failure
+/// kind halts the frame the same way).
+const OpInfo = struct {
+    gas: u16 = 0,
+    min_sp: u16 = 0xffff,
+    span: u16 = 0,
+
+    fn of(gas: u16, pops: u16, pushes: u16) OpInfo {
+        return .{ .gas = gas, .min_sp = pops, .span = 1024 - pushes };
+    }
+
+    inline fn stackOk(i: OpInfo, sp: usize) bool {
+        return sp -% @as(usize, i.min_sp) <= i.span;
+    }
+};
 
 fn opTable(fork: Fork) *const [256]OpInfo {
     return switch (fork) {
@@ -389,7 +406,7 @@ fn opTable(fork: Fork) *const [256]OpInfo {
 
 const op_table_osaka: [256]OpInfo = blk: {
     var t = op_table_prague;
-    t[0x1e] = .{ .defined = true, .gas = 5, .pops = 1, .pushes = 1 }; // CLZ (EIP-7939)
+    t[0x1e] = .of(5, 1, 1); // CLZ (EIP-7939)
     break :blk t;
 };
 
@@ -397,7 +414,7 @@ const op_table_prague: [256]OpInfo = blk: {
     var t: [256]OpInfo = @splat(.{});
     const D = struct {
         fn d(tab: *[256]OpInfo, op: u8, gas: u16, pops: u8, pushes: u8) void {
-            tab[op] = .{ .defined = true, .gas = gas, .pops = pops, .pushes = pushes };
+            tab[op] = .of(gas, pops, pushes);
         }
     };
     const d = D.d;
@@ -556,9 +573,7 @@ const Frame = struct {
         while (true) {
             const op: u8 = if (pc < code.len) code[pc] else 0x00;
             const info = ops[op];
-            if (!info.defined) return error.InvalidOpcode;
-            if (f.sp < info.pops) return error.StackUnderflow;
-            if (f.sp - info.pops + info.pushes > 1024) return error.StackOverflow;
+            if (!info.stackOk(f.sp)) return error.StackUnderflow;
             try f.useGas(info.gas);
 
             switch (op) {
@@ -850,23 +865,28 @@ const Frame = struct {
                     }
                 },
                 0x5f => f.push(0),
-                0x60...0x7f => {
-                    const n: usize = op - 0x5f;
-                    var buf: [32]u8 = @splat(0);
+                inline 0x60...0x7f => |o| {
+                    const n: usize = o - 0x5f;
                     const start = pc + 1;
-                    if (start < code.len) {
-                        const avail = @min(n, code.len - start);
-                        @memcpy(buf[32 - n ..][0..avail], code[start..][0..avail]);
+                    if (start + n <= code.len) {
+                        f.push(std.mem.readInt(@Int(.unsigned, n * 8), code[start..][0..n], .big));
+                    } else {
+                        // Truncated at the end of the code: missing bytes are zero.
+                        var buf: [32]u8 = @splat(0);
+                        if (start < code.len) {
+                            const avail = code.len - start;
+                            @memcpy(buf[32 - n ..][0..avail], code[start..][0..avail]);
+                        }
+                        f.push(P.u256FromBytes(&buf));
                     }
-                    f.push(P.u256FromBytes(&buf));
                     pc += n;
                 },
-                0x80...0x8f => {
-                    const n: usize = op - 0x7f;
+                inline 0x80...0x8f => |o| {
+                    const n: usize = o - 0x7f;
                     f.push(f.stack[f.sp - n]);
                 },
-                0x90...0x9f => {
-                    const n: usize = op - 0x8f;
+                inline 0x90...0x9f => |o| {
+                    const n: usize = o - 0x8f;
                     std.mem.swap(u256, &f.stack[f.sp - 1], &f.stack[f.sp - 1 - n]);
                 },
                 0xa0...0xa4 => {
