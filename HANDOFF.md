@@ -127,6 +127,13 @@ null under an extension whose child is a leaf, a branch collapse overflowed `pre
 every node against the remaining key length (`BadTrieNode`), also in `lookup`. `exportNodes` on a partial trie
 read the undefined `cached` ref of embedded children of an expanded node (never hashed: the parent's hash was
 known) — garbage map entries in ReleaseFast, a panic in safe builds; it now computes refs first.
+First campaign after the fixes (one core each, host shared, 0 failures): mpt 4.1M inputs/20 min (24M partial-trie
+puts, 5.5M on malformed tries), tx 4.0M/15 min (24M mutants, 1.8M accepted and re-encoded identically), rlp
+84M/10 min, hashes 10.3M/10 min, u256 3.9M/10 min (~125M bigint triples + ~47M opcodes), secp 1.9M/10 min (7.5M
+recoveries), modexp 464k/15 min (546k results + 928k gas checks), bn254 233k/16 min. Sensitivity check: dropping
+RLP's `len < 56` long-form rejection fails `rlp` on input 0; accepting short tx addresses fails `tx` at input 14.
+Not reported as a bug: Prague MODEXP with a length > 2^32 always fails, though EIP-2565 prices e.g. elen = 2^32,
+blen = mlen = 1 at ~1.1e10 gas — above any block gas limit, so unobservable (the harness caps gas at 2^30).
 
 ## Runner invariants (don't weaken)
 * Every block test ends with: head == `lastblockhash` AND from-scratch root of the final state == head
