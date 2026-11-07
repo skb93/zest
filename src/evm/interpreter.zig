@@ -429,7 +429,8 @@ fn fillJumpdests(code: []const u8, out: []u64) void {
 /// Undefined opcodes get `min_sp = 0xffff`, which always fails (every failure
 /// kind halts the frame the same way).
 const OpInfo = struct {
-    gas: u16 = 0,
+    gas: u32 = 0, // u32: 8-byte entries, indexed with one scaled address
+
     min_sp: u16 = 0xffff,
     span: u16 = 0,
 
