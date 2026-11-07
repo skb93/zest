@@ -11,6 +11,7 @@ const P = @import("../primitives.zig");
 const rlp = @import("../rlp.zig");
 const state_mod = @import("state.zig");
 const precompiles = @import("precompiles.zig");
+const bigint = @import("bigint.zig");
 const State = state_mod.State;
 const Address = P.Address;
 const Hash = P.Hash;
@@ -591,39 +592,39 @@ const Frame = struct {
                     const b = f.top();
                     b.* = a -% b.*;
                 },
+                // Wide division goes through `bigint`: LLVM lowers >128-bit
+                // division to a bit-serial loop (512 iterations for MULMOD).
                 0x04 => {
                     const a = f.pop();
                     const b = f.top();
-                    b.* = if (b.* == 0) 0 else a / b.*;
+                    b.* = bigint.div(a, b.*);
                 },
                 0x05 => {
-                    const a: i256 = @bitCast(f.pop());
+                    const a = f.pop();
                     const b = f.top();
-                    const bi: i256 = @bitCast(b.*);
-                    b.* = if (bi == 0) 0 else if (bi == -1) @bitCast(-%a) else @bitCast(@divTrunc(a, bi));
+                    b.* = bigint.sdiv(a, b.*);
                 },
                 0x06 => {
                     const a = f.pop();
                     const b = f.top();
-                    b.* = if (b.* == 0) 0 else a % b.*;
+                    b.* = bigint.mod(a, b.*);
                 },
                 0x07 => {
-                    const a: i256 = @bitCast(f.pop());
+                    const a = f.pop();
                     const b = f.top();
-                    const bi: i256 = @bitCast(b.*);
-                    b.* = if (bi == 0 or bi == -1) 0 else @bitCast(@rem(a, bi));
+                    b.* = bigint.smod(a, b.*);
                 },
                 0x08 => {
                     const a = f.pop();
                     const b = f.pop();
                     const n = f.top();
-                    n.* = if (n.* == 0) 0 else @intCast((@as(u257, a) + b) % n.*);
+                    n.* = bigint.addmod(a, b, n.*);
                 },
                 0x09 => {
                     const a = f.pop();
                     const b = f.pop();
                     const n = f.top();
-                    n.* = if (n.* == 0) 0 else @intCast((@as(u512, a) * b) % n.*);
+                    n.* = bigint.mulmod(a, b, n.*);
                 },
                 0x0a => {
                     var base = f.pop();
@@ -1075,4 +1076,8 @@ fn copyPadded(dst: []u8, src: []const u8, off: u256) void {
     const n = @min(dst.len, src.len - o);
     @memcpy(dst[0..n], src[o..][0..n]);
     @memset(dst[n..], 0);
+}
+
+test {
+    _ = bigint;
 }
