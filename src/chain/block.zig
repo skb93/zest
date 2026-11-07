@@ -110,6 +110,36 @@ pub fn decodeHeader(item: rlp.Item) DecodeError!Header {
     return h;
 }
 
+/// RLP-encode a Prague/Osaka header (all 21 fields; inverse of `decodeHeader`).
+/// `keccak` of the result is the block hash. `h.hash` is not read.
+pub fn encodeHeader(ar: Allocator, h: *const Header) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const m = try rlp.beginList(&out, ar);
+    try rlp.appendBytes(&out, ar, &h.parent_hash);
+    try rlp.appendBytes(&out, ar, &h.ommers_hash);
+    try rlp.appendBytes(&out, ar, &h.coinbase);
+    try rlp.appendBytes(&out, ar, &h.state_root);
+    try rlp.appendBytes(&out, ar, &h.transactions_root);
+    try rlp.appendBytes(&out, ar, &h.receipts_root);
+    try rlp.appendBytes(&out, ar, &h.logs_bloom);
+    try rlp.appendUint(&out, ar, h.difficulty);
+    try rlp.appendUint(&out, ar, h.number);
+    try rlp.appendUint(&out, ar, h.gas_limit);
+    try rlp.appendUint(&out, ar, h.gas_used);
+    try rlp.appendUint(&out, ar, h.timestamp);
+    try rlp.appendBytes(&out, ar, h.extra_data);
+    try rlp.appendBytes(&out, ar, &h.prev_randao);
+    try rlp.appendBytes(&out, ar, &h.nonce);
+    try rlp.appendUint(&out, ar, h.base_fee);
+    try rlp.appendBytes(&out, ar, &h.withdrawals_root);
+    try rlp.appendUint(&out, ar, h.blob_gas_used);
+    try rlp.appendUint(&out, ar, h.excess_blob_gas);
+    try rlp.appendBytes(&out, ar, &h.parent_beacon_block_root);
+    try rlp.appendBytes(&out, ar, &h.requests_hash);
+    rlp.endList(&out, m);
+    return out.items;
+}
+
 /// Decode a full block. All transaction signatures are recovered here.
 pub fn decodeBlock(ar: Allocator, raw: []const u8, chain_id: u256) DecodeError!Block {
     const top = try rlp.validate(raw);
@@ -405,6 +435,40 @@ pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, bl
         },
     };
     if (!std.mem.eql(u8, &root, &h.state_root)) return error.InvalidStateRoot;
+}
+
+test "encodeHeader is the inverse of decodeHeader" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var h: Header = undefined;
+    h.parent_hash = @splat(0x11);
+    h.ommers_hash = empty_ommers_hash;
+    h.coinbase = @splat(0x22);
+    h.state_root = @splat(0x33);
+    h.transactions_root = trie.empty_root;
+    h.receipts_root = trie.empty_root;
+    h.logs_bloom = @splat(0);
+    h.logs_bloom[7] = 0x80;
+    h.difficulty = 0;
+    h.number = 0x1234;
+    h.gas_limit = 30_000_000;
+    h.gas_used = 0x7f; // single-byte RLP integer
+    h.timestamp = 1 << 40;
+    h.extra_data = "zest";
+    h.prev_randao = @splat(0x44);
+    h.nonce = @splat(0);
+    h.base_fee = (1 << 70) + 7;
+    h.withdrawals_root = trie.empty_root;
+    h.blob_gas_used = 0;
+    h.excess_blob_gas = 0x80; // smallest two-byte integer
+    h.parent_beacon_block_root = @splat(0x55);
+    h.requests_hash = @splat(0x66);
+    const enc = try encodeHeader(ar, &h);
+    const d = try decodeHeader(try rlp.validate(enc));
+    try std.testing.expectEqualSlices(u8, &P.keccak(enc), &d.hash);
+    h.hash = d.hash;
+    try std.testing.expectEqualDeep(h, d);
 }
 
 test "logs bloom bit placement" {
