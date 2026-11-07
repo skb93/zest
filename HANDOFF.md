@@ -97,7 +97,11 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    Open: a real `engine_*` JSON-RPC server (JWT auth, `forkchoiceUpdated` with payload building,
    `getPayload`, `exchangeCapabilities`), side chains / SYNCING handling, a chain-spec fork schedule in
    `src/` instead of the runner's `Schedule`, `--db` mode in zest-enginetest.
-6. Perf: interpreter dispatch, cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
+6. Perf: cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
+   Interpreter: the per-op loop is ~30 instructions for ADD (fetch, 8-byte op-table entry, one stack
+   compare, gas, jump table); what is left is block-level analysis (static gas / stack bounds per
+   basic block, evmone-style — GAS and the dynamic-gas ops then need the not-yet-executed part of the
+   block back) or fewer hash-map ops per call/SLOAD/SSTORE in `state.zig`.
 
 ## Runner invariants (don't weaken)
 * Every block test ends with: head == `lastblockhash` AND from-scratch root of the final state == head
@@ -135,5 +139,25 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
 * Zig 0.17.1: `zig init` hangs on this host; std APIs differ from older docs (`std.Io`, `@Int`, unmanaged
   containers, no `**` array repetition, `dupeSentinel`/`bufPrintSentinel` instead of the `Z` variants).
 * blst `assembly.S` must go through `addCSourceFiles` (needs the C preprocessor).
-* `perf` is blocked (`perf_event_paranoid=4`); use `zest-bench` component timings.
+* `perf` needs `sudo perf stat/record` (`perf_event_paranoid=4`). On the shared host whole-run cycles
+  swing ±8%: compare `instructions:u` of `zest-import --repeat 4` minus `--repeat 1` (deterministic),
+  and per-symbol cycles from `perf record -c 1000003` (or a microbenchmark) for latency-only changes.
+
+## Interpreter invariants (`src/evm/interpreter.zig`)
+* `run` executes `Frame.padded`: the code followed by `code_pad` (33) zero bytes, from the analysis
+  cache (by code hash) or `Bufs.code` (initcode). There is no end-of-code check: running off the end
+  reads a real 0x00 (STOP) and PUSH data never needs a bounds check. JUMP targets are still checked
+  against the real code length + bitmap. (Mutation: non-zero padding fails the unit tests.)
+* `run` keeps `sp`, `gas` and the instruction pointer in locals. Ops left out of line (CALL*, CREATE*,
+  SSTORE, LOG) read/write `Frame.sp`/`Frame.gas`; `run` stores its locals there before and reloads
+  after. (Mutation: dropping the gas reload after CALL fails 11,198 of 19,517 Osaka state tests.)
+* Zero-value CALL/STATICCALL touch (EIP-161) the target only when it is empty or absent. Coverage gap:
+  removing the touch entirely still passes all 19,517 Osaka state tests, so this rests on reasoning
+  (a non-empty account can only become empty through a balance change, which touches it).
+* `Frame.ret` borrows the child's output (child-depth `Bufs.mem` or `Evm.pre_out`); only this frame's
+  next CALL/CREATE can reuse those buffers, and both reset `ret` first.
+* `run` is instantiated per fork (comptime op table) and never inlined into `execute`. Register
+  allocation in the big switch is fragile: a change elsewhere in `run` once spilled the op-table
+  pointer and cost +0.6 G instructions. After editing `run`, check `instructions:u` and look at the
+  dispatch (`objdump -d`, search for `jmp *%rax`): ip, sp, gas and the stack base should be registers.
 * Never point the live validator ensemble on this host at zest.
