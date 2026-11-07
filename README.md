@@ -73,8 +73,11 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    Ping-Pong, eth/68 + eth/69 Status, EIP-2124 ForkID (creation + validation). Tested against the
    EIP-8 handshake vectors (Auth₁₋₃, Ack₁₋₃, derived aes/mac secrets, ingress-MAC("foo")), the EIP-8
    Hello vector, go-ethereum's frame golden vector and fork-id tables, and libsnappy-made Snappy data.
-   `zest-p2p-probe` completes RLPx + Hello + Status with the local reth (mainnet ForkID `0x07c9462e`
-   computed = announced). Next: discv4, eth/68 GetBlockHeaders/Bodies, snap/1, sync.
+   `zest-p2p-probe` completes RLPx + Hello + eth/69 Status + Disconnect against an independent Python
+   peer (`tools/rlpx-testpeer.py`, loopback). Against the local reth it has **not** got past TCP accept
+   yet: reth sits at 99–100 of `--max-peers 100` and closes inbound connections before the auth is
+   answered (ExceedsCapacity, presumably). The mainnet ForkID zest computes (`0x07c9462e`) equals reth's
+   `eth_config`. Next: discv4, eth/68 GetBlockHeaders/Bodies, snap/1, sync.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first.
 

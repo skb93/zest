@@ -130,6 +130,13 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    two-frame vector with real keccak MACs produced by `tools/rlpx-testpeer.py`.
    Loopback interop (`zest-p2p-probe` ↔ `rlpx-testpeer.py`, independent Python code): auth/ack, Hello,
    eth/69 Status both ways (zest's Snappy copies decoded by the Python decoder), Disconnect, every MAC checked.
+   **Live reth: not completed.** reth (`--max-peers 100` → 33 outbound / 67 inbound) reported 99–100 peers
+   (`net_peerCount`, read-only HTTP) throughout; 3 probe runs (11-07) were closed by reth right after TCP
+   accept: run 1 `ReadFailed` (RST: reth closed with our unread auth), runs 2 and 3 `EndOfStream` after 0 ms
+   (run 3 fired when the count dipped to 98). That is the inbound-capacity rejection that happens before
+   ECIES, not a decrypt failure (that would come after reth reads the auth). Did not touch reth's config
+   (a trusted-peer entry or a free inbound slot would let it through). Retry when reth has inbound room:
+   `sudo python3 -I tools/reth-enode.py` → `zest-p2p-probe <enode with 192.168.86.69:30333>`.
    Probe status: zest's own Status claims a genesis-only node (eth/69: blocks 0..0; eth/68: td 2^34) with the
    Frontier fork id `0xfc64ec04`/1150000, which an up-to-date peer accepts as syncing (EIP-2124 rule 2). The
    probe never answers Ping and sends nothing after Status except Disconnect.
