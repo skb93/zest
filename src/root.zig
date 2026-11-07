@@ -31,6 +31,7 @@ pub const evm = struct {
     pub const state = @import("evm/state.zig");
     pub const State = state.State;
     pub const interpreter = @import("evm/interpreter.zig");
+    pub const bigint = @import("evm/bigint.zig");
     pub const precompiles = @import("evm/precompiles.zig");
     pub const transaction = @import("evm/transaction.zig");
 };

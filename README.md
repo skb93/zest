@@ -187,8 +187,9 @@ subgroup check (~235 µs/pair). ecrecover: libsecp256k1 is ~3.8× faster than th
 
 ```sh
 zig build                 # → zig-out/bin/zest   (Zig 0.17.1)
-zig build test            # unit + official vectors
+zig build test            # unit + official vectors + fuzz-target regression inputs
 zig build test -Dvectors=/path/to/ethereum-tests
+zig build fuzz            # → zig-out/bin/zest-fuzz (ReleaseSafe differential fuzzer, see HANDOFF.md)
 ```
 
 Vectors: sparse checkout of `ethereum/tests` (`RLPTests`, `TrieTests`) at `../zest-vectors/ethereum-tests`.
