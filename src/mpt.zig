@@ -25,7 +25,17 @@ const key_nibbles = 64;
 const Kind = enum { leaf, ext, branch, hashed };
 
 /// Known trie nodes by hash (RLP payloads; e.g. an execution witness).
-pub const NodeMap = std.AutoHashMapUnmanaged(Hash, []const u8);
+pub const NodeMap = std.HashMapUnmanaged(Hash, []const u8, NodeMapContext, std.hash_map.default_max_load_percentage);
+/// Keys are Keccak-256 outputs, so their first 8 bytes are already a uniform
+/// hash (no weaker against crafted keys than the unseeded Wyhash of AutoContext).
+pub const NodeMapContext = struct {
+    pub fn hash(_: NodeMapContext, k: Hash) u64 {
+        return std.mem.readInt(u64, k[0..8], .little);
+    }
+    pub fn eql(_: NodeMapContext, a: Hash, b: Hash) bool {
+        return std.mem.eql(u8, &a, &b);
+    }
+};
 pub const NodeError = Allocator.Error || rlp.Error || error{ BadTrieNode, MissingTrieNode };
 
 /// Diagnostics for this thread's last `error.MissingTrieNode`: the unknown node
@@ -294,6 +304,7 @@ pub const Trie = struct {
 
     /// Decode `item` into `f` (overwriting all of it; the result is dirty).
     fn fill(t: *Trie, f: *Full, item: rlp.Item) NodeError!void {
+        if (item.kind == .list and try t.fillBranch(f, item.payload)) return;
         var it = try item.list();
         var items: [17]rlp.Item = undefined;
         var len: usize = 0;
@@ -340,6 +351,42 @@ pub const Trie = struct {
             if (plen == 0) return error.BadTrieNode; // empty extension
             f.body = .{ .ext = (try t.childFrom(items[1])) orelse return error.BadTrieNode };
         }
+    }
+
+    /// Fast path for the common witness node: a branch whose 16 children are
+    /// each empty (0x80), a hash (0xa0 + 32 bytes) or a short embedded list,
+    /// followed by an empty value. Returns false (having allocated nothing) for
+    /// anything else, which then takes the generic, fully checked decode in
+    /// `fill`; every node accepted here decodes identically there.
+    fn fillBranch(t: *Trie, f: *Full, p: []const u8) NodeError!bool {
+        var off: [16]usize = undefined;
+        var pos: usize = 0;
+        for (&off) |*o| {
+            if (pos >= p.len) return false;
+            o.* = pos;
+            const b = p[pos];
+            if (b == 0x80) {
+                pos += 1;
+            } else if (b == 0xa0) {
+                pos += 33;
+            } else if (b >= 0xc0 and b <= 0xc0 + 30) { // embedded: < 32 bytes in all
+                pos += 1 + @as(usize, b - 0xc0);
+            } else return false;
+        }
+        if (pos + 1 != p.len or p[pos] != 0x80) return false;
+        f.* = .{ .node = .{ .kind = .branch }, .body = .{ .branch = @splat(null) } };
+        var live: usize = 0;
+        for (off, 0..) |o, i| {
+            const b = p[o];
+            if (b == 0x80) continue;
+            live += 1;
+            f.body.branch[i] = if (b == 0xa0)
+                try t.hashedNode(p[o + 1 ..][0..32].*)
+            else
+                try t.childFrom(.{ .kind = .list, .payload = p[o + 1 ..][0 .. b - 0xc0], .raw = p[o..][0 .. 1 + @as(usize, b - 0xc0)] });
+        }
+        if (live < 2) return error.BadTrieNode; // non-canonical: would be collapsed
+        return true;
     }
 
     fn setPath(f: *Full, path: []const u8) void {
@@ -696,7 +743,9 @@ fn exportNodes(t: *Trie, n: *Node, out: *NodeMap, ar: Allocator) !usize {
     var buf: [stack_enc]u8 = undefined;
     const enc = try t.encode(f, &buf);
     const ref = NodeRef.of(enc);
-    try testing.expectEqualDeep(n.cached, ref);
+    // The cached ref matches a fresh encoding (bytes past `len` are undefined).
+    try testing.expectEqual(ref.is_hash, n.cached.is_hash);
+    try testing.expectEqualSlices(u8, ref.buf[0..ref.len], n.cached.buf[0..n.cached.len]);
     if (ref.is_hash) try out.put(ar, ref.buf, try ar.dupe(u8, enc)) else embedded += 1;
     return embedded;
 }
@@ -850,7 +899,7 @@ test "partial trie: non-canonical witness nodes are rejected" {
     var long_hp: [33]u8 = @splat(0x33);
     long_hp[0] = 0x20; // even leaf, 64 nibbles
 
-    var cases: [4][]u8 = undefined;
+    var cases: [7][]u8 = undefined;
     var b: std.ArrayList(u8) = .empty;
     // 1. A branch with a single child.
     try rlp.appendListHeader(&b, ar, 33 + 16);
@@ -880,6 +929,26 @@ test "partial trie: non-canonical witness nodes are rejected" {
     try b.appendSlice(ar, &hashref);
     for (0..15) |_| try b.append(ar, 0x80);
     cases[3] = try b.toOwnedSlice(ar);
+    // 5. A branch with a value.
+    try rlp.appendListHeader(&b, ar, 33 * 2 + 14 + 2);
+    try b.appendSlice(ar, &hashref);
+    try b.appendSlice(ar, &hashref);
+    for (0..14) |_| try b.append(ar, 0x80);
+    try b.appendSlice(ar, &.{ 0x81, 0x99 });
+    cases[4] = try b.toOwnedSlice(ar);
+    // 6. A branch child that is neither empty, a 32-byte hash nor a list.
+    try rlp.appendListHeader(&b, ar, 33 + 6 + 15);
+    try b.appendSlice(ar, &hashref);
+    try b.appendSlice(ar, &.{ 0x85, 1, 2, 3, 4, 5 });
+    for (0..15) |_| try b.append(ar, 0x80);
+    cases[5] = try b.toOwnedSlice(ar);
+    // 7. A branch with a one-byte value.
+    try rlp.appendListHeader(&b, ar, 33 * 2 + 14 + 1);
+    try b.appendSlice(ar, &hashref);
+    try b.appendSlice(ar, &hashref);
+    for (0..14) |_| try b.append(ar, 0x80);
+    try b.append(ar, 0x01);
+    cases[6] = try b.toOwnedSlice(ar);
 
     for (cases) |raw| {
         var nodes: NodeMap = .empty;
