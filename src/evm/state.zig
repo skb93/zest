@@ -78,6 +78,8 @@ const AccountPre = struct {
     /// until the block is finalised or rolled back).
     moved_storage: ?Storage = null,
     deleted_in_block: bool = false,
+    /// `syncTries` changed this account's storage trie in this block.
+    storage_changed: bool = false,
 };
 
 /// EIP-7702 delegation designator prefix.
@@ -90,8 +92,11 @@ pub fn delegationTarget(code: []const u8) ?Address {
 
 pub const State = struct {
     gpa: Allocator,
-    /// Owns code bytes and log payloads; freed with the state.
+    /// Owns code bytes; freed with the state.
     arena: std.heap.ArenaAllocator,
+    /// Owns log payloads (topics, data). They stay valid until the block is
+    /// finalised or rolled back (`clearUndo`), or until `deinit`.
+    log_arena: std.heap.ArenaAllocator,
     accounts: std.AutoHashMapUnmanaged(Address, Account) = .empty,
     journal: std.ArrayList(Entry) = .empty,
 
@@ -115,6 +120,8 @@ pub const State = struct {
     storage_tries: std.AutoHashMapUnmanaged(Address, mpt.Trie) = .empty,
     /// Witness mode: the tries are partial (`mpt.Trie.fromRoot`) and expand from these nodes.
     witness_nodes: ?*const mpt.NodeMap = null,
+    /// `syncTries` ran since the last `clearUndo`: the tries may hold this block's values.
+    tries_synced: bool = false,
 
     // Disk mode.
     backend: ?*statedb.Db = null,
@@ -124,7 +131,7 @@ pub const State = struct {
     cache_limit: usize = 200_000,
 
     pub fn init(gpa: Allocator) State {
-        return .{ .gpa = gpa, .arena = .init(gpa) };
+        return .{ .gpa = gpa, .arena = .init(gpa), .log_arena = .init(gpa) };
     }
 
     /// Deep copy (accounts, storage, code). Used to execute a block
@@ -167,6 +174,7 @@ pub const State = struct {
         s.absent.deinit(s.gpa);
         s.code_cache.deinit(s.gpa);
         s.arena.deinit();
+        s.log_arena.deinit();
     }
 
     /// Use `db` as the backing store (disk mode). The state must be empty.
@@ -399,7 +407,7 @@ pub const State = struct {
     }
 
     pub fn addLog(s: *State, addr: Address, topics: []const Hash, data: []const u8) !void {
-        const ar = s.arena.allocator();
+        const ar = s.log_arena.allocator();
         try s.logs.append(s.gpa, .{
             .address = addr,
             .topics = try ar.dupe(Hash, topics),
@@ -529,6 +537,8 @@ pub const State = struct {
         for (s.block_accounts.values()) |*pre| if (pre.moved_storage) |*ms| ms.deinit(s.gpa);
         s.block_accounts.clearRetainingCapacity();
         s.block_slots.clearRetainingCapacity();
+        s.tries_synced = false;
+        _ = s.log_arena.reset(.{ .retain_with_limit = 1 << 20 });
     }
 
     fn accountLeaf(buf: *std.ArrayList(u8), gpa: Allocator, a: *const Account, sroot: *const Hash) !void {
@@ -606,19 +616,27 @@ pub const State = struct {
 
     /// Push every key changed in this block into the tries.
     fn syncTries(s: *State) !void {
+        // Before the first sync of a block the tries hold the block-start state, so
+        // a slot or account back at its block-start value needs no trie update
+        // (in a partial trie that also avoids expanding its path). Once synced,
+        // every key is pushed (`rollbackBlock` after `commitRoot`).
+        const skip_unchanged = !s.tries_synced;
+        s.tries_synced = true;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(s.gpa);
-        for (s.block_slots.keys()) |slot| {
+        for (s.block_slots.keys(), s.block_slots.values()) |slot, v0| {
             const a = s.accounts.getPtr(slot.addr) orelse continue;
-            const pre = s.block_accounts.get(slot.addr).?;
+            const pre = s.block_accounts.getPtr(slot.addr).?;
             if (!pre.existed or pre.deleted_in_block) continue; // rebuilt in full below
+            const v = a.storage.get(slot.key) orelse 0;
+            if (skip_unchanged and v == v0) continue;
+            pre.storage_changed = true;
             const gop = try s.storage_tries.getOrPut(s.gpa, slot.addr);
             if (!gop.found_existing) gop.value_ptr.* = if (s.witness_nodes) |wn|
                 try mpt.Trie.fromRoot(s.gpa, a.storage_root, wn)
             else
                 mpt.Trie.init(s.gpa);
             const k = P.keccak(&P.u256ToBytes(slot.key));
-            const v = a.storage.get(slot.key) orelse 0;
             if (v == 0) {
                 try gop.value_ptr.delete(&k);
             } else {
@@ -629,6 +647,8 @@ pub const State = struct {
         for (s.block_accounts.keys(), s.block_accounts.values()) |addr, pre| {
             const key = P.keccak(&addr);
             if (s.accounts.getPtr(addr)) |a| {
+                if (skip_unchanged and pre.existed and !pre.deleted_in_block and !pre.storage_changed and
+                    a.nonce == pre.nonce and a.balance == pre.balance and std.mem.eql(u8, &a.code_hash, &pre.code_hash)) continue;
                 if (!pre.existed or pre.deleted_in_block) try s.rebuildStorageTrie(addr, a, &buf);
                 const sroot = try s.storageRootFor(addr);
                 try accountLeaf(&buf, s.gpa, a, &sroot);
@@ -848,4 +868,42 @@ pub fn logsHash(gpa: Allocator, logs: []const Log) !Hash {
     }
     rlp.endList(&enc, m);
     return P.keccak(enc.items);
+}
+
+test "syncTries: unchanged keys skipped, rollback after commitRoot restores the root" {
+    const gpa = std.testing.allocator;
+    var s = State.init(gpa);
+    defer s.deinit();
+    const a1: Address = @splat(0x11);
+    const a2: Address = @splat(0x22);
+    (try s.getOrCreate(a1)).balance = 5;
+    try s.sstore(a1, 1, 7);
+    (try s.getOrCreate(a2)).nonce = 1;
+    s.endTx();
+    try s.enableTracking();
+    const r0 = try s.stateRoot(gpa);
+    try std.testing.expectEqual(r0, try s.commitRoot());
+    try s.finalizeBlock();
+
+    // A block whose writes all end at their block-start values.
+    try s.sstore(a1, 1, 9);
+    try s.sstore(a1, 1, 7);
+    try s.addBalance(a2, 0);
+    s.endTx();
+    try std.testing.expectEqual(r0, try s.commitRoot());
+    try s.finalizeBlock();
+
+    // A block rejected after its root was computed (e.g. wrong header state root):
+    // the rollback must push the block-start values back into the tries.
+    try s.sstore(a1, 1, 8);
+    try s.sstore(a1, 2, 3);
+    try s.addBalance(a1, 1);
+    try s.addBalance(a2, 0);
+    s.endTx();
+    const r1 = try s.commitRoot();
+    try std.testing.expectEqual(try s.stateRoot(gpa), r1);
+    try std.testing.expect(!std.mem.eql(u8, &r0, &r1));
+    try s.rollbackBlock();
+    try std.testing.expectEqual(r0, try s.stateRoot(gpa));
+    try std.testing.expectEqual(r0, try s.commitRoot());
 }
