@@ -129,6 +129,16 @@ witness lists (e.g. block 26,359,721: 642 account / 1,676 slot reads vs
 627 accounts / 1,281 non-zero slots listed) — so laziness saves almost no loading; the gain is
 correctness (unprovable reads are hard errors). Peak RSS 62 → 74 MB (proof paths stay expanded).
 
+Interpreter round 2 (11-07, 09294e0 → 8746656): `sudo perf stat -e instructions:u` of
+`zest-import --repeat 4` minus `--repeat 1` (= 3 executions of the 50 blocks) 65.81 G → 60.90 G
+(−7.5%); cycles in `evm.interpreter.*` (perf record, 2–3 alternated runs) 16.4–16.8 G → 14.3–14.7 G
+(−13%); `taskset -c 36 zest-import --repeat 3` exec+root, old/new alternated 4×: 5.14–5.44 s →
+4.85–5.22 s (279–295 → 291–313 Mgas/s, every pair faster, mean −4.3%). From: padded code + an
+instruction pointer (no end-of-code checks), sp/gas/ip kept in registers (`run` specialised per fork,
+not inlined), inline in-bounds MLOAD/MSTORE, zero-value CALL/STATICCALL touching only empty targets,
+8-byte op-table entries, and 2-by-1 limb division by reciprocal in `bigint` (MULMOD −29–40%,
+DIV u256/u64 −45% in a microbenchmark).
+
 
 `zig build -Doptimize=ReleaseFast && taskset -c 6 zig-out/bin/zest-bench` (Xeon Gold 6246, one core,
 median of 7 batches). BN254 history:
