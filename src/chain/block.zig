@@ -234,7 +234,7 @@ pub const ExecError = Invalid || interp.Internal || error{
     SystemContractCallFailed,
 };
 
-fn blockEnv(cfg: *const Config, h: *const Header, hashes: []const Hash) interp.BlockEnv {
+fn blockEnv(cfg: *const Config, h: *const Header, hashes: []const Hash, hashes_base: u64) interp.BlockEnv {
     return .{
         .fork = cfg.fork,
         .coinbase = h.coinbase,
@@ -247,6 +247,7 @@ fn blockEnv(cfg: *const Config, h: *const Header, hashes: []const Hash) interp.B
         .chain_id = cfg.chain_id,
         .max_blobs_per_block = cfg.blobs.max,
         .block_hashes = hashes,
+        .block_hashes_base = hashes_base,
     };
 }
 
@@ -319,11 +320,12 @@ fn depositData(out: *std.ArrayList(u8), ar: Allocator, data: []const u8) !void {
 }
 
 /// Execute `block` on `st` (which the caller has cloned) and verify every
-/// commitment in its header. `hashes` holds canonical hashes 0..number-1.
-pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, block: *const Block, hashes: []const Hash, raw_len: usize) ExecError!void {
+/// commitment in its header. `hashes` holds the canonical hashes of blocks
+/// `hashes_base`..number-1 (BLOCKHASH needs at most the last 256).
+pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, block: *const Block, hashes: []const Hash, hashes_base: u64, raw_len: usize) ExecError!void {
     const h = &block.header;
     if (cfg.fork.atLeast(.osaka) and raw_len > max_block_size) return error.BlockTooLarge;
-    const env = blockEnv(cfg, h, hashes);
+    const env = blockEnv(cfg, h, hashes, hashes_base);
 
     // System calls at block start (EIP-4788, EIP-2935); absence of code is not an error.
     _ = try systemCall(gpa, ar, st, env, beacon_roots_address, &h.parent_beacon_block_root);

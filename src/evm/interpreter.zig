@@ -41,9 +41,13 @@ pub const BlockEnv = struct {
     chain_id: u256,
     /// Blob limits from the fork's blob schedule (EIP-7691/7840).
     max_blobs_per_block: u64 = 9,
-    /// Canonical hashes indexed by block number (BLOCKHASH). Null in state
-    /// tests, which define BLOCKHASH(n) = keccak256(decimal(n)).
+    /// Canonical hashes indexed by block number minus `block_hashes_base`
+    /// (BLOCKHASH). Null in state tests, which define BLOCKHASH(n) =
+    /// keccak256(decimal(n)).
     block_hashes: ?[]const Hash = null,
+    /// Block number of `block_hashes[0]` (0 = from genesis; a witness import
+    /// passes only the last ≤ 256 hashes).
+    block_hashes_base: u64 = 0,
 };
 
 pub const TxEnv = struct {
@@ -693,8 +697,8 @@ const Frame = struct {
                     if (n >= cur or cur - n > 256) {
                         f.top().* = 0;
                     } else if (evm.block.block_hashes) |hs| {
-                        const i: usize = @intCast(n);
-                        f.top().* = if (i < hs.len) P.u256FromBytes(&hs[i]) else 0;
+                        const base = evm.block.block_hashes_base;
+                        f.top().* = if (n >= base and n - base < hs.len) P.u256FromBytes(&hs[@intCast(n - base)]) else 0;
                     } else {
                         // State tests define BLOCKHASH(n) = keccak256(decimal(n)).
                         var nb: [24]u8 = undefined;

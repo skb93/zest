@@ -320,7 +320,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, net: Network) !?[]const 
             return try std.fmt.allocPrint(ar, "block {d}: header rejected: {t}", .{ bi, e });
         };
 
-        blk.execute(gpa, ar, cfg, &st, &block, hashes.items, raw.len) catch |e| {
+        blk.execute(gpa, ar, cfg, &st, &block, hashes.items, 0, raw.len) catch |e| {
             if (e == error.StateStore) return "state store failure";
             try st.rollbackBlock();
             if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))

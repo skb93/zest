@@ -113,6 +113,8 @@ pub const State = struct {
     block_slots: std.AutoArrayHashMapUnmanaged(SlotKey, u256) = .empty,
     account_trie: ?mpt.Trie = null,
     storage_tries: std.AutoHashMapUnmanaged(Address, mpt.Trie) = .empty,
+    /// Witness mode: the tries are partial (`mpt.Trie.fromRoot`) and expand from these nodes.
+    witness_nodes: ?*const mpt.NodeMap = null,
 
     // Disk mode.
     backend: ?*statedb.Db = null,
@@ -549,7 +551,9 @@ pub const State = struct {
             var t = kv.value;
             t.deinit();
         }
-        if (a.storage.count() == 0) return;
+        // Witness mode keeps an explicit (possibly empty) trie: without one,
+        // `storageRootFor` would fall back to the account's pre-block root.
+        if (a.storage.count() == 0 and s.witness_nodes == null) return;
         var t = mpt.Trie.init(s.gpa);
         errdefer t.deinit();
         var it = a.storage.iterator();
@@ -561,7 +565,11 @@ pub const State = struct {
     }
 
     fn storageRootFor(s: *State, addr: Address) !Hash {
-        const t = s.storage_tries.getPtr(addr) orelse return trie.empty_root;
+        const t = s.storage_tries.getPtr(addr) orelse {
+            // Witness mode: storage untouched this block keeps its pre-block root.
+            if (s.witness_nodes != null) if (s.accounts.getPtr(addr)) |a| return a.storage_root;
+            return trie.empty_root;
+        };
         return t.rootHash();
     }
 
@@ -585,6 +593,17 @@ pub const State = struct {
         s.tracking = true;
     }
 
+    /// Stateless execution: the pre-state holds only what an execution witness
+    /// proves (loaded by the caller, each account with its `storage_root`), and
+    /// the tries start as partial tries at `state_root` that expand from `nodes`
+    /// on the paths a block changes. `nodes` must outlive the state.
+    pub fn enableWitnessTracking(s: *State, state_root: Hash, nodes: *const mpt.NodeMap) !void {
+        std.debug.assert(s.backend == null and !s.tracking);
+        s.account_trie = try mpt.Trie.fromRoot(s.gpa, state_root, nodes);
+        s.witness_nodes = nodes;
+        s.tracking = true;
+    }
+
     /// Push every key changed in this block into the tries.
     fn syncTries(s: *State) !void {
         var buf: std.ArrayList(u8) = .empty;
@@ -594,7 +613,10 @@ pub const State = struct {
             const pre = s.block_accounts.get(slot.addr).?;
             if (!pre.existed or pre.deleted_in_block) continue; // rebuilt in full below
             const gop = try s.storage_tries.getOrPut(s.gpa, slot.addr);
-            if (!gop.found_existing) gop.value_ptr.* = mpt.Trie.init(s.gpa);
+            if (!gop.found_existing) gop.value_ptr.* = if (s.witness_nodes) |wn|
+                try mpt.Trie.fromRoot(s.gpa, a.storage_root, wn)
+            else
+                mpt.Trie.init(s.gpa);
             const k = P.keccak(&P.u256ToBytes(slot.key));
             const v = a.storage.get(slot.key) orelse 0;
             if (v == 0) {
@@ -612,6 +634,9 @@ pub const State = struct {
                 try accountLeaf(&buf, s.gpa, a, &sroot);
                 try s.account_trie.?.put(&key, buf.items);
             } else {
+                // Absent before and after (e.g. SYSTEM_ADDRESS after a system call):
+                // nothing to delete, and a partial trie may hold no proof for it.
+                if (!pre.existed) continue;
                 try s.account_trie.?.delete(&key);
                 if (s.storage_tries.fetchRemove(addr)) |kv| {
                     var t = kv.value;

@@ -54,7 +54,11 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    log; disk-backed store (`src/db/`: LMDB 0.9.33, hashed flat state, pruned branch records, stream
    builder with opaque subtrees). All blockchain tests pass on disk with a cold cache and a per-block
    cross-check against a from-scratch root of the flat tables.
-5. **Engine-side import** — import mainnet blocks from a local reth over RPC, compare roots, benchmark ms/block.
+5. 🚧 **Engine-side import** — ✅ **5a stateless mainnet import** (`zest-import`): real mainnet blocks
+   executed from reth execution witnesses (fetched read-only over reth's IPC socket by
+   `tools/fetch-witness.py`) on *partial* tries (`mpt.Trie.fromRoot`: unknown subtrees stay as hashes
+   and expand on demand), every header commitment incl. the exact mainnet state root reproduced.
+   Next: 5b full-state import into the disk store (needs a state bootstrap: snap or a reth export).
 6. **devp2p / snap** — RLPx, discv4/discv5, eth/68+ and snap sync.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first.

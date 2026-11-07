@@ -76,6 +76,17 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(blocktest);
 
+    const import_tool = b.addExecutable(.{
+        .name = "zest-import",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/import.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(import_tool);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();

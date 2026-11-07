@@ -35,7 +35,15 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (s
    `--fork` of the fork it ends in. Mutation check: switch at 15,001 instead of 15,000 → 33 Osaka failures.
    Production code still takes one `Config`; M5 needs the same per-block choice from a chain spec.
 2. **Side chains / reorgs**: the block runner requires each block to extend the head.
-3. **Milestone 5: import from the local reth** over RPC (read-only!), using `State.attach(db)`.
+3. **Milestone 5: import from the local reth.** ✅ **5a (11-07): stateless witness import.**
+   `sudo python3 -I tools/fetch-witness.py <dir> <first> <count>` → `zest-import <dir>`. reth's HTTP
+   RPC has no `debug` namespace; its IPC socket (`/proc/<pid>/root/tmp/reth.ipc`, host-only) serves
+   `debug_executionWitness` + `debug_getRawBlock` + `eth_config` with no config change. Witness keys
+   = addresses (20 B) + slots (32 B); slots are matched to accounts by proof walks (`mpt.lookup`).
+   Lessons: witnesses omit bytecode that execution never loads (keep the code hash, empty body);
+   a touched-but-never-existing account (SYSTEM_ADDRESS after system calls) must not be deleted
+   from the trie (no-op, and the witness has no absence proof for it).
+   **5b (open): full-state import** into the disk store, using `State.attach(db)`.
    Needs: a head/genesis bootstrap (no snap yet → start from a small chain or a state export),
    changesets for reorgs (today a committed block cannot be undone), cache eviction smarter than
    "drop everything above `cache_limit`".
