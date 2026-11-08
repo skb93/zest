@@ -5,6 +5,7 @@
 //! cannot serve with empty responses, and skips gossip (tx announcements, BlockRangeUpdate).
 
 const std = @import("std");
+const snap = @import("snap.zig");
 const secp = @import("secp.zig");
 const proto = @import("proto.zig");
 const eth = @import("eth.zig");
@@ -116,6 +117,8 @@ pub const Network = struct {
 };
 
 pub const our_caps = [_]proto.Cap{ .{ .name = "eth", .version = 68 }, .{ .name = "eth", .version = 69 } };
+/// `our_caps` + snap/1 (`Peer.want_snap`).
+pub const our_caps_snap = our_caps ++ [_]proto.Cap{.{ .name = "snap", .version = snap.version }};
 
 pub const Peer = struct {
     gpa: Allocator,
@@ -133,6 +136,9 @@ pub const Peer = struct {
     caps_raw: [1024]u8 = undefined,
     n_caps: usize = 0,
     eth_version: u64 = 0,
+    /// Offer snap/1 in Hello (set before `hello`); `snap_version` = negotiated (0 = none).
+    want_snap: bool = false,
+    snap_version: u64 = 0,
     status: proto.Status = undefined,
     next_id: u64,
     timeout_ms: i64,
@@ -209,7 +215,8 @@ pub const Peer = struct {
 
     /// Hello exchange (copies the peer's client id and caps), eth version negotiation.
     pub fn hello(self: *Peer, client_id: []const u8, our_pub: secp.PublicKey) !void {
-        const h = try proto.encodeHello(self.gpa, .{ .version = proto.p2p_version, .client_id = client_id, .caps = &our_caps, .listen_port = 0, .id = our_pub });
+        const ours: []const proto.Cap = if (self.want_snap) &our_caps_snap else &our_caps;
+        const h = try proto.encodeHello(self.gpa, .{ .version = proto.p2p_version, .client_id = client_id, .caps = ours, .listen_port = 0, .id = our_pub });
         defer self.gpa.free(h);
         try self.conn.write(proto.MsgId.hello, h);
         self.tr.setTimeout(self.timeout_ms);
@@ -238,6 +245,7 @@ pub const Peer = struct {
             self.disconnect(.useless_peer);
             return error.NoSharedEth;
         };
+        if (self.want_snap) self.snap_version = proto.sharedVersion(ours, self.caps(), "snap") orelse 0;
     }
 
     pub fn caps(self: *const Peer) []const proto.Cap {
@@ -344,6 +352,17 @@ pub const Peer = struct {
     /// Send an eth message (`code` relative to the eth offset).
     pub fn sendEth(self: *Peer, code: u64, payload: []const u8) !void {
         try self.conn.write(ethCode(code), payload);
+    }
+
+    /// Message id (relative to the p2p base, like eth codes) of snap message `code`: snap's
+    /// ids follow eth's (capabilities in alphabetical order).
+    pub fn snapRel(self: *const Peer, code: u64) u64 {
+        return snap.ethLength(self.eth_version) + code;
+    }
+
+    /// Send a snap message (`code` relative to the snap offset).
+    pub fn sendSnap(self: *Peer, code: u64, payload: []const u8) !void {
+        try self.conn.write(ethCode(self.snapRel(code)), payload);
     }
 
     pub fn sendPing(self: *Peer) !void {

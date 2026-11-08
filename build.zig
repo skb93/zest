@@ -14,16 +14,6 @@ pub fn build(b: *std.Build) void {
     const zest = zestModule(b, target, optimize, setup);
     b.modules.put(b.graph.arena, "zest", zest) catch @panic("OOM");
 
-    const exe = b.addExecutable(.{
-        .name = "zest",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "zest", .module = zest }},
-        }),
-    });
-    b.installArtifact(exe);
 
     const statetest = b.addExecutable(.{
         .name = "zest-statetest",
@@ -46,6 +36,18 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(txtest);
+
+    const tracetest = b.addExecutable(.{
+        .name = "zest-tracetest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/tracetest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(tracetest);
+    b.step("tracetest", "Build only zig-out/bin/zest-tracetest").dependOn(&b.addInstallArtifact(tracetest, .{}).step);
 
     const bench = b.addExecutable(.{
         .name = "zest-bench",
@@ -105,6 +107,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(buildtest);
 
+    const kzgtest = b.addExecutable(.{
+        .name = "zest-kzgtest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/kzgtest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(kzgtest);
+    b.step("kzgtest", "Build only zig-out/bin/zest-kzgtest").dependOn(&b.addInstallArtifact(kzgtest, .{}).step);
+
     const import_tool = b.addExecutable(.{
         .name = "zest-import",
         .root_module = b.createModule(.{
@@ -115,6 +129,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(import_tool);
+    b.step("import", "Build only zig-out/bin/zest-import").dependOn(&b.addInstallArtifact(import_tool, .{}).step);
 
     const p2p_probe = b.addExecutable(.{
         .name = "zest-p2p-probe",
@@ -147,10 +162,22 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(p2p_sync);
+    const snap_sync = b.addExecutable(.{
+        .name = "zest-snap-sync",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/snap_sync.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(snap_sync);
     const p2p_step = b.step("p2p", "Build only zest-p2p-probe, zest-p2p-crawl and zest-p2p-sync");
     p2p_step.dependOn(&b.addInstallArtifact(p2p_probe, .{}).step);
     p2p_step.dependOn(&b.addInstallArtifact(p2p_crawl, .{}).step);
     p2p_step.dependOn(&b.addInstallArtifact(p2p_sync, .{}).step);
+    p2p_step.dependOn(&b.addInstallArtifact(snap_sync, .{}).step);
+    b.step("sync", "Build only zig-out/bin/zest-p2p-sync").dependOn(&b.addInstallArtifact(p2p_sync, .{}).step);
 
     // Engine API server + its HTTP replay driver.
     const commit = b.option([]const u8, "commit", "8 hex digits reported by engine_getClientVersionV1") orelse "00000000";
@@ -170,6 +197,34 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(engine_server);
+
+    // The node binary (src/node) and its restart / kill test driver.
+    const exe = b.addExecutable(.{
+        .name = "zest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/zest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zest", .module = zest },
+                .{ .name = "build_options", .module = engine_opts.createModule() },
+            },
+        }),
+    });
+    b.installArtifact(exe);
+    const nodetest = b.addExecutable(.{
+        .name = "zest-nodetest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/nodetest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(nodetest);
+    const node_step = b.step("node", "Build only zig-out/bin/zest and zest-nodetest");
+    node_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    node_step.dependOn(&b.addInstallArtifact(nodetest, .{}).step);
 
     const rpcreplay = b.addExecutable(.{
         .name = "zest-rpcreplay",
@@ -213,6 +268,7 @@ pub fn build(b: *std.Build) void {
     // Unit tests embedded in the library sources.
     const test_filters = b.option([]const []const u8, "test-filter", "Run only unit tests whose name contains this") orelse &.{};
     const unit = b.addRunArtifact(b.addTest(.{ .root_module = zest, .filters = test_filters }));
+    b.step("unit", "Run only the unit tests (with -Dtest-filter=…)").dependOn(&unit.step);
 
     // Conformance tests against the official vectors.
     const opts = b.addOptions();

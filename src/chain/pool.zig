@@ -15,15 +15,20 @@
 //!     cap and the tip by ≥ `price_bump_percent` (10 %, as geth), else rejected;
 //!   * at most `max_per_sender` txs per sender and `max_total` overall (no
 //!     eviction: a full pool rejects).
-//!   * **Blob transactions (type 3) are rejected** (`error.BlobTxUnsupported`):
-//!     a proposer must hand the CL the blobs, commitments and proofs of every
-//!     blob tx it includes (`blobsBundle`), so a blob tx is only usable in its
-//!     network form with a sidecar (EIP-4844; Osaka: cell proofs, EIP-7594), and
-//!     checking that sidecar needs KZG blob/cell verification zest does not
-//!     wire up yet. Rejecting keeps every built payload's bundle complete (it is
-//!     always empty). `Options.accept_blobs_without_sidecar` is a test switch
-//!     for the builder harness only (blob txs from fixtures, which have no
-//!     blobs); a node never sets it.
+//!   * **Blob transactions (type 3)** are accepted only in their network form
+//!     (`blobtx`: EIP-4844 blobs + commitments + proofs, or the Osaka EIP-7594
+//!     form with 128 cell proofs per blob) and go to the blob pool
+//!     (`blobpool.BlobPool`, `Pool.blobs`: KZG-verified sidecars, gapless nonces,
+//!     +100 % replacement bump, cumulative balance, 16 per account, byte cap with
+//!     fee-ranked eviction, limbo for included txs; see that file). The shared
+//!     checks above run first, except the fee cap >= base fee rule (the blob pool
+//!     ranks underpriced txs instead, as geth). A canonical type-3 tx without a
+//!     sidecar is rejected (`error.BlobSidecarMissing`): a proposer must hand the
+//!     CL the blobs of every blob tx it includes (`blobsBundle`).
+//!     `Options.accept_blobs_without_sidecar` is a test switch for the builder
+//!     harness only (fixture blob txs, which have no blobs: they go to the plain
+//!     pool); a node never sets it. A sender has either plain or blob txs pooled,
+//!     never both (`error.AccountReserved`, geth's address reservation).
 //!
 //! Ordering for the builder (`Iterator`): per sender strictly by nonce, the
 //! candidate being the tx whose nonce equals the account nonce in the block
@@ -34,7 +39,10 @@
 //! of the block (`pop`, as geth's `commitTransactions`).
 //!
 //! Inclusion: `removeIncluded(block)` drops, per sender of each included tx,
-//! every pooled tx with a nonce ≤ the included one. Reorgs do not re-inject.
+//! every pooled tx with a nonce ≤ the included one (blob txs: into the blob
+//! pool's limbo). `onNewHead(st, cfg, head)` re-validates against a new head
+//! (plain txs: stale nonces dropped; blob txs: see `blobpool`, incl. limbo
+//! re-injection after a reorg). Plain txs of dropped blocks are not re-injected.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -45,6 +53,8 @@ const txdec = @import("tx.zig");
 const state_mod = @import("../evm/state.zig");
 const evm_tx = @import("../evm/transaction.zig");
 const interp = @import("../evm/interpreter.zig");
+const blobtx = @import("blobtx.zig");
+pub const blobpool = @import("blobpool.zig");
 const State = state_mod.State;
 const Address = P.Address;
 const Hash = P.Hash;
@@ -55,10 +65,16 @@ pub const Options = struct {
     price_bump_percent: u64 = 10,
     /// Test only (see the file comment).
     accept_blobs_without_sidecar: bool = false,
+    blob: blobpool.Options = .{},
 };
 
-pub const AddError = txdec.Error || error{
-    BlobTxUnsupported,
+pub const AddError = txdec.Error || blobpool.AddError || error{
+    BlobSidecarMissing,
+    NotNetworkForm,
+    UnsupportedWrapperVersion,
+    InvalidSidecarItem,
+    MalformedBlob,
+    AccountReserved,
     AlreadyKnown,
     NonceTooLow,
     NonceMax,
@@ -77,7 +93,20 @@ pub const AddError = txdec.Error || error{
 /// Human-readable reason for an `eth_sendRawTransaction` error.
 pub fn reason(e: AddError) []const u8 {
     return switch (e) {
-        error.BlobTxUnsupported => "blob transactions are not accepted (no blob sidecar support)",
+        error.BlobSidecarMissing => "blob transaction without sidecar (send the network form)",
+        error.NotNetworkForm, error.InvalidSidecarItem => "invalid blob transaction sidecar encoding",
+        error.UnsupportedWrapperVersion => "unsupported blob sidecar wrapper version",
+        error.AccountReserved => "address already reserved (plain and blob txs cannot be mixed)",
+        error.BlobTxNoBlobs => "blobless blob transaction",
+        error.TooManyBlobs => "too many blobs in transaction",
+        error.InvalidVersionedHash => "invalid blob versioned hash version",
+        error.SidecarVersionNotActive => "blob sidecar version not valid at this fork",
+        error.SidecarCountMismatch => "blob sidecar counts do not match the versioned hashes",
+        error.VersionedHashMismatch => "blob versioned hash does not match its commitment",
+        error.InvalidBlobProof, error.MalformedBlob => "invalid blob proof",
+        error.TrustedSetupLoadFailed => "kzg trusted setup unavailable",
+        error.NonceGap => "nonce too high (blob transactions must be gapless)",
+        error.Underpriced => "blob pool full: transaction underpriced",
         error.AlreadyKnown => "already known",
         error.NonceTooLow => "nonce too low",
         error.NonceMax => "nonce has max value",
@@ -103,6 +132,12 @@ pub const Entry = struct {
     d: txdec.Decoded,
     /// Arrival order (tie-break between equal tips).
     seq: u64,
+    /// Blob txs (blob pool entries only): the verified sidecar, in `arena`.
+    sidecar: ?blobtx.Sidecar = null,
+
+    pub fn blobBytes(e: *const Entry) usize {
+        return if (e.sidecar) |*s| s.byteSize() else 0;
+    }
 
     pub fn feeCap(e: *const Entry) u256 {
         return e.d.tx.gas_price orelse e.d.tx.max_fee;
@@ -139,9 +174,11 @@ pub const Pool = struct {
     next_seq: u64 = 0,
     /// Bumped on every change (the builder rebuilds when it moved).
     version: u64 = 0,
+    /// Blob txs (type 3 with sidecars). `count` above is the plain txs only.
+    blobs: blobpool.BlobPool,
 
     pub fn init(gpa: Allocator, opts: Options) Pool {
-        return .{ .gpa = gpa, .opts = opts };
+        return .{ .gpa = gpa, .opts = opts, .blobs = .init(gpa, opts.blob) };
     }
 
     pub fn deinit(p: *Pool) void {
@@ -151,6 +188,7 @@ pub const Pool = struct {
         }
         p.senders.deinit(p.gpa);
         p.by_hash.deinit(p.gpa);
+        p.blobs.deinit();
     }
 
     fn freeEntry(p: *Pool, e: *Entry) void {
@@ -159,13 +197,14 @@ pub const Pool = struct {
     }
 
     pub fn get(p: *const Pool, hash: Hash) ?*const Entry {
-        return p.by_hash.get(hash);
+        return p.by_hash.get(hash) orelse p.blobs.get(hash);
     }
 
     /// Validate `raw` against `st` (the head state; read only), whose block is
     /// `head`, under `cfg` (the fork of the next block), and pool it. Returns
     /// the tx hash.
     pub fn add(p: *Pool, st: *State, cfg: *const blk.Config, head: *const blk.Header, raw: []const u8) AddError!Hash {
+        if (blobtx.isNetworkForm(raw)) return p.addBlob(st, cfg, head, raw);
         const e = try p.gpa.create(Entry);
         e.* = .{ .arena = .init(p.gpa), .d = undefined, .seq = 0 };
         var keep = false;
@@ -174,18 +213,9 @@ pub const Pool = struct {
         e.d = try decodeRaw(ar, try ar.dupe(u8, raw), cfg.chain_id);
         const tx = &e.d.tx;
 
-        if (tx.blob_hashes != null and !p.opts.accept_blobs_without_sidecar) return error.BlobTxUnsupported;
-        if (p.by_hash.contains(e.d.hash)) return error.AlreadyKnown;
-        if (tx.nonce == std.math.maxInt(u64)) return error.NonceMax;
-        if (tx.nonce < st.nonce(tx.sender)) return error.NonceTooLow;
-        const code = st.code(tx.sender);
-        if (code.len != 0 and state_mod.delegationTarget(code) == null) return error.SenderNotEoa;
-        const ig = evm_tx.intrinsicGas(tx);
-        if (tx.gas_limit < ig.gas or tx.gas_limit < ig.floor) return error.IntrinsicGasTooLow;
-        if (tx.gas_limit > head.gas_limit) return error.GasLimitTooHigh;
-        if (cfg.fork.atLeast(.osaka) and tx.gas_limit > evm_tx.max_tx_gas_osaka) return error.GasLimitTooHigh;
-        if (tx.to == null and tx.data.len > interp.max_initcode_size) return error.InitcodeTooLarge;
-        if (tx.gas_price == null and tx.max_priority_fee > tx.max_fee) return error.TipAboveFeeCap;
+        if (tx.blob_hashes != null and !p.opts.accept_blobs_without_sidecar) return error.BlobSidecarMissing;
+        try p.sharedChecks(e, st, cfg, head);
+        if (p.blobs.hasAccount(tx.sender)) return error.AccountReserved;
         if (e.feeCap() < blk.baseFee(head)) return error.FeeCapBelowBaseFee;
         const blob_gas: u64 = if (tx.blob_hashes) |hs| evm_tx.blob_gas_per_blob * hs.len else 0;
         const cost: u512 = @as(u512, tx.gas_limit) * e.feeCap() + tx.value + @as(u512, blob_gas) * tx.max_fee_per_blob_gas;
@@ -224,6 +254,44 @@ pub const Pool = struct {
         return e.d.hash;
     }
 
+    /// Checks common to plain and blob txs (see the file comment).
+    fn sharedChecks(p: *const Pool, e: *const Entry, st: *State, cfg: *const blk.Config, head: *const blk.Header) AddError!void {
+        const tx = &e.d.tx;
+        if (p.by_hash.contains(e.d.hash) or p.blobs.by_hash.contains(e.d.hash)) return error.AlreadyKnown;
+        if (tx.nonce == std.math.maxInt(u64)) return error.NonceMax;
+        if (tx.nonce < st.nonce(tx.sender)) return error.NonceTooLow;
+        const code = st.code(tx.sender);
+        if (code.len != 0 and state_mod.delegationTarget(code) == null) return error.SenderNotEoa;
+        const ig = evm_tx.intrinsicGas(tx);
+        if (tx.gas_limit < ig.gas or tx.gas_limit < ig.floor) return error.IntrinsicGasTooLow;
+        if (tx.gas_limit > head.gas_limit) return error.GasLimitTooHigh;
+        if (cfg.fork.atLeast(.osaka) and tx.gas_limit > evm_tx.max_tx_gas_osaka) return error.GasLimitTooHigh;
+        if (tx.to == null and tx.data.len > interp.max_initcode_size) return error.InitcodeTooLarge;
+        if (tx.gas_price == null and tx.max_priority_fee > tx.max_fee) return error.TipAboveFeeCap;
+    }
+
+    /// A network-form blob tx (`blobtx`) -> the blob pool.
+    fn addBlob(p: *Pool, st: *State, cfg: *const blk.Config, head: *const blk.Header, raw: []const u8) AddError!Hash {
+        const e = try p.gpa.create(Entry);
+        e.* = .{ .arena = .init(p.gpa), .d = undefined, .seq = 0 };
+        var handed = false;
+        defer if (!handed) p.freeEntry(e);
+        const net = blobtx.decode(e.arena.allocator(), raw, cfg.chain_id) catch |x| return switch (x) {
+            error.SidecarCountMismatch, error.VersionedHashMismatch, error.InvalidBlobProof, error.TrustedSetupLoadFailed => error.InvalidSidecarItem,
+            else => |y| y,
+        };
+        e.d = net.d;
+        e.sidecar = net.sidecar;
+        try p.sharedChecks(e, st, cfg, head);
+        if (p.senders.contains(e.d.tx.sender)) return error.AccountReserved;
+        e.seq = p.next_seq;
+        handed = true; // the blob pool owns (and frees) it from here
+        try p.blobs.add(st, cfg, head, e, false);
+        p.next_seq += 1;
+        p.version += 1;
+        return e.d.hash;
+    }
+
     fn bumped(new: u256, old: u256, pct: u64) bool {
         return @as(u512, new) * 100 >= @as(u512, old) * (100 + pct);
     }
@@ -232,6 +300,29 @@ pub const Pool = struct {
     /// tx, all nonces ≤ the included nonce.
     pub fn removeIncluded(p: *Pool, block: *const blk.Block) void {
         for (block.txs) |*d| p.removeUpTo(d.tx.sender, d.tx.nonce);
+        if (p.blobs.removeIncluded(block)) p.version += 1;
+    }
+
+    /// The head moved (new block or reorg) to `head`, state `st`, fork `cfg`:
+    /// plain txs with a nonce below the account nonce are dropped; the blob pool
+    /// re-validates (and re-injects limbo txs a reorg dropped from the chain).
+    pub fn onNewHead(p: *Pool, st: *State, cfg: *const blk.Config, head: *const blk.Header) Allocator.Error!void {
+        var k: usize = 0;
+        while (k < p.senders.count()) {
+            const sender = p.senders.keys()[k];
+            const n0 = st.nonce(sender);
+            const had = p.senders.count();
+            if (n0 > 0) p.removeUpTo(sender, n0 - 1);
+            if (p.senders.count() == had) k += 1;
+        }
+        const r = try p.blobs.onNewHead(st, cfg, head);
+        if (r.changed) p.version += 1;
+    }
+
+    /// Finality reached block `number` (call after `onNewHead`): the blob pool's
+    /// limbo entries at or below it are released.
+    pub fn finalize(p: *Pool, st: *State, number: u64) Allocator.Error!void {
+        if (try p.blobs.finalize(st, number)) p.version += 1;
     }
 
     /// Drop the sender's pooled txs with nonce ≤ `nonce`.
@@ -258,8 +349,10 @@ pub const Pool = struct {
     /// read from it at every `peek`). Memory from `ar`. The pool must not
     /// change while the iterator is in use.
     pub fn iterator(p: *const Pool, ar: Allocator, st: *State, base_fee: u256) Allocator.Error!Iterator {
-        const heads = try ar.alloc(Iterator.Head, p.senders.count());
-        for (heads, p.senders.keys(), p.senders.values()) |*h, sender, list| h.* = .{ .sender = sender, .txs = list.items };
+        const n = p.senders.count();
+        const heads = try ar.alloc(Iterator.Head, n + p.blobs.accounts.count());
+        for (heads[0..n], p.senders.keys(), p.senders.values()) |*h, sender, list| h.* = .{ .sender = sender, .txs = list.items };
+        for (heads[n..], p.blobs.accounts.keys(), p.blobs.accounts.values()) |*h, sender, list| h.* = .{ .sender = sender, .txs = list.items };
         return .{ .heads = heads, .st = st, .base_fee = base_fee };
     }
 };
@@ -304,6 +397,14 @@ pub const Iterator = struct {
         it.cur = best;
         const k = best orelse return null;
         return &it.heads[k].txs[it.heads[k].i].d;
+    }
+
+    /// The sidecar of the candidate `peek` returned (null for plain txs and for
+    /// blob txs admitted without one through the test switch).
+    pub fn sidecar(it: *const Iterator) ?*const blobtx.Sidecar {
+        const k = it.cur orelse return null;
+        const e = it.heads[k].txs[it.heads[k].i];
+        return if (e.sidecar) |*s| s else null;
     }
 
     pub fn shift(it: *Iterator) void {
@@ -500,7 +601,7 @@ test "pool: order by effective tip across senders, nonce within a sender" {
     try testing.expect(it2.peek() == null);
 }
 
-test "pool: blob transactions are rejected unless the test switch is on" {
+test "pool: canonical-form blob transactions are rejected unless the test switch is on" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const ar = arena.allocator();
@@ -516,7 +617,7 @@ test "pool: blob transactions are rejected unless the test switch is on" {
     env.head.gas_used = env.head.gas_limit / 2;
     var pool = Pool.init(testing.allocator, .{});
     defer pool.deinit();
-    try testing.expectError(error.BlobTxUnsupported, pool.add(&env.st, &env.cfg, &env.head, raw));
+    try testing.expectError(error.BlobSidecarMissing, pool.add(&env.st, &env.cfg, &env.head, raw));
     pool.opts.accept_blobs_without_sidecar = true;
     _ = try pool.add(&env.st, &env.cfg, &env.head, raw);
 }

@@ -27,41 +27,67 @@ mainnet last, and mainnet only as a non-validating follower.
 - [x] Disk state store (LMDB, flat state + branch records), per-block changesets + `unwind`
 - [x] Reorgs on disk (tree ↔ `State.unwind`), real block numbers/hashes in commits (11-08; 9,250 forked EEST pairs pass on disk)
 - [x] Chain DB: headers, bodies, receipts, canonical index, tx-hash lookup, block tree persisted — agent 20
-      (`src/db/chaindb.zig`, same LMDB env + txn as the state; format v3)
+      (`src/db/chaindb.zig`, same LMDB env + txn as the state; format v4 since agent 28)
 - [x] Restart recovery: reopen at the last committed block, fork choice restored, crash test (SIGKILL loop) — agent 20
       (`Tree.open`, `zest-crashtest`; incl. `overlap_sync`)
-- [ ] Pruning: ✅ changesets ≤ finalized + side blocks that can no longer be canonical (agent 20);
-      receipts/history expiry (EIP-4444 style) still open (`chaindb.Options.receipts` has only `.keep`)
-- [ ] `zest-engine --db` (`src/rpc/engine.zig` `Node` on the persisted tree: see HANDOFF item 2b)
+- [x] Pruning: changesets ≤ finalized + side blocks that can no longer be canonical (agent 20; incremental
+      since agent 28: O(new blocks) per finalization); history expiry (EIP-4444 style, agent 28):
+      `chaindb.Options.history = .full | .since_block(N) | .keep_last(N)`, mainnet/Sepolia pre-merge presets
+      (geth's prune points), bounded batches at finalization + `Tree.expireHistory` catch-up, `HistoryExpired`
+      reads; receipts stored without blooms (format v4, eth/69 form). Open: the RPC/p2p mapping (HANDOFF 2b hooks)
+- [x] Engine API `Node` on the persisted tree (`Node.openDisk`, the `zest` binary's `--datadir`; 11-08, agent 32, HANDOFF 5e)
 
 ## P3 — Sync
 - [x] RLPx, Hello, eth/68+69 Status, ForkID
 - [x] discv4 + eth header/body download + peer manager (11-08: Hoodi blocks 0..20,000 downloaded live from Geth peers and verified from genesis, two-peer confirmation; HANDOFF 7c)
 - [x] Genesis loader + execute Hoodi from genesis (11-08: blocks 1–20,000 from a public RPC, every root exact)
 - [x] Full sync pipeline over p2p: headers → bodies → execute → commit, peer scoring, timeouts, retries (11-08, agent 26: `sync/pipeline.zig` — one process, chain DB as the downloader's store, bounded queue + backpressure, resumable from the stored head; live Hoodi from genesis, see HANDOFF 7d; header skeleton still open)
-- [ ] snap/1 state sync (account/storage ranges + proofs, healing) — required for mainnet
+- [x] snap/1 state sync (account/storage ranges + proofs, healing) — required for mainnet (11-08, agent 30: `p2p/snap.zig`,
+      `sync/rangeproof.zig`, `db/snapshot.zig`, `sync/snap.zig`, `zest-snap-sync`; HANDOFF 7e). Live Hoodi: the full state (52.5 M accounts, 283 M slots)
+      at pivot 3,974,049, root exact after one heal round, 117 min live over 3 resumed runs
+- [x] Hand-off snap → full sync at the pivot, then follow the head (11-08, agent 36: `sync/handoff.zig`,
+      `chaindb.putAnchoredBase`, `download.zig` follow mode, `zest-p2p-sync --db DIR --follow 1`; HANDOFF 7e
+      "Hand-off"): chain base = the pivot (its header, body and receipts, checked against its roots) + the 256 headers
+      below it (hash-linked, canonical index only: BLOCKHASH); root check against the stored state; one txn; history
+      range = pivot..head; the head is polled (no block gossip post-merge). Live Hoodi: hand-off at pivot 3,974,049 in
+      15.7 s, 1,744 blocks executed root-exact, caught up in 108 s, head followed 30 min (138 blocks, lag mean 2.6 s,
+      p99 7.0 s) until a real 1-block Hoodi reorg orphaned our head; reorgs ≤ 64 deep are now followed (fork-point
+      search + `Pipeline.rewind`; run 2 recovered from that very orphan in ~20 s).
+      Open: fork choice from a consensus client (the follower's head = what two peers serve), reorgs > 64 blocks
 - [~] Serving peers: ✅ GetBlockHeaders/Bodies/Receipts from the chain DB (eth/69 receipts, 1024 items / 2 MiB), Status = our head, eth/69 BlockRangeUpdate (agent 26, `p2p/serve.zig`); open: tx gossip (eth/68 announcements), inbound listener
 
 ## P4 — Engine API
 - [x] HTTP + JWT, newPayloadV4, forkchoiceUpdatedV3, getBlobs (no pool), capabilities, client version
-- [x] Block building + tx pool + getPayloadV4/V5 (11-08; 22,889/22,889 built blocks VALID, 22,586 byte-identical to fixtures; blob txs rejected until sidecars)
-- [ ] `zest-engine --db` (persistent node), SYNCING with backfill from p2p (✅ newPayloadV2/V3 routes for Shanghai/Cancun, agent 22)
-- [ ] Blob pool (EIP-4844 sidecars, Osaka cell proofs) → real getBlobsV1/V2
+- [x] Block building + tx pool + getPayloadV4/V5 (11-08; 22,889/22,889 built blocks VALID, 22,586 byte-identical to fixtures; blob txs only in network form with sidecars, see below)
+- [x] Persistent node (`zest --datadir`), SYNCING with backfill from p2p: unknown-parent payloads kept + imported later,
+      fcU to an unknown head → hash walk back to our chain (+ forward download for long gaps) → execute → VALID;
+      -38006 / ACCEPTED for reorgs beyond the changeset history (11-08, agent 32, HANDOFF 5e; ✅ newPayloadV2/V3 routes, agent 22)
+- [~] Blob pool (EIP-4844 sidecars, Osaka cell proofs) → real getBlobsV1/V2: ✅ core (11-08, HANDOFF 5c "Blob pool core":
+      network-form decode + KZG blob/cell proof checks, geth-style pool with caps/eviction/limbo/reorg, builder
+      `blobsBundle` V1/V2, lookups by versioned hash; KZG vectors 255/255); open: the `src/rpc` wiring (getBlobsV1/V2
+      JSON, bundle JSON in getPayloadV4/V5, `onNewHead`/`finalize` on forkchoiceUpdated), on-disk sidecar store
 
 ## P5 — User JSON-RPC
 - [x] eth_getBalance/Code/StorageAt/TransactionCount, eth_call, eth_estimateGas, eth_createAccessList, eth_getLogs,
       receipts, blocks/txs by hash/number/index, eth_feeHistory, eth_gasPrice/maxPriorityFeePerGas/blobBaseFee,
       net_/web3_ — agent 22 (11-08; separate no-JWT port, `zest-engine --http`; `zest-rpctest` over every EEST engine
       chain: 21,686 / 21,686; HANDOFF 5d)
-- [ ] Still open: eth_getProof, debug_traceTransaction & friends, eth_simulateV1, filters/subscriptions (WebSocket),
+- [~] eth_getProof + debug_trace* cores (11-08, agent 34; HANDOFF 5e): proofs in memory + on disk with an independent
+      verifier (EEST Osaka: 338,242 account + 2,304,843 slot proofs verified against head roots, memory and disk), tracer
+      hooks (+0.013 % instructions off), struct logger / callTracer / prestateTracer (+ diffMode), historical replay;
+      geth tracer goldens 7 / 7 applicable exact. Open: the RPC routes (`eth_getProof`, `debug_traceTransaction`,
+      `debug_traceBlockBy*`, `debug_traceCall`) — wiring listed in HANDOFF 5e
+- [ ] Still open: eth_simulateV1, filters/subscriptions (WebSocket),
       txpool_*, a log bloom index beyond the per-block header bloom, concurrent (lock-free) reads, `--db` node wiring
       of `chaindata.ChainDb`
 - [ ] Hive `rpc-compat` conformance — its test chain starts at Frontier (PoW blocks 1–35) and ends in Amsterdam: zest
       cannot import it (Cancun–Osaka only); 27 / 30 chain-independent golden cases match (the 3 others expect Amsterdam gas; HANDOFF 5d)
 
 ## P6 — Operations
-- [ ] One `zest` binary with a real CLI/config (network, datadir, ports, JWT, peers)
-- [ ] Prometheus metrics, structured logs, graceful shutdown, bounded memory under load
+- [x] One `zest` binary with a real CLI/config (network, datadir, ports, JWT, peers, sync target, cores) — 11-08, agent 32
+      (README "Running a node"; no config file yet, flags only)
+- [~] ✅ Prometheus `/metrics` (loopback), structured `key=value` logs, graceful SIGINT/SIGTERM shutdown (restart needs no
+      repair; `zest-nodetest`), 11-08 agent 32; open: bounded memory under load (measured only for the sync pipeline)
 - [ ] Resource limits / DoS: request size, peer limits, tx pool caps, RPC timeouts
 
 ## P7 — Conformance + live trials (need Sam's OK: they run Docker / extra services on this host)

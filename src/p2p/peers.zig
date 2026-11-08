@@ -39,6 +39,7 @@ const forkid = @import("forkid.zig");
 const session = @import("session.zig");
 const v4 = @import("discv4.zig");
 const serve = @import("serve.zig");
+const snap = @import("snap.zig");
 const keccak = @import("../keccak.zig").hash;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -91,6 +92,10 @@ pub const Config = struct {
     serve_limits: serve.Limits = .{},
     range_update_blocks: u64 = 32,
     range_update_ms: i64 = 10_000,
+    /// Offer snap/1 alongside eth (snap requests from peers get empty answers).
+    snap: bool = false,
+    /// Only keep peers that negotiated snap/1 (others are disconnected and not redialled).
+    require_snap: bool = false,
 };
 
 pub const CandState = enum { idle, dialing, connected, banned };
@@ -114,6 +119,8 @@ pub const DialOutcome = enum {
     local_full,
     /// eth/69 block range does not cover what we need (`need_from`/`need_to`).
     useless_range,
+    /// `require_snap` and the peer has no snap/1.
+    no_snap,
     established,
 };
 
@@ -134,6 +141,10 @@ pub const Request = union(enum) {
     headers: eth.HeadersRequest,
     /// Copied by `submit`.
     bodies: []const [32]u8,
+    /// GetReceipts for these block hashes (copied by `submit`; the snap → full-sync hand-off).
+    receipts: []const [32]u8,
+    /// A snap/1 request (deep-copied by `submit`); the completion holds the response payload.
+    snap: snap.Request,
 };
 
 pub const Result = union(enum) {
@@ -153,6 +164,7 @@ pub const PeerInfo = struct {
     gen: u32,
     key: Id,
     eth_version: u64,
+    snap: bool,
     /// eth/69 served range; eth/68: 0 .. maxInt (unknown).
     earliest: u64,
     latest: u64,
@@ -174,6 +186,7 @@ pub const Slot = struct {
     client_buf: [64]u8 = undefined,
     client_len: usize = 0,
     eth_version: u64 = 0,
+    snap: bool = false,
     earliest: u64 = 0,
     latest: u64 = 0,
     connected_ms: i64 = 0,
@@ -445,6 +458,7 @@ pub const Manager = struct {
             stream.close(self.io);
             return .{ .fail = .rlpx_failed };
         };
+        peer.want_snap = self.cfg.snap;
         peer.hello(self.cfg.client_id, self.pubkey) catch |e| {
             const r: DialOutcome = switch (e) {
                 error.Disconnected => .disconnect_at_hello,
@@ -478,6 +492,11 @@ pub const Manager = struct {
             peer.disconnect(.useless_peer);
             self.finishPeer(peer);
             return .{ .fail = .useless_range };
+        }
+        if (self.cfg.require_snap and peer.snap_version == 0) {
+            peer.disconnect(.useless_peer);
+            self.finishPeer(peer);
+            return .{ .fail = .no_snap };
         }
         return .{ .peer = peer };
     }
@@ -535,7 +554,7 @@ pub const Manager = struct {
                             c.too_many += 1;
                             c.next_dial_ms = now + self.backoff(self.cfg.too_many_backoff_ms, c.too_many);
                         },
-                        .wrong_network, .wrong_fork, .no_shared_eth, .useless_range => {
+                        .wrong_network, .wrong_fork, .no_shared_eth, .useless_range, .no_snap => {
                             c.state = .banned;
                             self.stats.bans += 1;
                         },
@@ -558,7 +577,7 @@ pub const Manager = struct {
                         } else unreachable;
                         const s = &self.slots[si];
                         const gen = s.gen +% 1;
-                        s.* = .{ .used = true, .gen = gen, .key = id, .node = node, .eth_version = p.eth_version, .connected_ms = now };
+                        s.* = .{ .used = true, .gen = gen, .key = id, .node = node, .eth_version = p.eth_version, .snap = p.snap_version != 0, .connected_ms = now };
                         s.client_len = @min(p.client_id.len, s.client_buf.len);
                         @memcpy(s.client_buf[0..s.client_len], p.client_id[0..s.client_len]);
                         if (p.eth_version >= 69) {
@@ -628,8 +647,16 @@ pub const Manager = struct {
                 const code: u64, const q = switch (j.req) {
                     .headers => |h| .{ eth.Code.block_headers, eth.encodeGetBlockHeaders(self.gpa, id, h) catch break :loop },
                     .bodies => |b| .{ eth.Code.block_bodies, eth.encodeGetBlockBodies(self.gpa, id, b) catch break :loop },
+                    // GetReceipts has the GetBlockBodies shape: [id, [hash…]].
+                    .receipts => |b| .{ eth.Code.receipts, eth.encodeGetBlockBodies(self.gpa, id, b) catch break :loop },
+                    .snap => |r| .{ peer.snapRel(r.code() + 1), snap.encodeRequest(self.gpa, id, r) catch break :loop },
                 };
-                const code_req: u64 = if (code == eth.Code.block_headers) eth.Code.get_block_headers else eth.Code.get_block_bodies;
+                const code_req: u64 = switch (j.req) {
+                    .headers => eth.Code.get_block_headers,
+                    .bodies => eth.Code.get_block_bodies,
+                    .receipts => eth.Code.get_receipts,
+                    .snap => |r| peer.snapRel(r.code()),
+                };
                 peer.sendEth(code_req, q) catch {
                     self.gpa.free(q);
                     break :loop;
@@ -714,6 +741,20 @@ pub const Manager = struct {
                 }
                 continue; // stale id: a late answer to a timed-out request
             };
+            if (peer.snap_version != 0 and code >= peer.snapRel(0)) {
+                // A snap request (we serve no state: empty answers, the spec's "don't have it"),
+                // or a stale snap response; snap/1 has nothing else.
+                if (code < peer.snapRel(snap.length)) {
+                    if (snap.emptyAnswer(self.gpa, code - peer.snapRel(0), m.payload) catch null) |a| {
+                        defer self.gpa.free(a.payload);
+                        peer.sendSnap(a.code, a.payload) catch break :loop;
+                        self.lock();
+                        self.stats.requests_answered += 1;
+                        self.unlock();
+                    }
+                }
+                continue;
+            }
             if (self.cfg.provider) |p| {
                 const a = serve.answer(self.gpa, p, peer.eth_version, code, m.payload, self.cfg.serve_limits) catch |e| switch (e) {
                     error.BadRequest => {
@@ -824,7 +865,11 @@ pub const Manager = struct {
     }
 
     fn freeJob(self: *Manager, s: *Slot) void {
-        if (s.job) |j| if (j.req == .bodies) self.gpa.free(j.req.bodies);
+        if (s.job) |j| switch (j.req) {
+            .bodies, .receipts => |b| self.gpa.free(b),
+            .snap => |r| r.free(self.gpa),
+            .headers => {},
+        };
         s.job = null;
     }
 
@@ -863,7 +908,7 @@ pub const Manager = struct {
         for (self.slots, 0..) |*s, i| {
             if (!s.used or s.quit != null or s.job != null) continue;
             if (n == out.len) break;
-            out[n] = .{ .slot = @intCast(i), .gen = s.gen, .key = s.key, .eth_version = s.eth_version, .earliest = s.earliest, .latest = s.latest, .score = s.score, .latency_ms = s.latency_ms };
+            out[n] = .{ .slot = @intCast(i), .gen = s.gen, .key = s.key, .eth_version = s.eth_version, .snap = s.snap, .earliest = s.earliest, .latest = s.latest, .score = s.score, .latency_ms = s.latency_ms };
             n += 1;
         }
         std.mem.sort(PeerInfo, out[0..n], {}, struct {
@@ -883,6 +928,8 @@ pub const Manager = struct {
         const r: Request = switch (req) {
             .headers => req,
             .bodies => |b| .{ .bodies = self.gpa.dupe([32]u8, b) catch return false },
+            .receipts => |b| .{ .receipts = self.gpa.dupe([32]u8, b) catch return false },
+            .snap => |r| .{ .snap = r.dupe(self.gpa) catch return false },
         };
         s.job = .{ .tag = tag, .req = r };
         return true;

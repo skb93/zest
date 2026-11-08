@@ -21,6 +21,20 @@
 //! hashes come from the built transactions.
 //! `--http`: both nodes behind real servers (HTTP + JWT) on 127.0.0.1, ports
 //! 48700–48799 only, started and stopped per case.
+//! `--synthetic-blobs`: the fixtures carry blob versioned hashes but no blobs,
+//! and their senders' keys are not recoverable (none is an EEST `eoa_by_index`
+//! key: TestPrivateKey + i, i ≠ 1; TestPrivateKey2 for i = 1; i < 1024 — counted
+//! as "sender key unknown"). So once per case, at the first VALID payload of a
+//! blob fork whose parent state funds one of those keys (≥ 2^64 wei, no code),
+//! two synthetic blob txs from that key (1 blob, then min(per-tx cap, per-block
+//! max − 1) blobs; real blobs with commitments and proofs, cell proofs from
+//! Osaka) go in network form to a fresh pool on A's parent state; a block is
+//! built from that pool alone (a side block on the fixture's parent), its
+//! `blobsBundle` must verify against the block's versioned hashes, getBlobsV1/V2
+//! must serve every blob, and B must answer the payload (newPayloadV4 with the
+//! bundle's versioned hashes) VALID; then the same payload with one versioned
+//! hash's last byte flipped, and with one hash missing, must be INVALID. The
+//! side block is never made canonical; the fixture chain continues as usual.
 
 const std = @import("std");
 const zest = @import("zest");
@@ -33,6 +47,7 @@ const Node = zest.rpc.engine.Node;
 const json = std.json;
 const Allocator = std.mem.Allocator;
 const fx = @import("fixture.zig");
+const blobtx = zest.chain.blobtx;
 const Stats = fx.Stats;
 
 const secret: jwt.Secret = P.hexBytes(32, "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0");
@@ -81,7 +96,217 @@ const Ctx = struct {
     pool_rejects: std.StringArrayHashMapUnmanaged(usize) = .empty,
     requests: std.atomic.Value(usize) = .init(0),
     servers: std.atomic.Value(usize) = .init(0),
+    synthetic: bool = false,
+    syn: Syn = .{},
 };
+
+/// `--synthetic-blobs` totals (under `Ctx.mu`).
+const Syn = struct {
+    fixture_blob_txs: usize = 0,
+    no_key: usize = 0,
+    funded_key_blocks: usize = 0,
+    made: usize = 0,
+    pool_rejected: usize = 0,
+    included: usize = 0,
+    blobs: usize = 0,
+    blocks: usize = 0,
+    valid: usize = 0,
+    bad_hash_invalid: usize = 0,
+    missing_hash_invalid: usize = 0,
+    get_blobs_ok: usize = 0,
+};
+
+/// EEST pre-funded keys (execution-spec-tests `eoa_by_index`).
+const eest_key0: u256 = 0x45a915e4d060149eb4365960e6a7a45f334393093061116b197e3240065ff2d8;
+const eest_key2: u256 = 0x9e7645d0cfd9c3a04eb7a9db59a4eb7d359f2e75c9164a9d6b9a7d54e1b6a36f;
+const n_eest_keys = 1024;
+var eest_keys: [n_eest_keys][32]u8 = undefined;
+var eest_addrs: [n_eest_keys]P.Address = undefined;
+/// Synthetic blobs: v0 (proof) and v1 (128 cell proofs) sidecars of `n_syn_blobs` distinct blobs.
+const n_syn_blobs = 64;
+var syn_v0: blobtx.Sidecar = undefined;
+var syn_v1: blobtx.Sidecar = undefined;
+
+fn initSynthetic(ar: Allocator) !void {
+    for (&eest_keys, &eest_addrs, 0..) |*k, *a, i| {
+        const v: u256 = if (i == 1) eest_key2 else eest_key0 + i;
+        std.mem.writeInt(u256, k, v, .big);
+        a.* = try zest.chain.pool.testAddress(k);
+    }
+    const blobs = try ar.alloc(zest.crypto.kzg.Blob, n_syn_blobs);
+    for (blobs, 0..) |*b, i| blobtx.testBlob(b, 0x5eed_0000 + i);
+    syn_v0 = try blobtx.makeSidecar(ar, blobs, 0);
+    syn_v1 = try blobtx.toCellProofs(ar, &syn_v0);
+}
+
+fn eestKey(a: *const P.Address) ?*const [32]u8 {
+    for (&eest_addrs, &eest_keys) |*x, *k| if (std.mem.eql(u8, x, a)) return k;
+    return null;
+}
+
+/// Blobs `off .. off+n` (mod the table) of a sidecar, in `ar`.
+fn synSlice(ar: Allocator, src: *const blobtx.Sidecar, off: usize, n: usize) !blobtx.Sidecar {
+    const per = src.proofsPerBlob();
+    const blobs = try ar.alloc(zest.crypto.kzg.Blob, n);
+    const coms = try ar.alloc(zest.crypto.kzg.Bytes48, n);
+    const proofs = try ar.alloc(zest.crypto.kzg.Bytes48, n * per);
+    for (0..n) |j| {
+        const k = (off + j) % n_syn_blobs;
+        blobs[j] = src.blobs[k];
+        coms[j] = src.commitments[k];
+        @memcpy(proofs[j * per ..][0..per], src.proofs[k * per ..][0..per]);
+    }
+    return .{ .version = src.version, .blobs = blobs, .commitments = coms, .proofs = proofs };
+}
+
+/// `--synthetic-blobs` for one fixture payload (see the file comment). A is at the parent.
+fn syntheticBlobs(ctx: *Ctx, ar: Allocator, node_a: *Node, b: *Conn, spec: zest.chain.spec.ChainSpec, params: []const json.Value, once: *bool) !?[]const u8 {
+    const gpa = std.heap.smp_allocator;
+    const np = try zest.chain.payload.fromJson(ar, 4, params);
+    const cfg = spec.configAt(np.payload.timestamp) orelse return null;
+    if (!cfg.fork.atLeast(.cancun)) return null;
+    var syn: Syn = .{};
+    defer {
+        ctx.mu.lockUncancelable(ctx.io);
+        defer ctx.mu.unlock(ctx.io);
+        inline for (@typeInfo(Syn).@"struct".field_names) |f| @field(ctx.syn, f) += @field(syn, f);
+    }
+    var sp = zest.chain.pool.Pool.init(gpa, .{});
+    defer sp.deinit();
+    var built: zest.chain.builder.Built = undefined;
+    var parent: zest.chain.block.Header = undefined;
+    {
+        node_a.mutex.lockUncancelable(ctx.io);
+        defer node_a.mutex.unlock(ctx.io);
+        try node_a.tree.checkout(np.payload.parent_hash);
+        parent = node_a.tree.header(np.payload.parent_hash).?.*;
+        var off: usize = 0;
+        for (np.payload.transactions) |raw| {
+            if (raw.len == 0 or raw[0] != 0x03) continue;
+            syn.fixture_blob_txs += 1;
+            const d = try zest.chain.pool.decodeRaw(ar, raw, spec.chain_id);
+            const key = eestKey(&d.tx.sender) orelse {
+                syn.no_key += 1;
+                continue;
+            };
+            const n = d.tx.blob_hashes.?.len;
+            const sc = try synSlice(ar, if (cfg.fork.atLeast(.osaka)) &syn_v1 else &syn_v0, off, n);
+            off += n;
+            const hs = try ar.alloc(P.Hash, n);
+            for (hs, sc.commitments) |*h, *c| h.* = blobtx.versionedHash(c);
+            const env = try blobtx.signBlobTx(ar, key, spec.chain_id, d.tx.nonce, d.tx.max_priority_fee, d.tx.max_fee, d.tx.gas_limit, d.tx.to.?, 0, d.tx.max_fee_per_blob_gas, hs);
+            syn.made += 1;
+            _ = sp.add(node_a.st, &cfg, &parent, try blobtx.encode(ar, env, &sc)) catch |e| {
+                syn.pool_rejected += 1;
+                if (ctx.verbose) std.debug.print("synthetic blob tx rejected: {s}\n", .{zest.chain.pool.reason(e)});
+                continue;
+            };
+        }
+        if (sp.blobs.count == 0 and !once.*) {
+            // No fixture blob tx from a known key: once per case, two synthetic blob txs
+            // (1 blob, then up to the per-block max − 1, ≤ 6 under Osaka) from any funded
+            // EEST key in the parent state.
+            for (&eest_keys, &eest_addrs) |*key, *addr| {
+                if (node_a.st.balance(addr.*) < (1 << 64) or node_a.st.code(addr.*).len != 0) continue;
+                syn.funded_key_blocks += 1;
+                const bf = zest.chain.block.baseFee(&parent);
+                const bbf = zest.evm.transaction.blobBaseFee(zest.chain.block.excessBlobGas(&cfg, &parent), cfg.blobs.update_fraction);
+                const per_tx: usize = if (cfg.fork.atLeast(.osaka)) zest.evm.transaction.max_blobs_per_tx_osaka else cfg.blobs.max;
+                const counts = [2]usize{ 1, @min(per_tx, cfg.blobs.max - 1) };
+                var nonce = node_a.st.nonce(addr.*);
+                for (counts) |n| {
+                    if (n == 0) continue;
+                    const sc = try synSlice(ar, if (cfg.fork.atLeast(.osaka)) &syn_v1 else &syn_v0, off, n);
+                    off += n;
+                    const hs = try ar.alloc(P.Hash, n);
+                    for (hs, sc.commitments) |*h, *c| h.* = blobtx.versionedHash(c);
+                    const env = try blobtx.signBlobTx(ar, key, spec.chain_id, nonce, 1_000_000_000, 2 * bf + 1_000_000_000, 21000, @splat(0x77), 0, 2 * bbf + 1, hs);
+                    syn.made += 1;
+                    _ = sp.add(node_a.st, &cfg, &parent, try blobtx.encode(ar, env, &sc)) catch |e| {
+                        syn.pool_rejected += 1;
+                        if (ctx.verbose) std.debug.print("synthetic blob tx rejected: {s}\n", .{zest.chain.pool.reason(e)});
+                        break;
+                    };
+                    nonce += 1;
+                }
+                break;
+            }
+        }
+        if (sp.blobs.count == 0) return null;
+        once.* = true;
+        const anc = try node_a.tree.ancestry(ar, np.payload.parent_hash);
+        const attrs: zest.chain.builder.Attributes = .{
+            .timestamp = np.payload.timestamp,
+            .prev_randao = np.payload.prev_randao,
+            .fee_recipient = np.payload.fee_recipient,
+            .withdrawals = np.payload.withdrawals orelse &.{},
+            .parent_beacon_block_root = np.parent_beacon_block_root.?,
+        };
+        var it = try sp.iterator(ar, node_a.st, zest.chain.block.baseFee(&parent));
+        built = zest.chain.builder.build(gpa, ar, &cfg, node_a.st, &parent, &attrs, node_a.build_opts, anc.hashes, anc.base, &it) catch |e|
+            return try fail(ar, "synthetic blobs: build: {t}", .{e});
+    }
+    const bb = &built.blobs;
+    var vhs: std.ArrayList(P.Hash) = .empty;
+    for (built.block.txs) |*d| if (d.tx.blob_hashes) |hs| {
+        try vhs.appendSlice(ar, hs);
+        syn.included += 1;
+    };
+    syn.blobs += vhs.items.len;
+    syn.blocks += 1;
+    if (syn.included != sp.blobs.count) return try fail(ar, "synthetic blobs: {d} of {d} pooled blob txs included", .{ syn.included, sp.blobs.count });
+    if (bb.missing != 0 or bb.version != @as(u8, if (cfg.fork.atLeast(.osaka)) 2 else 1)) return "synthetic blobs: bundle version / missing sidecars";
+    const sc: blobtx.Sidecar = .{ .version = bb.version - 1, .blobs = bb.blobs, .commitments = bb.commitments, .proofs = bb.proofs };
+    blobtx.verify(gpa, &sc, vhs.items) catch |e| return try fail(ar, "synthetic blobs: bundle does not verify: {t}", .{e});
+    // getBlobs from the pool (V1 before Osaka, V2 from Osaka), by the block's hashes.
+    if (cfg.fork.atLeast(.osaka)) {
+        const r = (try sp.blobs.getBlobsV2(ar, vhs.items)) orelse return "synthetic blobs: getBlobsV2 null";
+        for (r, bb.blobs) |x, *blob| if (!std.mem.eql(u8, x.blob, blob)) return "synthetic blobs: getBlobsV2 blob differs";
+    } else {
+        const r = try sp.blobs.getBlobsV1(ar, vhs.items);
+        for (r, bb.blobs, bb.proofs) |x, *blob, *pf| {
+            const y = x orelse return "synthetic blobs: getBlobsV1 null";
+            if (!std.mem.eql(u8, y.blob, blob) or !std.mem.eql(u8, y.proof, pf)) return "synthetic blobs: getBlobsV1 differs";
+        }
+    }
+    syn.get_blobs_ok += 1;
+
+    // B: newPayloadV4 with the bundle's versioned hashes → VALID; mutated hashes → INVALID.
+    var out: std.Io.Writer.Allocating = .init(ar);
+    Node.writePayload(&out.writer, &built) catch return error.OutOfMemory;
+    const gp = try json.parseFromSliceLeaky(json.Value, ar, out.written(), .{});
+    const bp = gp.object.get("executionPayload").?;
+    const reqs = try jsonText(ar, gp.object.get("executionRequests").?);
+    const beacon = try jsonText(ar, params[2]);
+    for (0..3) |m| {
+        var vh: std.ArrayList(u8) = .empty;
+        try vh.append(ar, '[');
+        const n = if (m == 2) vhs.items.len - 1 else vhs.items.len;
+        for (bb.commitments[0..n], 0..) |*c, i| {
+            var h = blobtx.versionedHash(c);
+            if (m == 1 and i == 0) h[31] ^= 1;
+            try vh.print(ar, "{s}\"0x{x}\"", .{ if (i == 0) "" else ",", &h });
+        }
+        try vh.append(ar, ']');
+        const v = try b.call("engine_newPayloadV4", try std.fmt.allocPrint(ar, "[{f},{s},{s},{s}]", .{ json.fmt(bp, .{}), vh.items, beacon, reqs }));
+        const r = result(v) orelse return try fail(ar, "synthetic blobs: newPayload error {d}", .{errCode(v) orelse 0});
+        const status = str(r.object.get("status")) orelse "";
+        switch (m) {
+            0 => if (std.mem.eql(u8, status, "VALID")) {
+                syn.valid += 1;
+            } else return try fail(ar, "synthetic blobs: built block {s} ({s})", .{ status, str(r.object.get("validationError")) orelse "-" }),
+            1 => if (std.mem.eql(u8, status, "INVALID")) {
+                syn.bad_hash_invalid += 1;
+            } else return try fail(ar, "synthetic blobs: wrong versioned hash answered {s}", .{status}),
+            else => if (std.mem.eql(u8, status, "INVALID")) {
+                syn.missing_hash_invalid += 1;
+            } else return try fail(ar, "synthetic blobs: missing versioned hash answered {s}", .{status}),
+        }
+    }
+    sp.removeIncluded(&built.block);
+    if (sp.blobs.count != 0) return "synthetic blobs: pool not empty after inclusion";
+    return null;
+}
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -89,6 +314,7 @@ pub fn main(init: std.process.Init) !void {
     var fork: []const u8 = "Osaka";
     var verbose = false;
     var http = false;
+    var synthetic = false;
     var port_base: u16 = port_min;
     var files: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
@@ -100,6 +326,8 @@ pub fn main(init: std.process.Init) !void {
             verbose = true;
         } else if (std.mem.eql(u8, args[i], "--http")) {
             http = true;
+        } else if (std.mem.eql(u8, args[i], "--synthetic-blobs")) {
+            synthetic = true;
         } else if (std.mem.eql(u8, args[i], "--port-base")) {
             i += 1;
             port_base = try std.fmt.parseInt(u16, args[i], 10);
@@ -114,7 +342,8 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("ports must stay in {d}..{d} (base {d}, {d} workers × 2)\n", .{ port_min, port_end - 1, port_base, n });
         std.process.exit(2);
     }
-    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .http = http, .port_base = port_base, .workers = n, .per_file = per_file };
+    if (synthetic) try initSynthetic(arena);
+    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .http = http, .port_base = port_base, .workers = n, .per_file = per_file, .synthetic = synthetic };
     const threads = try arena.alloc(std.Thread, n);
     for (threads, 0..) |*t, w| t.* = try std.Thread.spawn(.{ .stack_size = 256 << 20 }, worker, .{ &ctx, w });
     for (threads) |t| t.join();
@@ -124,6 +353,11 @@ pub fn main(init: std.process.Init) !void {
     for (ctx.diffs, 0..) |c, k| if (k > 0 and c > 0) std.debug.print("  differs first in {t}: {d}\n", .{ @as(Diff, @enumFromInt(k)), c });
     for (ctx.pool_rejects.keys(), ctx.pool_rejects.values()) |k, v| std.debug.print("  pool rejected ({s}): {d} txs\n", .{ k, v });
     if (http) std.debug.print("http: {d} requests, {d} server start/stops\n", .{ ctx.requests.raw, ctx.servers.raw });
+    if (synthetic) {
+        const y = ctx.syn;
+        std.debug.print("synthetic blobs: fixture blob txs {d} (sender key unknown {d}); blocks from a funded EEST key {d}; synthetic txs {d}, pool rejected {d}, included {d} ({d} blobs) in {d} blocks; " ++
+            "bundle verified + getBlobs served {d}; newPayload VALID {d} / {d}; wrong versioned hash INVALID {d}, missing hash INVALID {d}\n", .{ y.fixture_blob_txs, y.no_key, y.funded_key_blocks, y.made, y.pool_rejected, y.included, y.blobs, y.blocks, y.get_blobs_ok, y.valid, y.blocks, y.bad_hash_invalid, y.missing_hash_invalid });
+    }
     try fx.report(init.io, arena, files.items, per_file, "blockchain_tests_engine/", fork, verbose);
 }
 
@@ -303,6 +537,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: zest.chain.spec.Ch
     var b: Conn = .{ .ctx = ctx, .ar = ar, .handler = node_b.handler(), .client = eb.client };
 
     var head_hex = try std.fmt.allocPrint(ar, "0x{x}", .{&genesis.hash});
+    var syn_once = false;
     for (t.get("engineNewPayloads").?.array.items, 0..) |pj, pi| {
         const p = pj.object;
         if (p.get("errorCode") != null or p.get("validationError") != null) continue;
@@ -418,6 +653,9 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: zest.chain.spec.Ch
             if (eqlField(bp, fp, "gasUsed")) ctx.same_gas_used += 1;
             if (std.mem.eql(u8, freqs_text, breqs_text)) ctx.same_requests += 1;
         }
+
+        // 4b. Synthetic blob txs with real sidecars (--synthetic-blobs).
+        if (ctx.synthetic) if (try syntheticBlobs(ctx, ar, node_a, &b, spec, params, &syn_once)) |why| return try fail(ar, "payload {d}: {s}", .{ pi, why });
 
         // 5. The fixture block, on both nodes.
         const fparams = try jsonText(ar, p.get("params").?);

@@ -705,6 +705,62 @@ pub const Trie = struct {
         try out.put(ar, n.cached.buf, try ar.dupe(u8, try t.encode(f, &buf)));
     }
 
+    /// Merkle proof of `key` (EIP-1186, geth `Trie.Prove`): the RLP of every
+    /// node on the path from the root towards `key`, root first, keeping only
+    /// nodes referenced by hash (embedded < 32-byte nodes are inside their
+    /// parent) plus the root itself even when it is shorter. For an absent key
+    /// the walk stops where the path leaves the trie: the nodes up to there are
+    /// the exclusion proof. An empty trie proves everything absent with no
+    /// nodes. A partial trie expands the path (`error.MissingTrieNode` if a node
+    /// is unknown). Encodings are allocated with `ar`.
+    pub fn prove(t: *Trie, key: *const Hash, ar: Allocator, out: *std.ArrayList([]const u8)) NodeError!void {
+        _ = try t.rootHash();
+        const path = nibbles(key);
+        var cur = try t.expand(t.root orelse return);
+        t.root = cur;
+        var pos: usize = 0;
+        var first = true;
+        while (true) {
+            const f = Full.of(cur);
+            if (!fits(f, key_nibbles - pos)) return error.BadTrieNode;
+            // Children's refs first: a clean node expanded from a witness keeps its
+            // embedded children dirty (see `exportFrom`).
+            switch (cur.kind) {
+                .leaf => {},
+                .ext => _ = try t.refOf(f.body.ext),
+                .branch => for (f.body.branch) |c| if (c) |x| {
+                    _ = try t.refOf(x);
+                },
+                .hashed => unreachable,
+            }
+            const ref = try t.refOf(cur);
+            if (first or ref.is_hash) {
+                var buf: [stack_enc]u8 = undefined;
+                try out.append(ar, try ar.dupe(u8, try t.encode(f, &buf)));
+            }
+            first = false;
+            switch (cur.kind) {
+                .branch => {
+                    const i = path[pos];
+                    pos += 1;
+                    const c = try t.expand(f.body.branch[i] orelse return);
+                    f.body.branch[i] = c;
+                    cur = c;
+                },
+                .ext => {
+                    const p = f.pathSlice();
+                    if (!std.mem.eql(u8, path[pos..][0..p.len], p)) return;
+                    pos += p.len;
+                    const c = try t.expand(f.body.ext);
+                    f.body.ext = c;
+                    cur = c;
+                },
+                .leaf => return,
+                .hashed => unreachable,
+            }
+        }
+    }
+
     pub fn rootHash(t: *Trie) !Hash {
         const r = t.root orelse return trie.empty_root;
         const ref = try t.refOf(r);

@@ -30,6 +30,10 @@ pub const Chain = struct {
     bodies: [][]const u8,
     by_hash: std.AutoHashMapUnmanaged([32]u8, u32) = .empty,
     schedule: forkid.Schedule,
+    /// GetReceipts answers per block: the eth/69 and eth/68 Receipts entries (set by the
+    /// test; null: an empty list for every block).
+    receipts69: ?[]const []const u8 = null,
+    receipts68: ?[]const []const u8 = null,
 
     pub fn init(gpa: Allocator, n: usize) !Chain {
         return initFork(gpa, n, n, 0);
@@ -170,6 +174,16 @@ pub const Options = struct {
     /// eth messages (code relative to the eth offset, payload) sent to the client right after
     /// Status, one at a time: each answer is recorded (`Server.answers`) before the next.
     script: []const ScriptMsg = &.{},
+    /// Serve snap/1 (advertised in Hello) through this handler.
+    snap: ?SnapHandler = null,
+};
+
+/// Answers a snap request (`code` relative to the snap offset) with (response code, payload in
+/// `ar`), or null to stay silent.
+pub const SnapAnswer = struct { code: u64, payload: []const u8 };
+pub const SnapHandler = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, ar: Allocator, code: u64, payload: []const u8) anyerror!?SnapAnswer,
 };
 
 pub const ScriptMsg = struct { code: u64, payload: []const u8 };
@@ -295,7 +309,11 @@ pub const Server = struct {
         if ((try c.read()).code != proto.MsgId.hello) return error.ExpectedHello;
         const caps68 = [_]proto.Cap{.{ .name = "eth", .version = 68 }};
         const caps69 = [_]proto.Cap{ .{ .name = "eth", .version = 68 }, .{ .name = "eth", .version = 69 } };
-        const h = try proto.encodeHello(gpa, .{ .version = 5, .client_id = "Scripted/v1.0/linux", .caps = if (self.opts.eth68) &caps68 else &caps69, .listen_port = 30303, .id = self.pubkey });
+        const caps68s = caps68 ++ [_]proto.Cap{.{ .name = "snap", .version = 1 }};
+        const caps69s = caps69 ++ [_]proto.Cap{.{ .name = "snap", .version = 1 }};
+        const with_snap = self.opts.snap != null;
+        const caps: []const proto.Cap = if (self.opts.eth68) (if (with_snap) &caps68s else &caps68) else (if (with_snap) &caps69s else &caps69);
+        const h = try proto.encodeHello(gpa, .{ .version = 5, .client_id = "Scripted/v1.0/linux", .caps = caps, .listen_port = 30303, .id = self.pubkey });
         defer gpa.free(h);
         try c.write(proto.MsgId.hello, h);
         c.compress = true;
@@ -362,6 +380,14 @@ pub const Server = struct {
             }
             if (m.code < proto.MsgId.base) continue;
             const code = m.code - proto.MsgId.base;
+            const snap_off: u64 = if (self.opts.eth68) 17 else 18;
+            if (self.opts.snap) |sh| if (code >= snap_off) {
+                var sa: std.heap.ArenaAllocator = .init(gpa);
+                defer sa.deinit();
+                if (self.opts.delay_ms > 0) try io.sleep(.fromMilliseconds(self.opts.delay_ms), .awake);
+                if (try sh.f(sh.ctx, sa.allocator(), code - snap_off, m.payload)) |a| try c.write(proto.MsgId.base + snap_off + a.code, a.payload);
+                continue;
+            };
             if (self.opts.delay_ms > 0 and (code == eth.Code.get_block_headers or code == eth.Code.get_block_bodies))
                 try io.sleep(.fromMilliseconds(self.opts.delay_ms), .awake);
             var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -390,6 +416,19 @@ pub const Server = struct {
                         try items.append(ar, if (self.opts.behavior == .bad_body) try badBody(ar, ch.bodies[idx]) else ch.bodies[idx]);
                     }
                     try c.write(proto.MsgId.base + eth.Code.block_bodies, try eth.encodeResponse(ar, d.id, items.items));
+                },
+                eth.Code.get_receipts => {
+                    var d = try eth.decodeResponse(m.payload);
+                    var items: std.ArrayList([]const u8) = .empty;
+                    const rs = if (self.opts.eth68) ch.receipts68 else ch.receipts69;
+                    while (try d.items.next()) |x| {
+                        if (self.opts.behavior == .empty or items.items.len >= self.opts.max_items) break;
+                        const hb = try x.bytes();
+                        if (hb.len != 32) return error.BadRequest;
+                        const idx = ch.by_hash.get(hb[0..32].*) orelse break;
+                        try items.append(ar, if (rs) |list| list[idx] else &proto.empty_list);
+                    }
+                    try c.write(proto.MsgId.base + eth.Code.receipts, try eth.encodeResponse(ar, d.id, items.items));
                 },
                 else => {},
             }

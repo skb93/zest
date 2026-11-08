@@ -3,6 +3,7 @@
 //!   zest-crashtest --scratch <dir> [--fork Osaka] [--iters N] [--overlap]
 //!                  [--seed S] [--min-blocks K] [--max-cases M] [--record-min N]
 //!                  [--finalize-lag K] [--separate-fc]
+//!                  [--history keep_last:N|since:N] [--expire-batch B] [--expire-step S]
 //!                  <dir-or-file>...
 //!
 //! For each EEST BlockchainTest case with at least K (default 2) valid blocks
@@ -38,6 +39,15 @@
 //! moves in its own fork-choice transaction after the block's commit (engine
 //! style: newPayload, then forkchoiceUpdated) instead of in the block's
 //! transaction, so restarts find the state ahead of the head and repair it.
+//! `--history`: a history-expiry policy (`chaindb.Options.history`; needs
+//! `--finalize-lag`): bodies, receipts and tx-index entries of finalized
+//! canonical blocks expire in batches of at most B blocks (`--expire-batch`,
+//! default 1: a long backlog, many batches) inside the fork-choice
+//! transaction, plus `--expire-step S`: after each new head a separate
+//! `Tree.expireHistory(S)` transaction (the catch-up path; 0 = off). Every
+//! check above then also covers the expired range (`chaindb.verify`: no
+//! body/receipts/tx index below the tail; `checkChainStore`: expired reads
+//! answer `HistoryExpired`).
 //! Single-threaded (forks).
 
 const std = @import("std");
@@ -86,6 +96,8 @@ const Ctx = struct {
     separate_fc: bool = false,
     max_cases: usize = std.math.maxInt(usize),
     record_min: u64 = 2,
+    chain_opts: chaindb.Options = .{},
+    expire_step: u64 = 0,
     rng: std.Random.DefaultPrng,
     shared: *Shared,
     seq: usize = 0,
@@ -100,6 +112,8 @@ const Ctx = struct {
     behind: [4]usize = @splat(0),
     in_flight_landed: usize = 0,
     reorg_commits: usize = 0,
+    /// Blocks expired in the final stores (summed over runs).
+    expired: u64 = 0,
     fail: usize = 0,
 };
 
@@ -143,6 +157,19 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--finalize-lag")) {
             i += 1;
             ctx.finalize_lag = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--history")) {
+            i += 1;
+            const v = args[i];
+            const colon = std.mem.indexOfScalar(u8, v, ':') orelse return error.BadHistory;
+            const n = try std.fmt.parseInt(u64, v[colon + 1 ..], 10);
+            ctx.chain_opts.history = if (std.mem.eql(u8, v[0..colon], "keep_last")) .{ .keep_last = n } else if (std.mem.eql(u8, v[0..colon], "since")) .{ .since_block = n } else return error.BadHistory;
+            if (ctx.chain_opts.expire_blocks == 64) ctx.chain_opts.expire_blocks = 1;
+        } else if (std.mem.eql(u8, a, "--expire-batch")) {
+            i += 1;
+            ctx.chain_opts.expire_blocks = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--expire-step")) {
+            i += 1;
+            ctx.expire_step = try std.fmt.parseInt(u64, args[i], 10);
         } else if (std.mem.eql(u8, a, "--separate-fc")) {
             ctx.separate_fc = true;
         } else if (std.mem.eql(u8, a, "--overlap")) {
@@ -160,9 +187,9 @@ pub fn main(init: std.process.Init) !void {
             ctx.fail += 1;
         };
     }
-    std.debug.print("TOTAL cases {d} runs {d} (killed {d} of which {d} self-killed at a commit boundary, finished before the kill {d}, killed before the base {d}) repaired-on-open {d} reopened-behind-last-commit 0:{d} 1:{d} 2:{d} in-flight-commit-landed {d} fail {d}{s}\n", .{
+    std.debug.print("TOTAL cases {d} runs {d} (killed {d} of which {d} self-killed at a commit boundary, finished before the kill {d}, killed before the base {d}) repaired-on-open {d} reopened-behind-last-commit 0:{d} 1:{d} 2:{d} in-flight-commit-landed {d} expired-blocks {d} fail {d}{s}\n", .{
         ctx.cases,     ctx.runs,      ctx.killed,    ctx.self_killed, ctx.finished_first, ctx.empty, ctx.repaired,
-        ctx.behind[0], ctx.behind[1], ctx.behind[2], ctx.in_flight_landed, ctx.fail, if (ctx.overlap) " (overlap_sync)" else "",
+        ctx.behind[0], ctx.behind[1], ctx.behind[2], ctx.in_flight_landed, ctx.expired, ctx.fail, if (ctx.overlap) " (overlap_sync)" else "",
     });
     if (ctx.fail != 0) std.process.exit(1);
 }
@@ -306,13 +333,15 @@ const Node = struct {
 };
 
 /// Fresh node: the pre-state as the base, then a tree on it.
-fn startFresh(ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpec, n: *Node) !Tree {
+fn startFresh(ctx: *const Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpec, n: *Node) !Tree {
     const gpa = std.heap.smp_allocator;
     try fx.loadAlloc(gpa, ar, &n.st, t.get("pre").?.object);
     const genesis = try genesisOf(ar, t);
     _ = try n.st.commitRoot();
     try Tree.commitBase(&n.st, &genesis);
-    return Tree.init(gpa, spec, &n.st, genesis, 0);
+    var tree = try Tree.init(gpa, spec, &n.st, genesis, 0);
+    tree.chain_opts = ctx.chain_opts;
+    return tree;
 }
 
 fn genesisOf(ar: Allocator, t: json.ObjectMap) !blk.Header {
@@ -328,9 +357,9 @@ fn child(ctx: *Ctx, t: json.ObjectMap, spec: *const fx.ChainSpec, dir: [:0]const
     var n: Node = undefined;
     n.open(ctx, dir) catch |e| return @errorName(e);
     n.db.commit_hook = .{ .ctx = ctx.shared, .f = hook };
-    var tree = startFresh(ar, t, spec, &n) catch |e| return @errorName(e);
+    var tree = startFresh(ctx, ar, t, spec, &n) catch |e| return @errorName(e);
     ctx.shared.base_ns.store(nowNs(), .seq_cst);
-    if (importRest(ar, t, spec, &n, &tree, ctx.finalize_lag, ctx.separate_fc) catch |e| @errorName(e)) |why| return why;
+    if (importRest(ctx, ar, t, spec, &n, &tree) catch |e| @errorName(e)) |why| return why;
     ctx.shared.end_ns.store(nowNs(), .seq_cst);
     tree.deinit();
     n.close();
@@ -339,8 +368,10 @@ fn child(ctx: *Ctx, t: json.ObjectMap, spec: *const fx.ChainSpec, dir: [:0]const
 
 /// Import every fixture block the tree does not know yet (zest-blocktest's
 /// rules), then make `lastblockhash` the head and move the state there.
-fn importRest(ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpec, n: *Node, tree: *Tree, lag: ?u64, separate_fc: bool) !?[]const u8 {
+fn importRest(ctx: *const Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpec, n: *Node, tree: *Tree) !?[]const u8 {
     const gpa = std.heap.smp_allocator;
+    const lag = ctx.finalize_lag;
+    const separate_fc = ctx.separate_fc;
     const st = &n.st;
     for (t.get("blocks").?.array.items, 0..) |bj, bi| {
         const b = bj.object;
@@ -380,6 +411,8 @@ fn importRest(ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpec, n: *N
                 for (0..l) |_| fin = if (fin) |f| (if (tree.get(f)) |nd| (if (nd.block != null) nd.header.parent_hash else null) else null) else null;
                 if (fin) |f| if (tree.get(f) != null) try tree.setForkChoice(tree.head, f, f);
             }
+            // The catch-up path: an expiry batch in its own transaction.
+            if (ctx.expire_step > 0) _ = try tree.expireHistory(ctx.expire_step, 1 << 20);
         };
     }
     const last = try fx.hexHash(t.get("lastblockhash").?.string);
@@ -426,15 +459,15 @@ fn parentCheck(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.Chai
         if (head == null) {
             // Killed before the base landed: an empty store, started afresh.
             ctx.empty += 1;
-            break :blk_ try startFresh(ar, t, spec, &n);
+            break :blk_ try startFresh(ctx, ar, t, spec, &n);
         }
         // 2. Before any repair: the store's own invariants.
-        _ = chaindb.verify(&n.db, ar, .{}) catch |e| return try std.fmt.allocPrint(ar, "after the crash, before open: chain store: {t}", .{e});
+        _ = chaindb.verify(&n.db, ar, ctx.chain_opts) catch |e| return try std.fmt.allocPrint(ar, "after the crash, before open: chain store: {t}", .{e});
         if (!std.mem.eql(u8, &(try n.db.referenceRoot(gpa)), &head.?.state_root)) return "after the crash: from-scratch root != state head root";
         _ = n.db.checkRecords(gpa) catch |e| return try std.fmt.allocPrint(ar, "after the crash: checkRecords: {t}", .{e});
         n.db.abort();
         // 3. Restart.
-        var tr = Tree.open(gpa, spec, &n.st, .{}) catch |e| return try std.fmt.allocPrint(ar, "Tree.open: {t}", .{e});
+        var tr = Tree.open(gpa, spec, &n.st, .{ .chain = ctx.chain_opts }) catch |e| return try std.fmt.allocPrint(ar, "Tree.open: {t}", .{e});
         if (tr.repaired) ctx.repaired += 1;
         errdefer tr.deinit();
         if (!std.mem.eql(u8, &tr.at, &tr.head)) return "after open: state not at the head";
@@ -442,18 +475,19 @@ fn parentCheck(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.Chai
         const sh2 = (try n.db.getHead()).?;
         if (sh2.number != hh.number or !std.mem.eql(u8, &sh2.hash, &hh.hash) or !std.mem.eql(u8, &sh2.state_root, &hh.state_root)) return "after open: store head != tree head";
         if (!std.mem.eql(u8, &(try n.st.stateRoot(gpa)), &hh.state_root)) return "after open: state root != head header root";
-        _ = chaindb.verify(&n.db, ar, .{}) catch |e| return try std.fmt.allocPrint(ar, "after open: chain store: {t}", .{e});
+        _ = chaindb.verify(&n.db, ar, ctx.chain_opts) catch |e| return try std.fmt.allocPrint(ar, "after open: chain store: {t}", .{e});
         _ = n.db.checkRecords(gpa) catch |e| return try std.fmt.allocPrint(ar, "after open: checkRecords: {t}", .{e});
         n.db.abort();
         break :blk_ tr;
     };
     defer tree.deinit();
     // 4. The rest of the chain.
-    if (try importRest(ar, t, spec, &n, &tree, ctx.finalize_lag, ctx.separate_fc)) |why| return why;
+    if (try importRest(ctx, ar, t, spec, &n, &tree)) |why| return why;
     const hh = tree.header(tree.head).?;
     if (!std.mem.eql(u8, &tree.head, &(try fx.hexHash(t.get("lastblockhash").?.string)))) return "final head != lastblockhash";
     if (!std.mem.eql(u8, &(try n.st.stateRoot(gpa)), &hh.state_root)) return "final state != head state root";
     if (try fx.checkChainStore(ar, &n.db, &tree, spec.chain_id)) |why| return why;
+    ctx.expired += (try chaindb.verify(&n.db, ar, ctx.chain_opts)).expired;
     _ = try n.db.checkRecords(gpa);
     n.db.abort();
     return null;

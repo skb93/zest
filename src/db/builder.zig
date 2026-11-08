@@ -14,6 +14,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const rlp = @import("../rlp.zig");
 const trie = @import("../trie.zig");
+const keccak = @import("../keccak.zig");
 pub const NodeRef = trie.NodeRef;
 pub const Hash = [32]u8;
 
@@ -58,6 +59,9 @@ pub const Builder = struct {
     /// `min_built` leaves).
     built: std.ArrayList(Built) = .empty,
     min_built: u64 = 0,
+    /// Per recursion level: the encodings of a branch's single-leaf children, hashed
+    /// together (`keccak.keccakMany`, 4-way SIMD) before the branch is encoded.
+    leaf_bufs: std.ArrayList([16]std.ArrayList(u8)) = .empty,
 
     pub fn init(gpa: Allocator) Builder {
         return .{ .gpa = gpa };
@@ -66,6 +70,8 @@ pub const Builder = struct {
     pub fn deinit(b: *Builder) void {
         for (b.scratch.items) |*s| s.deinit(b.gpa);
         b.scratch.deinit(b.gpa);
+        for (b.leaf_bufs.items) |*l| for (l) |*s| s.deinit(b.gpa);
+        b.leaf_bufs.deinit(b.gpa);
         b.built.deinit(b.gpa);
     }
 
@@ -118,11 +124,35 @@ pub const Builder = struct {
         var refs: [16]?NodeRef = @splat(null);
         var children: [16]ChildInfo = @splat(.{});
         var count: u64 = 0;
+        // Single-leaf children are encoded into this level's `leaf_bufs` and hashed in one batch
+        // below; the other children recurse (deeper levels, their own buffers).
+        // (`leaf_bufs` may grow during the recursion: index it afresh each time; the byte
+        // buffers themselves do not move.)
+        while (b.leaf_bufs.items.len <= level) try b.leaf_bufs.append(gpa, @splat(.empty));
+        var hin: [16][]const u8 = undefined;
+        var hnib: [16]u8 = undefined;
+        var nh: usize = 0;
         var i: usize = 0;
         while (i < items.len) {
             const nib = items[i].path[depth];
             var j = i + 1;
             while (j < items.len and items[j].path[depth] == nib) j += 1;
+            if (j == i + 1 and items[i].ref == null) {
+                count += 1;
+                const out = &b.leaf_bufs.items[level][nib];
+                out.clearRetainingCapacity();
+                try encodeShort(out, gpa, items[i].path[depth + 1 ..], true, .{ .bytes = items[i].value });
+                children[nib].count = 1;
+                if (out.items.len < 32) {
+                    refs[nib] = NodeRef.of(out.items);
+                } else {
+                    hin[nh] = out.items;
+                    hnib[nh] = nib;
+                    nh += 1;
+                }
+                i = j;
+                continue;
+            }
             const c = try b.node(items[i..j], depth + 1, level + 1);
             refs[nib] = c.ref;
             count += c.count;
@@ -132,6 +162,11 @@ pub const Builder = struct {
                 children[nib].branch_ref = t.ref;
             }
             i = j;
+        }
+        if (nh > 0) {
+            var hout: [16]Hash = undefined;
+            keccak.keccakMany(hin[0..nh], hout[0..nh]);
+            for (hnib[0..nh], hout[0..nh]) |nib, h| refs[nib] = .{ .len = 32, .is_hash = true, .buf = h };
         }
         var payload: usize = 1; // empty value slot (fixed-length keys)
         for (refs) |r| payload += if (r) |x| x.encodedLen() else 1;

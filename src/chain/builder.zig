@@ -32,6 +32,16 @@
 //! not: the payload is imported later through `newPayload` like any block.
 //! `blockValue` = Σ gas used × effective tip of the included txs (the fee
 //! recipient's priority-fee income; base fee is burnt, blob fees too).
+//!
+//! Blobs: a blob tx is included only while its blobs fit the fork's per-block
+//! max (`cfg.blobs.max`, from the blob schedule incl. BPO forks) and, when the
+//! source has sidecars (`source.sidecar()`, `pool.Iterator`), only if its
+//! sidecar version is the fork's (0 = blob proofs before Osaka, 1 = cell proofs
+//! from Osaka; otherwise skipped like an unfitting tx). `Built.blobs` is the
+//! `blobsBundle`: commitments, proofs and blobs of the included blob txs in
+//! block order, copied into `ar` (V1 for getPayloadV4: one proof per blob; V2
+//! for getPayloadV5: 128 cell proofs per blob, blob-major). A blob tx admitted
+//! without a sidecar (pool test switch only) is counted in `blobs.missing`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -43,6 +53,8 @@ const txdec = @import("tx.zig");
 const state_mod = @import("../evm/state.zig");
 const interp = @import("../evm/interpreter.zig");
 const evm_tx = @import("../evm/transaction.zig");
+const kzg = @import("../crypto/kzg.zig");
+const blobtx = @import("blobtx.zig");
 const State = state_mod.State;
 const Address = P.Address;
 const Hash = P.Hash;
@@ -66,6 +78,18 @@ pub const Options = struct {
     extra_data: []const u8 = default_extra_data,
 };
 
+/// engine `blobsBundle` (data only; the JSON is the RPC layer's).
+pub const BlobsBundle = struct {
+    /// 1 = BlobsBundleV1 (Prague, getPayloadV4), 2 = BlobsBundleV2 (Osaka, getPayloadV5).
+    version: u8,
+    commitments: []const kzg.Bytes48 = &.{},
+    /// V1: one per blob; V2: 128 cell proofs per blob (blob i: proofs[128·i ..][0..128]).
+    proofs: []const kzg.Bytes48 = &.{},
+    blobs: []const kzg.Blob = &.{},
+    /// Blob txs included without a sidecar (pool test switch only; 0 on a node).
+    missing: usize = 0,
+};
+
 pub const Built = struct {
     block: blk.Block,
     /// RLP length of the whole block (EIP-7934).
@@ -76,6 +100,7 @@ pub const Built = struct {
     block_value: u256,
     /// Txs offered by the source and not included.
     skipped: usize,
+    blobs: BlobsBundle,
 };
 
 pub const Error = blk.ExecError || error{ InvalidAttributes, ExtraDataTooLong };
@@ -204,6 +229,12 @@ fn buildUnchecked(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
     var txs_len: usize = 0;
     var value: u256 = 0;
     var skipped: usize = 0;
+    const has_sidecars = comptime @hasDecl(@typeInfo(@TypeOf(source)).pointer.child, "sidecar");
+    const want_version: u8 = if (cfg.fork.atLeast(.osaka)) 1 else 0;
+    var b_coms: std.ArrayList(kzg.Bytes48) = .empty;
+    var b_proofs: std.ArrayList(kzg.Bytes48) = .empty;
+    var b_blobs: std.ArrayList(kzg.Blob) = .empty;
+    var b_missing: usize = 0;
 
     while (h.gas_limit - gas_used >= tx_gas) {
         const d = source.peek() orelse break;
@@ -217,6 +248,14 @@ fn buildUnchecked(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
             skipped += 1;
             source.pop();
             continue;
+        }
+        const sc: ?*const blobtx.Sidecar = if (has_sidecars and blob_gas != 0) source.sidecar() else null;
+        if (sc) |x| {
+            if (x.version != want_version or x.blobs.len != d.tx.blob_hashes.?.len) {
+                skipped += 1; // wrong proof kind for this fork (converted on the next head)
+                source.pop();
+                continue;
+            }
         }
         if (size_limit) |lim| {
             // Exact, except that gasUsed is bounded by the tx's gas limit (its RLP
@@ -260,6 +299,11 @@ fn buildUnchecked(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
         try txs.append(ar, c);
         try tx_encodings.append(ar, c.encoding);
         try receipts.append(ar, try blk.encodeReceipt(ar, d.tx_type, rc.status, gas_used, &bloom, logs.items));
+        if (sc) |x| {
+            try b_coms.appendSlice(ar, x.commitments);
+            try b_proofs.appendSlice(ar, x.proofs);
+            try b_blobs.appendSlice(ar, x.blobs);
+        } else if (blob_gas != 0) b_missing += 1;
         source.shift();
     }
 
@@ -310,6 +354,7 @@ fn buildUnchecked(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
         .requests = requests.items,
         .block_value = value,
         .skipped = skipped,
+        .blobs = .{ .version = want_version + 1, .commitments = b_coms.items, .proofs = b_proofs.items, .blobs = b_blobs.items, .missing = b_missing },
     };
 }
 
@@ -471,4 +516,145 @@ test "builder: gas limit and empty source" {
     var late = attrs;
     late.timestamp = 1000;
     try testing.expectError(error.InvalidAttributes, build(gpa, ar, &c.cfg, &c.st, &c.genesis, &late, .{}, &.{c.genesis.hash}, 0, &src));
+}
+
+/// The engine payload of a built block (as getPayload returns it → newPayloadV4).
+pub fn toNewPayload(ar: Allocator, built: *const Built, versioned_hashes: []const Hash) Allocator.Error!@import("payload.zig").NewPayload {
+    const h = &built.block.header;
+    const txs = try ar.alloc([]const u8, built.block.txs.len);
+    for (txs, built.block.txs) |*t, *d| t.* = d.encoding;
+    return .{
+        .version = 4,
+        .payload = .{
+            .parent_hash = h.parent_hash,
+            .fee_recipient = h.coinbase,
+            .state_root = h.state_root,
+            .receipts_root = h.receipts_root,
+            .logs_bloom = h.logs_bloom,
+            .prev_randao = h.prev_randao,
+            .block_number = h.number,
+            .gas_limit = h.gas_limit,
+            .gas_used = h.gas_used,
+            .timestamp = h.timestamp,
+            .extra_data = h.extra_data,
+            .base_fee = h.base_fee,
+            .block_hash = h.hash,
+            .transactions = txs,
+            .withdrawals = built.block.withdrawals,
+            .blob_gas_used = h.blob_gas_used,
+            .excess_blob_gas = h.excess_blob_gas,
+        },
+        .versioned_hashes = versioned_hashes,
+        .parent_beacon_block_root = h.parent_beacon_block_root,
+        .execution_requests = built.requests,
+    };
+}
+
+test "builder: blob txs with sidecars → blobsBundle V1 (Prague) / V2 (Osaka), blob limit, newPayload VALID" {
+    const gpa = testing.allocator;
+    const payload = @import("payload.zig");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var sks: [4][32]u8 = undefined;
+    var addrs: [4]Address = undefined;
+    for (&sks, &addrs, 0..) |*k, *a, i| {
+        k.* = @splat(@intCast(0x61 + i));
+        a.* = try pool_mod.testAddress(k);
+    }
+    const gwei: u256 = 1_000_000_000;
+    for ([_]bool{ false, true }) |osaka| {
+        var c: Chain = undefined;
+        try testChain(&c, ar, &addrs);
+        defer c.st.deinit();
+        if (!osaka) c.cfg.fork = .prague;
+        c.cfg.blobs.max = 4; // per block
+        const version: u8 = if (osaka) 1 else 0;
+        var pool = pool_mod.Pool.init(gpa, .{});
+        defer pool.deinit();
+        // a: 2 blobs (tip 5) then 1 blob (tip 5); b: 3 blobs (tip 4: does not fit after a's 2+1);
+        // c: 1 blob (tip 1); d: a plain tx.
+        const txs = [_]struct { k: usize, nonce: u64, blobs: usize, tip: u256 }{
+            .{ .k = 0, .nonce = 0, .blobs = 2, .tip = 5 },
+            .{ .k = 0, .nonce = 1, .blobs = 1, .tip = 5 },
+            .{ .k = 1, .nonce = 0, .blobs = 3, .tip = 4 },
+            .{ .k = 2, .nonce = 0, .blobs = 1, .tip = 1 },
+        };
+        for (txs, 0..) |t, i| {
+            const n = try blobtx.makeNetworkTx(ar, &sks[t.k], 1, t.nonce, t.tip * gwei, 100 * gwei, 1000, t.blobs, 100 + i, version);
+            _ = try pool.add(&c.st, &c.cfg, &c.genesis, n.raw);
+        }
+        _ = try pool.add(&c.st, &c.cfg, &c.genesis, try pool_mod.signDynamicFee(ar, &sks[3], 1, 0, 3 * gwei, 100 * gwei, 21000, @as(Address, @splat(0x77)), 1, ""));
+        try testing.expectEqual(@as(usize, 4), pool.blobs.count);
+
+        const attrs: Attributes = .{ .timestamp = 1012, .prev_randao = @splat(1), .fee_recipient = @splat(0xfe), .withdrawals = &.{}, .parent_beacon_block_root = @splat(2) };
+        var it = try pool.iterator(ar, &c.st, blk.baseFee(&c.genesis));
+        const built = try build(gpa, ar, &c.cfg, &c.st, &c.genesis, &attrs, .{}, &.{c.genesis.hash}, 0, &it);
+        const b = &built.blobs;
+        // Included in tip order: a0 (2), a1 (1), d (plain), then b (3) does not fit, c (1) does.
+        try testing.expectEqual(@as(usize, 4), built.block.txs.len);
+        try testing.expectEqual(@as(usize, 1), built.skipped);
+        try testing.expectEqual(@as(u64, 4 * evm_tx.blob_gas_per_blob), built.block.header.blob_gas_used);
+        try testing.expectEqual(@as(u8, if (osaka) 2 else 1), b.version);
+        try testing.expectEqual(@as(usize, 4), b.blobs.len);
+        try testing.expectEqual(@as(usize, 4), b.commitments.len);
+        try testing.expectEqual(@as(usize, if (osaka) 4 * 128 else 4), b.proofs.len);
+        try testing.expectEqual(@as(usize, 0), b.missing);
+        // The bundle verifies, and its commitments give the block's versioned hashes in order.
+        const sc: blobtx.Sidecar = .{ .version = version, .blobs = b.blobs, .commitments = b.commitments, .proofs = b.proofs };
+        var vhs: std.ArrayList(Hash) = .empty;
+        for (built.block.txs) |*d| if (d.tx.blob_hashes) |hs| try vhs.appendSlice(ar, hs);
+        try blobtx.verify(gpa, &sc, vhs.items);
+
+        // newPayloadV4 on a fresh copy of the parent state: VALID with the bundle's hashes.
+        const want = try ar.alloc(Hash, b.commitments.len);
+        for (want, b.commitments) |*h, *cm| h.* = blobtx.versionedHash(cm);
+        const np = try toNewPayload(ar, &built, want);
+        const r = try payload.newPayload(gpa, ar, &c.cfg, &c.st, &c.genesis, &np, &.{c.genesis.hash}, 0);
+        try testing.expectEqual(payload.Status.valid, r.status);
+        try c.st.rollbackBlock();
+        // Mutation: a versioned hash the block does not carry → INVALID.
+        var bad = try ar.dupe(Hash, want);
+        bad[3][31] ^= 1;
+        const np_bad = try toNewPayload(ar, &built, bad);
+        const r2 = try payload.newPayload(gpa, ar, &c.cfg, &c.st, &c.genesis, &np_bad, &.{c.genesis.hash}, 0);
+        try testing.expectEqual(payload.Status.invalid, r2.status);
+
+        // Inclusion: the pool drops the included blob txs (into the limbo), b's stays.
+        var blk_copy = built.block;
+        pool.removeIncluded(&blk_copy);
+        try testing.expectEqual(@as(usize, 1), pool.blobs.count);
+        try testing.expectEqual(@as(usize, 3), pool.blobs.limbo.items.len);
+    }
+}
+
+test "builder: a sidecar of the wrong version for the fork is skipped" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const sk: [32]u8 = @splat(0x71);
+    const a = try pool_mod.testAddress(&sk);
+    var c: Chain = undefined;
+    try testChain(&c, ar, &.{a});
+    defer c.st.deinit();
+    c.cfg.fork = .prague;
+    var pool = pool_mod.Pool.init(gpa, .{});
+    defer pool.deinit();
+    const n = try blobtx.makeNetworkTx(ar, &sk, 1, 0, 1_000_000_000, 100_000_000_000, 1000, 1, 5, 0);
+    _ = try pool.add(&c.st, &c.cfg, &c.genesis, n.raw);
+    // The block is Osaka (fork at the payload timestamp) but the pooled sidecar is version 0.
+    c.cfg.fork = .osaka;
+    const attrs: Attributes = .{ .timestamp = 1012, .prev_randao = @splat(1), .fee_recipient = @splat(0xfe), .withdrawals = &.{}, .parent_beacon_block_root = @splat(2) };
+    var it = try pool.iterator(ar, &c.st, blk.baseFee(&c.genesis));
+    const built = try build(gpa, ar, &c.cfg, &c.st, &c.genesis, &attrs, .{}, &.{c.genesis.hash}, 0, &it);
+    try testing.expectEqual(@as(usize, 0), built.block.txs.len);
+    try testing.expectEqual(@as(usize, 1), built.skipped);
+    try testing.expectEqual(@as(u8, 2), built.blobs.version);
+    // After the head reaches Osaka the pool converts it and the next build includes it.
+    try pool.onNewHead(&c.st, &c.cfg, &c.genesis);
+    var it2 = try pool.iterator(ar, &c.st, blk.baseFee(&c.genesis));
+    const built2 = try build(gpa, ar, &c.cfg, &c.st, &c.genesis, &attrs, .{}, &.{c.genesis.hash}, 0, &it2);
+    try testing.expectEqual(@as(usize, 1), built2.block.txs.len);
+    try testing.expectEqual(@as(usize, 128), built2.blobs.proofs.len);
 }

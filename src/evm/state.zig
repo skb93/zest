@@ -174,6 +174,9 @@ pub const State = struct {
     witness_reads: struct { accounts: usize = 0, slots: usize = 0 } = .{},
     /// `syncTries` ran since the last `clearUndo`: the tries may hold this block's values.
     tries_synced: bool = false,
+    /// Disk mode: this block's changes went through `Db.apply`, whose `applied_roots`
+    /// give the committed storage roots (`finalizeWith`).
+    applied: bool = false,
     /// Receipts (consensus encoding) of the last block `chain.block.execute`
     /// accepted on this state, in its execution arena (for the chain store).
     last_receipts: []const []const u8 = &.{},
@@ -236,6 +239,10 @@ pub const State = struct {
     pub fn attach(s: *State, db: *statedb.Db) void {
         std.debug.assert(s.accounts.count() == 0);
         s.backend = db;
+    }
+
+    fn orderHash(key: *const Hash, item: Hash) std.math.Order {
+        return std.mem.order(u8, key, &item);
     }
 
     fn dropCache(s: *State) void {
@@ -893,7 +900,9 @@ pub const State = struct {
                 return std.mem.order(u8, &x.key, &y.key) == .lt;
             }
         }.f);
-        return db.apply(changes.items);
+        const root = try db.apply(changes.items);
+        s.applied = true;
+        return root;
     }
 
     /// Accept the block: forget its undo information (disk mode: commit, the
@@ -933,13 +942,22 @@ pub const State = struct {
             if (s.accounts.count() >= s.cache_limit) {
                 s.dropCache();
             } else {
-                // Cached accounts now match the database.
+                // Cached accounts now match the database. Storage roots: from the
+                // block's `apply` (an account not in it is unchanged: its cached root
+                // stands), else read back.
+                const keys = if (s.applied) db.applied_keys else &.{};
                 for (s.block_accounts.keys()) |addr| {
                     const a = s.accounts.getPtr(addr) orelse continue;
                     a.fresh = false;
-                    a.storage_root = if (try db.getAccount(&P.keccak(&addr))) |da| da.storage_root else trie.empty_root;
+                    const key = P.keccak(&addr);
+                    if (s.applied) {
+                        if (std.sort.binarySearch(Hash, keys, &key, orderHash)) |i| a.storage_root = db.applied_roots[i];
+                    } else {
+                        a.storage_root = if (try db.getAccount(&key)) |da| da.storage_root else trie.empty_root;
+                    }
                 }
             }
+            s.applied = false;
         } else if (s.witness_nodes != null) {
             // A miss after a sync is proven against the original pre-state root
             // (`witness_root`): an account deleted in this block must not be
@@ -957,6 +975,7 @@ pub const State = struct {
     pub fn unwind(s: *State, to: u64) !void {
         const db = s.backend orelse return error.NoBackend;
         try db.unwind(to);
+        s.applied = false;
         s.dropCache();
         s.clearUndo();
     }
@@ -968,6 +987,7 @@ pub const State = struct {
             // The transaction holds every write of this block: discard it and
             // the cache (which may hold this block's values).
             db.abort();
+            s.applied = false;
             s.journal.clearRetainingCapacity();
             s.endTxSubstate();
             s.dropCache();

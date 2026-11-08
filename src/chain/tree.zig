@@ -36,7 +36,9 @@
 //!    index (number → hash, tx-hash index) from the fork point up, store the
 //!    head / safe / finalized pointers and, when the finalized block moves,
 //!    prune (`chaindb.prune`: side blocks that can no longer become
-//!    canonical, changesets ≤ finalized), in one transaction;
+//!    canonical, changesets ≤ finalized, one bounded history-expiry batch
+//!    per `chain_opts.history`), in one transaction; `expireHistory` runs
+//!    further expiry batches in their own transactions (catching up);
 //!  * `open` rebuilds the tree from the store after a restart or crash:
 //!    the blocks above the finalized block (or the last `keep`), the fork
 //!    choice, and `at` = the state head; if the state is not at the head it
@@ -139,6 +141,8 @@ pub const Tree = struct {
     repaired: bool = false,
     /// Disk mode: blocks dropped by pruning (store + tree).
     pruned: usize = 0,
+    /// Disk mode: canonical blocks whose history (body, receipts, tx index) expired.
+    expired: u64 = 0,
     /// Blocks restored by `open` (their bytes).
     store_arena: ?*std.heap.ArenaAllocator = null,
 
@@ -309,6 +313,7 @@ pub const Tree = struct {
             };
             prune_fin = fin_moved and !ps.deferred;
             t.pruned += ps.blocks;
+            t.expired += ps.expired.blocks;
         }
         t.head = head;
         t.safe = safe;
@@ -319,9 +324,32 @@ pub const Tree = struct {
     fn persistForkChoice(db: *chaindb.Db, ar: Allocator, opts: chaindb.Options, fc: chaindb.ForkChoice, prune: bool) !chaindb.PruneStats {
         _ = try chaindb.setCanonical(db, ar, opts, &fc.head);
         try chaindb.putForkChoice(db, fc);
-        const ps: chaindb.PruneStats = if (prune) try chaindb.prune(db, ar, &fc.finalized) else .{};
+        const ps: chaindb.PruneStats = if (prune) try chaindb.prune(db, ar, opts, &fc.finalized) else .{};
         try db.commitWrites();
         return ps;
+    }
+
+    /// Disk mode: one history-expiry batch (`chaindb.expire`, at most
+    /// `max_blocks` blocks / about `max_txs` tx-index entries) in its own
+    /// transaction, committed only if it expired something. For catching up
+    /// (a policy switched on, a long finalization jump): call while
+    /// `!stats.done()` between blocks. Nothing in the tree changes (expiry
+    /// stays below its root).
+    pub fn expireHistory(t: *Tree, max_blocks: u64, max_txs: u64) Error!chaindb.ExpireStats {
+        const db = t.st.backend orelse return .{};
+        if (db.txn != null and db.dirty) t.st.rollbackBlock() catch return error.StateStore;
+        var arena = std.heap.ArenaAllocator.init(t.gpa);
+        defer arena.deinit();
+        const s = chaindb.expire(db, arena.allocator(), t.chain_opts, max_blocks, max_txs) catch |e| {
+            db.abort();
+            return storeErr(e);
+        };
+        if (s.blocks > 0) db.commitWrites() catch |e| {
+            db.abort();
+            return storeErr(e);
+        };
+        t.expired += s.blocks;
+        return s;
     }
 
     /// Is `anc` the block `desc` or one of its ancestors (both known)?

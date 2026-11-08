@@ -98,6 +98,138 @@ pub const Message = struct {
 };
 
 pub const Internal = error{ OutOfMemory, NotImplemented };
+
+// ---------------------------------------------------------------------------
+// Tracing hooks (debug_trace*; the tracers live in `tracer.zig`)
+// ---------------------------------------------------------------------------
+//
+// Zero cost when off: `Evm.tracer == null` runs the untraced instantiation of
+// `run` (the per-opcode code is unchanged); what remains is one null check per
+// message call, create, CALL*/CREATE* opcode and LOG — never per opcode.
+
+/// Why a frame (or an opcode) failed, in geth's terms (`core/vm/errors.go`).
+pub const TraceError = enum {
+    out_of_gas,
+    stack_underflow,
+    stack_overflow,
+    invalid_jump,
+    invalid_opcode,
+    write_protection,
+    return_data_out_of_bounds,
+    reverted,
+    depth,
+    insufficient_balance,
+    nonce_overflow,
+    collision,
+    code_store_out_of_gas,
+    max_code_size,
+    invalid_code,
+
+    /// geth's error text (stack and opcode errors get details in the tracers).
+    pub fn message(e: TraceError) []const u8 {
+        return switch (e) {
+            .out_of_gas => "out of gas",
+            .stack_underflow => "stack underflow",
+            .stack_overflow => "stack limit reached",
+            .invalid_jump => "invalid jump destination",
+            .invalid_opcode => "invalid opcode",
+            .write_protection => "write protection",
+            .return_data_out_of_bounds => "return data out of bounds",
+            .reverted => "execution reverted",
+            .depth => "max call depth exceeded",
+            .insufficient_balance => "insufficient balance for transfer",
+            .nonce_overflow => "nonce uint64 overflow",
+            .collision => "contract address collision",
+            .code_store_out_of_gas => "contract creation code storage out of gas",
+            .max_code_size => "max code size exceeded",
+            .invalid_code => "invalid code: must not begin with 0xef",
+        };
+    }
+};
+
+pub const FrameType = enum { call, callcode, delegatecall, staticcall, create, create2, selfdestruct };
+
+/// One opcode, before it executes (geth `OnOpcode`): the stack, memory and
+/// return data are the frame's live buffers (copy what you keep).
+pub const Step = struct {
+    pc: u64,
+    op: u8,
+    /// Gas before the opcode.
+    gas: u64,
+    /// geth's depth: 1 for the transaction's frame.
+    depth: u16,
+    stack: []const u256,
+    memory: []const u8,
+    ret: []const u8,
+    /// The frame's account (storage / balance context).
+    addr: Address,
+    evm: *Evm,
+};
+
+pub const Enter = struct {
+    kind: FrameType,
+    /// 0 = the transaction's frame.
+    depth: u16,
+    from: Address,
+    to: Address,
+    input: []const u8,
+    gas: u64,
+    value: u256,
+    /// STATICCALL has no value (geth passes nil).
+    has_value: bool = true,
+};
+
+pub const Exit = struct {
+    depth: u16,
+    output: []const u8,
+    gas_used: u64,
+    err: ?TraceError,
+    /// Details of a stack / invalid-opcode failure (`err` of the same kind).
+    detail: StepFault = .{ .err = .out_of_gas },
+};
+
+/// A fault geth records on the opcode itself (it happened before the opcode
+/// ran: out of gas, stack checks), with the details of geth's text ("stack
+/// underflow (len <=> required)", "stack limit reached len (limit)",
+/// "invalid opcode: NAME").
+pub const StepFault = struct {
+    err: TraceError,
+    op: u8 = 0,
+    stack_len: usize = 0,
+    limit: usize = 0,
+};
+
+pub const Tracer = struct {
+    ctx: *anyopaque,
+    vt: *const VTable,
+
+    pub const VTable = struct {
+        /// Before the transaction touches the state (geth `OnTxStart`).
+        tx_start: ?*const fn (ctx: *anyopaque, evm: *Evm, tx: *const @import("transaction.zig").Tx) Allocator.Error!void = null,
+        /// After refunds and fees (`gas_used` = the receipt's).
+        tx_end: ?*const fn (ctx: *anyopaque, evm: *Evm, gas_used: u64) Allocator.Error!void = null,
+        step: ?*const fn (ctx: *anyopaque, s: *const Step) Allocator.Error!void = null,
+        /// The last `step`'s gas cost (geth `cost`: static + dynamic, incl. the
+        /// gas a CALL forwards, excl. a CREATE's) and its fault, if any.
+        /// `depth` = the step's (a CALL's step ends after its child frame's steps).
+        step_end: ?*const fn (ctx: *anyopaque, depth: u16, cost: u64, fault: ?StepFault) void = null,
+        enter: ?*const fn (ctx: *anyopaque, e: *const Enter) Allocator.Error!void = null,
+        exit: ?*const fn (ctx: *anyopaque, e: *const Exit) Allocator.Error!void = null,
+        /// After a LOG (index = position in the state's log list).
+        log: ?*const fn (ctx: *anyopaque, l: *const state_mod.Log, index: usize) Allocator.Error!void = null,
+    };
+
+    pub fn enter(t: *const Tracer, e: Enter) Allocator.Error!void {
+        if (t.vt.enter) |f| try f(t.ctx, &e);
+    }
+    pub fn exit(t: *const Tracer, e: Exit) Allocator.Error!void {
+        if (t.vt.exit) |f| try f(t.ctx, &e);
+    }
+};
+
+/// The last gas charge that failed (needed / available), for a traced
+/// opcode's cost on out of gas. Written only on the failure path.
+threadlocal var trace_oog: struct { need: u64 = 0, have: u64 = 0, set: bool = false } = .{};
 const Halt = error{
     OutOfGas,
     StackUnderflow,
@@ -123,6 +255,13 @@ pub const Evm = struct {
     tx: TxEnv,
     bufs: std.ArrayList(*Bufs) = .empty,
     pre_out: std.ArrayList(u8) = .empty,
+    /// Execution tracer (null: untraced, the fast path).
+    tracer: ?*const Tracer = null,
+    /// Traced runs: why the last failed frame failed.
+    trace_err: TraceError = .out_of_gas,
+    trace_fault: StepFault = .{ .err = .out_of_gas },
+    /// Traced runs: the code address of the CALLCODE/DELEGATECALL being entered.
+    trace_to: Address = P.zero_address,
 
     pub fn init(gpa: Allocator, state: *State, block: BlockEnv, tx: TxEnv) Evm {
         return .{ .gpa = gpa, .state = state, .block = block, .tx = tx };
@@ -165,6 +304,33 @@ pub const Evm = struct {
     /// Execute a message call. Value transfer and depth/balance checks for
     /// opcode-initiated calls are done by the caller before invoking this.
     pub fn call(evm: *Evm, msg: Message) Internal!Result {
+        if (evm.tracer != null) return evm.callTraced(msg);
+        return @call(.always_inline, callInner, .{ evm, msg });
+    }
+
+    fn callTraced(evm: *Evm, msg: Message) Internal!Result {
+        const t = evm.tracer.?;
+        const kind: FrameType = switch (msg.kind) {
+            .call => .call,
+            .callcode => .callcode,
+            .delegatecall => .delegatecall,
+            .staticcall => .staticcall,
+        };
+        // geth: from = the calling contract, to = the code's address.
+        const to = if (msg.kind == .callcode or msg.kind == .delegatecall) evm.trace_to else msg.target;
+        const from = if (msg.kind == .delegatecall) msg.target else msg.caller;
+        try t.enter(.{ .kind = kind, .depth = msg.depth, .from = from, .to = to, .input = msg.input, .gas = msg.gas, .value = msg.value, .has_value = msg.kind != .staticcall });
+        const r = try evm.callInner(msg);
+        const err: ?TraceError = switch (r.status) {
+            .success => null,
+            .revert => .reverted,
+            .failure => if (msg.precompile != null) .out_of_gas else evm.trace_err,
+        };
+        try t.exit(.{ .depth = msg.depth, .output = r.output, .gas_used = msg.gas - r.gas_left, .err = err, .detail = evm.trace_fault });
+        return r;
+    }
+
+    fn callInner(evm: *Evm, msg: Message) Internal!Result {
         const st = evm.state;
         const cp = st.checkpoint();
 
@@ -215,6 +381,27 @@ pub const Evm = struct {
     /// CREATE / CREATE2 (salt != null). Caller has already checked depth,
     /// balance and nonce overflow, and charged the creation gas.
     pub fn create(evm: *Evm, caller: Address, value: u256, initcode: []const u8, gas: u64, depth: u16, salt: ?u256) Internal!Result {
+        if (evm.tracer != null) return evm.createTraced(caller, value, initcode, gas, depth, salt);
+        return @call(.always_inline, createInner, .{ evm, caller, value, initcode, gas, depth, salt });
+    }
+
+    fn createTraced(evm: *Evm, caller: Address, value: u256, initcode: []const u8, gas: u64, depth: u16, salt: ?u256) Internal!Result {
+        const t = evm.tracer.?;
+        const addr = if (salt) |s| create2Address(caller, s, initcode) else createAddress(caller, evm.state.nonce(caller));
+        try t.enter(.{ .kind = if (salt != null) .create2 else .create, .depth = depth, .from = caller, .to = addr, .input = initcode, .gas = gas, .value = value });
+        const r = try evm.createInner(caller, value, initcode, gas, depth, salt);
+        const err: ?TraceError = switch (r.status) {
+            .success => null,
+            .revert => .reverted,
+            .failure => evm.trace_err,
+        };
+        // geth's create output is the deployed code (`createInner` returns none).
+        const out = if (r.status == .success) evm.state.code(addr) else r.output;
+        try t.exit(.{ .depth = depth, .output = out, .gas_used = gas - r.gas_left, .err = err, .detail = evm.trace_fault });
+        return r;
+    }
+
+    fn createInner(evm: *Evm, caller: Address, value: u256, initcode: []const u8, gas: u64, depth: u16, salt: ?u256) Internal!Result {
         const st = evm.state;
         const n = st.nonce(caller);
         try st.setNonce(caller, n + 1);
@@ -222,8 +409,10 @@ pub const Evm = struct {
         _ = try st.warmAddress(addr);
 
         if (st.get(addr)) |a| {
-            if (a.nonce != 0 or !std.mem.eql(u8, &a.code_hash, &P.empty_code_hash) or st.hasStorage(addr))
+            if (a.nonce != 0 or !std.mem.eql(u8, &a.code_hash, &P.empty_code_hash) or st.hasStorage(addr)) {
+                evm.trace_err = .collision;
                 return .{ .status = .failure, .gas_left = 0 };
+            }
         }
 
         const cp = st.checkpoint();
@@ -249,6 +438,8 @@ pub const Evm = struct {
                 const out = r.output;
                 const deposit = 200 * @as(u64, out.len);
                 if (out.len > max_code_size or (out.len > 0 and out[0] == 0xef) or r.gas_left < deposit) {
+                    // geth's order: 0xEF prefix, deposit gas, size.
+                    evm.trace_err = if (out.len > 0 and out[0] == 0xef) .invalid_code else if (r.gas_left < deposit) .code_store_out_of_gas else .max_code_size;
                     st.revert(cp);
                     return .{ .status = .failure, .gas_left = 0 };
                 }
@@ -288,13 +479,32 @@ pub const Evm = struct {
         // One copy of `run` per fork, so the opcode table is a constant
         // address (one register fewer in the dispatch loop), and never
         // inlined here (more live values make LLVM spill `gas`/`sp`/`ip`).
+        if (evm.tracer != null) return evm.executeTraced(&f);
         const res = switch (evm.block.fork) {
-            inline else => |fork| @call(.never_inline, Frame.run, .{ &f, fork }),
+            inline else => |fork| @call(.never_inline, Frame.run, .{ &f, fork, false }),
         };
         return res catch |e| switch (e) {
             error.OutOfMemory, error.NotImplemented => |ie| return ie,
             else => return .{ .status = .failure, .gas_left = 0 },
         };
+    }
+
+    /// `execute` with the traced instantiation of `run`: resolves the last
+    /// step's cost/fault and records why the frame failed.
+    noinline fn executeTraced(evm: *Evm, f: *Frame) Internal!Result {
+        const res = switch (evm.block.fork) {
+            inline else => |fork| @call(.never_inline, Frame.run, .{ f, fork, true }),
+        };
+        if (res) |r| {
+            f.traceResolve(r.gas_left, null);
+            return r;
+        } else |e| switch (e) {
+            error.OutOfMemory, error.NotImplemented => |ie| return ie,
+            else => |h| {
+                evm.trace_err = f.traceFault(h);
+                return .{ .status = .failure, .gas_left = 0 };
+            },
+        }
     }
 };
 
@@ -594,6 +804,15 @@ inline fn chargeGas(gas: *u64, n: u64) Halt!void {
     gas.* -= n;
 }
 
+/// `chargeGas` for `run`: the traced instantiation also records a failed
+/// charge (for the step's cost on out of gas). Not in `chargeGas` itself: even
+/// a store on its failure path cost +2.8 % instructions on mainnet-50 (the
+/// thread-local address in every inlined site upsets the dispatch loop).
+inline fn chargeT(comptime traced: bool, gas: *u64, n: u64) Halt!void {
+    if (traced and gas.* < n) trace_oog = .{ .need = n, .have = gas.*, .set = true };
+    return chargeGas(gas, n);
+}
+
 inline fn sPop(stack: *[1024]u256, sp: *usize) u256 {
     sp.* -= 1;
     return stack[sp.*];
@@ -626,9 +845,98 @@ const Frame = struct {
     ret: []const u8 = "",
     /// Valid only across the out-of-line ops; `run` keeps its own copy.
     gas: u64,
+    // Traced runs: the current step (gas before it, opcode, stack length) and
+    // its cost when the opcode fixed it (CALL*, CREATE*).
+    trace_pending: bool = false,
+    trace_gas: u64 = 0,
+    trace_op: u8 = 0,
+    trace_sp: usize = 0,
+    trace_cost: ?u64 = null,
+
+    /// Traced runs: report opcode `op` at `pc` (resolving the previous step).
+    noinline fn traceStep(f: *Frame, op: u8, pc: usize, gas: u64, sp: usize) Internal!void {
+        const t = f.evm.tracer.?;
+        f.traceResolve(gas, null);
+        f.trace_pending = true;
+        f.trace_gas = gas;
+        f.trace_op = op;
+        f.trace_sp = sp;
+        f.trace_cost = null;
+        trace_oog.set = false;
+        if (t.vt.step) |h| try h(t.ctx, &.{
+            .pc = pc,
+            .op = op,
+            .gas = gas,
+            .depth = f.msg.depth + 1,
+            .stack = f.stack[0..sp],
+            .memory = f.mem.items,
+            .ret = f.ret,
+            .addr = f.msg.target,
+            .evm = f.evm,
+        });
+    }
+
+    /// Close the pending step: cost = the gas it took (`gas_now` = gas at the
+    /// next step / frame end) unless the opcode fixed it.
+    fn traceResolve(f: *Frame, gas_now: u64, fault: ?StepFault) void {
+        if (!f.trace_pending) return;
+        f.trace_pending = false;
+        const t = f.evm.tracer.?;
+        const cost = f.trace_cost orelse f.trace_gas -| gas_now;
+        if (t.vt.step_end) |h| h(t.ctx, f.msg.depth + 1, cost, fault);
+    }
+
+    /// The frame halted with `h` at the pending step: geth's error for the
+    /// frame, and the step's cost/fault (static cost for stack errors, the
+    /// attempted total for out of gas; geth does not record failures inside
+    /// an opcode on its step).
+    fn traceFault(f: *Frame, h: RunError) TraceError {
+        const info = opTable(f.evm.block.fork)[f.trace_op];
+        const e: TraceError = switch (h) {
+            error.OutOfGas => .out_of_gas,
+            error.StackUnderflow, error.StackOverflow => if (info.min_sp == 0xffff)
+                .invalid_opcode // undefined opcodes fail the stack check
+            else if (f.trace_sp < info.min_sp) .stack_underflow else .stack_overflow,
+            error.InvalidJump => .invalid_jump,
+            error.InvalidOpcode => .invalid_opcode,
+            error.StaticViolation => .write_protection,
+            error.ReturnDataOutOfBounds => .return_data_out_of_bounds,
+            error.OutOfMemory, error.NotImplemented => unreachable, // handled by the caller
+        };
+        const fault: StepFault = switch (e) {
+            .stack_underflow => .{ .err = e, .op = f.trace_op, .stack_len = f.trace_sp, .limit = info.min_sp },
+            .stack_overflow => .{ .err = e, .op = f.trace_op, .stack_len = f.trace_sp, .limit = @as(usize, info.min_sp) + info.span },
+            else => .{ .err = e, .op = f.trace_op },
+        };
+        f.evm.trace_fault = fault;
+        if (!f.trace_pending) return e;
+        switch (e) {
+            .out_of_gas => {
+                if (f.trace_cost == null) f.trace_cost = if (trace_oog.set) f.trace_gas - trace_oog.have + trace_oog.need else info.gas;
+                f.traceResolve(0, fault);
+            },
+            .stack_underflow, .stack_overflow => {
+                f.trace_cost = info.gas;
+                f.traceResolve(0, fault);
+            },
+            .invalid_opcode => {
+                f.trace_cost = 0;
+                f.traceResolve(0, null);
+            },
+            else => {
+                if (f.trace_cost == null) f.trace_cost = info.gas;
+                f.traceResolve(0, null);
+            },
+        }
+        return e;
+    }
 
     inline fn useGas(f: *Frame, n: u64) Halt!void {
-        return chargeGas(&f.gas, n);
+        if (f.gas < n) {
+            if (f.evm.tracer != null) trace_oog = .{ .need = n, .have = f.gas, .set = true };
+            return error.OutOfGas;
+        }
+        f.gas -= n;
     }
 
     inline fn pop(f: *Frame) u256 {
@@ -674,7 +982,9 @@ const Frame = struct {
 
     const RunError = Halt || Internal;
 
-    fn run(f: *Frame, comptime fork: Fork) RunError!Result {
+    fn run(f: *Frame, comptime fork: Fork, comptime traced: bool) RunError!Result {
+        // 256 inline prongs, each with the comptime `traced` checks.
+        @setEvalBranchQuota(4000);
         const evm = f.evm;
         const st = evm.state;
         const msg = f.msg;
@@ -690,396 +1000,408 @@ const Frame = struct {
         const code0 = f.padded;
         var ip = code0;
 
-        while (true) {
-            const op: u8 = ip[0];
-            const info = ops[op];
-            if (!info.stackOk(sp)) return error.StackUnderflow;
-            try chargeGas(&gas, info.gas);
+        // Threaded dispatch: `inline else` gives every opcode its own copy of
+        // the loop tail, so each handler ends in its own indirect jump
+        // (`continue :dispatch`) and the stack bounds + static gas are
+        // compile-time constants of the handler.
+        dispatch: switch (ip[0]) {
+            inline else => |op| {
+                if (traced) try f.traceStep(op, @intFromPtr(ip) - @intFromPtr(code0), gas, sp);
+                const info = comptime ops[op];
+                if (!info.stackOk(sp)) return error.StackUnderflow;
+                if (info.gas != 0) try chargeT(traced, &gas, info.gas);
 
-            switch (op) {
-                0x00 => return .{ .status = .success, .gas_left = gas },
-                0x01 => {
-                    const a = sPop(stack, &sp);
-                    sTop(stack, sp).* +%= a;
-                },
-                0x02 => {
-                    const a = sPop(stack, &sp);
-                    sTop(stack, sp).* *%= a;
-                },
-                0x03 => {
-                    const a = sPop(stack, &sp);
-                    const b = sTop(stack, sp);
-                    b.* = a -% b.*;
-                },
-                // Wide division goes through `bigint`: LLVM lowers >128-bit
-                // division to a bit-serial loop (512 iterations for MULMOD).
-                0x04 => {
-                    const a = sPop(stack, &sp);
-                    const b = sTop(stack, sp);
-                    b.* = bigint.div(a, b.*);
-                },
-                0x05 => {
-                    const a = sPop(stack, &sp);
-                    const b = sTop(stack, sp);
-                    b.* = bigint.sdiv(a, b.*);
-                },
-                0x06 => {
-                    const a = sPop(stack, &sp);
-                    const b = sTop(stack, sp);
-                    b.* = bigint.mod(a, b.*);
-                },
-                0x07 => {
-                    const a = sPop(stack, &sp);
-                    const b = sTop(stack, sp);
-                    b.* = bigint.smod(a, b.*);
-                },
-                0x08 => {
-                    const a = sPop(stack, &sp);
-                    const b = sPop(stack, &sp);
-                    const n = sTop(stack, sp);
-                    n.* = bigint.addmod(a, b, n.*);
-                },
-                0x09 => {
-                    const a = sPop(stack, &sp);
-                    const b = sPop(stack, &sp);
-                    const n = sTop(stack, sp);
-                    n.* = bigint.mulmod(a, b, n.*);
-                },
-                0x0a => {
-                    var base = sPop(stack, &sp);
-                    var e = sTop(stack, sp).*;
-                    try chargeGas(&gas, 50 * byteLen(e));
-                    var r: u256 = 1;
-                    while (e != 0) : (e >>= 1) {
-                        if (e & 1 == 1) r *%= base;
-                        base *%= base;
-                    }
-                    sTop(stack, sp).* = r;
-                },
-                0x0b => {
-                    const b = sPop(stack, &sp);
-                    const x = sTop(stack, sp);
-                    if (b < 31) {
-                        const bit: u8 = @intCast(b * 8 + 7);
-                        const mask = (@as(u256, 1) << bit) - 1;
-                        x.* = if ((x.* >> bit) & 1 == 1) x.* | ~mask else x.* & mask;
-                    }
-                },
-                0x10 => {
-                    const a = sPop(stack, &sp);
-                    const b = sTop(stack, sp);
-                    b.* = @intFromBool(a < b.*);
-                },
-                0x11 => {
-                    const a = sPop(stack, &sp);
-                    const b = sTop(stack, sp);
-                    b.* = @intFromBool(a > b.*);
-                },
-                0x12 => {
-                    const a: i256 = @bitCast(sPop(stack, &sp));
-                    const b = sTop(stack, sp);
-                    b.* = @intFromBool(a < @as(i256, @bitCast(b.*)));
-                },
-                0x13 => {
-                    const a: i256 = @bitCast(sPop(stack, &sp));
-                    const b = sTop(stack, sp);
-                    b.* = @intFromBool(a > @as(i256, @bitCast(b.*)));
-                },
-                0x14 => {
-                    const a = sPop(stack, &sp);
-                    const b = sTop(stack, sp);
-                    b.* = @intFromBool(a == b.*);
-                },
-                0x15 => sTop(stack, sp).* = @intFromBool(sTop(stack, sp).* == 0),
-                0x16 => {
-                    const a = sPop(stack, &sp);
-                    sTop(stack, sp).* &= a;
-                },
-                0x17 => {
-                    const a = sPop(stack, &sp);
-                    sTop(stack, sp).* |= a;
-                },
-                0x18 => {
-                    const a = sPop(stack, &sp);
-                    sTop(stack, sp).* ^= a;
-                },
-                0x19 => sTop(stack, sp).* = ~sTop(stack, sp).*,
-                0x1a => {
-                    const i = sPop(stack, &sp);
-                    const x = sTop(stack, sp);
-                    x.* = if (i >= 32) 0 else (x.* >> @intCast(248 - i * 8)) & 0xff;
-                },
-                0x1b => {
-                    const s = sPop(stack, &sp);
-                    const x = sTop(stack, sp);
-                    x.* = if (s >= 256) 0 else x.* << @intCast(s);
-                },
-                0x1c => {
-                    const s = sPop(stack, &sp);
-                    const x = sTop(stack, sp);
-                    x.* = if (s >= 256) 0 else x.* >> @intCast(s);
-                },
-                0x1d => {
-                    const s = sPop(stack, &sp);
-                    const x = sTop(stack, sp);
-                    const xi: i256 = @bitCast(x.*);
-                    x.* = if (s >= 256) (if (xi < 0) std.math.maxInt(u256) else 0) else @bitCast(xi >> @intCast(s));
-                },
-                0x1e => sTop(stack, sp).* = @clz(sTop(stack, sp).*),
-                0x20 => {
-                    const off = sPop(stack, &sp);
-                    const len = sTop(stack, sp).*;
-                    const o = try f.expandG(&gas, off, len);
-                    const l: usize = @intCast(len);
-                    try chargeGas(&gas, 6 * words(l));
-                    sTop(stack, sp).* = P.u256FromBytes(&P.keccak(f.mem.items[o..][0..l]));
-                },
-                0x30 => sPush(stack, &sp, P.addressToU256(self)),
-                0x31 => {
-                    const a = P.u256ToAddress(sTop(stack, sp).*);
-                    try chargeGas(&gas, try f.accessCost(a));
-                    sTop(stack, sp).* = st.balance(a);
-                },
-                0x32 => sPush(stack, &sp, P.addressToU256(evm.tx.origin)),
-                0x33 => sPush(stack, &sp, P.addressToU256(msg.caller)),
-                0x34 => sPush(stack, &sp, msg.value),
-                0x35 => {
-                    const off = sTop(stack, sp).*;
-                    var buf: [32]u8 = @splat(0);
-                    copyPadded(&buf, msg.input, off);
-                    sTop(stack, sp).* = P.u256FromBytes(&buf);
-                },
-                0x36 => sPush(stack, &sp, msg.input.len),
-                0x37, 0x39, 0x3e => {
-                    const dst = sPop(stack, &sp);
-                    const src = sPop(stack, &sp);
-                    const len = sPop(stack, &sp);
-                    if (op == 0x3e) {
-                        if (src > f.ret.len or len > f.ret.len - src) return error.ReturnDataOutOfBounds;
-                    }
-                    const d = try f.expandG(&gas, dst, len);
-                    const l: usize = @intCast(len);
-                    try chargeGas(&gas, 3 * words(l));
-                    const source = switch (op) {
-                        0x37 => msg.input,
-                        0x39 => code,
-                        else => f.ret,
-                    };
-                    if (l > 0) copyPadded(f.mem.items[d..][0..l], source, src);
-                },
-                0x38 => sPush(stack, &sp, code.len),
-                0x3a => sPush(stack, &sp, evm.tx.gas_price),
-                0x3b => {
-                    const a = P.u256ToAddress(sTop(stack, sp).*);
-                    try chargeGas(&gas, try f.accessCost(a));
-                    sTop(stack, sp).* = st.code(a).len;
-                },
-                0x3c => {
-                    const a = P.u256ToAddress(sPop(stack, &sp));
-                    const dst = sPop(stack, &sp);
-                    const src = sPop(stack, &sp);
-                    const len = sPop(stack, &sp);
-                    try chargeGas(&gas, try f.accessCost(a));
-                    const d = try f.expandG(&gas, dst, len);
-                    const l: usize = @intCast(len);
-                    try chargeGas(&gas, 3 * words(l));
-                    if (l > 0) copyPadded(f.mem.items[d..][0..l], st.code(a), src);
-                },
-                0x3d => sPush(stack, &sp, f.ret.len),
-                0x3f => {
-                    const a = P.u256ToAddress(sTop(stack, sp).*);
-                    try chargeGas(&gas, try f.accessCost(a));
-                    sTop(stack, sp).* = P.u256FromBytes(&st.codeHash(a));
-                },
-                0x40 => {
-                    const n = sTop(stack, sp).*;
-                    const cur = evm.block.number;
-                    if (n >= cur or cur - n > 256) {
-                        sTop(stack, sp).* = 0;
-                    } else if (evm.block.block_hashes) |hs| {
-                        const base = evm.block.block_hashes_base;
-                        sTop(stack, sp).* = if (n >= base and n - base < hs.len) P.u256FromBytes(&hs[@intCast(n - base)]) else 0;
-                    } else {
-                        // State tests define BLOCKHASH(n) = keccak256(decimal(n)).
-                        var nb: [24]u8 = undefined;
-                        const s = std.fmt.bufPrint(&nb, "{d}", .{@as(u64, @intCast(n))}) catch unreachable;
-                        sTop(stack, sp).* = P.u256FromBytes(&P.keccak(s));
-                    }
-                },
-                0x41 => sPush(stack, &sp, P.addressToU256(evm.block.coinbase)),
-                0x42 => sPush(stack, &sp, evm.block.timestamp),
-                0x43 => sPush(stack, &sp, evm.block.number),
-                0x44 => sPush(stack, &sp, P.u256FromBytes(&evm.block.prevrandao)),
-                0x45 => sPush(stack, &sp, evm.block.gas_limit),
-                0x46 => sPush(stack, &sp, evm.block.chain_id),
-                0x47 => sPush(stack, &sp, st.balance(self)),
-                0x48 => sPush(stack, &sp, evm.block.base_fee),
-                0x49 => {
-                    const i = sTop(stack, sp).*;
-                    const hs = evm.tx.blob_hashes;
-                    sTop(stack, sp).* = if (i < hs.len) P.u256FromBytes(&hs[@intCast(i)]) else 0;
-                },
-                0x4a => sPush(stack, &sp, evm.block.blob_base_fee),
-                0x50 => _ = sPop(stack, &sp),
-                0x51 => {
-                    const o = try f.memAtG(&gas, sTop(stack, sp).*, 32);
-                    sTop(stack, sp).* = P.u256FromBytes(f.mem.items[o..][0..32]);
-                },
-                0x52 => {
-                    const off = sPop(stack, &sp);
-                    const v = sPop(stack, &sp);
-                    const o = try f.memAtG(&gas, off, 32);
-                    f.mem.items[o..][0..32].* = P.u256ToBytes(v);
-                },
-                0x53 => {
-                    const off = sPop(stack, &sp);
-                    const v = sPop(stack, &sp);
-                    const o = try f.memAtG(&gas, off, 1);
-                    f.mem.items[o] = @truncate(v);
-                },
-                0x54 => {
-                    const key = sTop(stack, sp).*;
-                    try chargeGas(&gas, if (try st.warmSlot(self, key)) 100 else 2100);
-                    sTop(stack, sp).* = st.sload(self, key);
-                },
-                0x55 => {
-                    f.sp = sp;
-                    f.gas = gas;
-                    try f.sstore();
-                    sp = f.sp;
-                    gas = f.gas;
-                },
-                0x56 => {
-                    const dest = sPop(stack, &sp);
-                    if (!f.isJumpdest(dest)) return error.InvalidJump;
-                    ip = code0 + @as(usize, @intCast(dest));
-                    continue;
-                },
-                0x57 => {
-                    const dest = sPop(stack, &sp);
-                    const cond = sPop(stack, &sp);
-                    if (cond != 0) {
+                switch (op) {
+                    0x00 => return .{ .status = .success, .gas_left = gas },
+                    0x01 => {
+                        const a = sPop(stack, &sp);
+                        sTop(stack, sp).* +%= a;
+                    },
+                    0x02 => {
+                        const a = sPop(stack, &sp);
+                        sTop(stack, sp).* *%= a;
+                    },
+                    0x03 => {
+                        const a = sPop(stack, &sp);
+                        const b = sTop(stack, sp);
+                        b.* = a -% b.*;
+                    },
+                    // Wide division goes through `bigint`: LLVM lowers >128-bit
+                    // division to a bit-serial loop (512 iterations for MULMOD).
+                    0x04 => {
+                        const a = sPop(stack, &sp);
+                        const b = sTop(stack, sp);
+                        b.* = bigint.div(a, b.*);
+                    },
+                    0x05 => {
+                        const a = sPop(stack, &sp);
+                        const b = sTop(stack, sp);
+                        b.* = bigint.sdiv(a, b.*);
+                    },
+                    0x06 => {
+                        const a = sPop(stack, &sp);
+                        const b = sTop(stack, sp);
+                        b.* = bigint.mod(a, b.*);
+                    },
+                    0x07 => {
+                        const a = sPop(stack, &sp);
+                        const b = sTop(stack, sp);
+                        b.* = bigint.smod(a, b.*);
+                    },
+                    0x08 => {
+                        const a = sPop(stack, &sp);
+                        const b = sPop(stack, &sp);
+                        const n = sTop(stack, sp);
+                        n.* = bigint.addmod(a, b, n.*);
+                    },
+                    0x09 => {
+                        const a = sPop(stack, &sp);
+                        const b = sPop(stack, &sp);
+                        const n = sTop(stack, sp);
+                        n.* = bigint.mulmod(a, b, n.*);
+                    },
+                    0x0a => {
+                        var base = sPop(stack, &sp);
+                        var e = sTop(stack, sp).*;
+                        try chargeT(traced, &gas, 50 * byteLen(e));
+                        var r: u256 = 1;
+                        while (e != 0) : (e >>= 1) {
+                            if (e & 1 == 1) r *%= base;
+                            base *%= base;
+                        }
+                        sTop(stack, sp).* = r;
+                    },
+                    0x0b => {
+                        const b = sPop(stack, &sp);
+                        const x = sTop(stack, sp);
+                        if (b < 31) {
+                            const bit: u8 = @intCast(b * 8 + 7);
+                            const mask = (@as(u256, 1) << bit) - 1;
+                            x.* = if ((x.* >> bit) & 1 == 1) x.* | ~mask else x.* & mask;
+                        }
+                    },
+                    0x10 => {
+                        const a = sPop(stack, &sp);
+                        const b = sTop(stack, sp);
+                        b.* = @intFromBool(a < b.*);
+                    },
+                    0x11 => {
+                        const a = sPop(stack, &sp);
+                        const b = sTop(stack, sp);
+                        b.* = @intFromBool(a > b.*);
+                    },
+                    0x12 => {
+                        const a: i256 = @bitCast(sPop(stack, &sp));
+                        const b = sTop(stack, sp);
+                        b.* = @intFromBool(a < @as(i256, @bitCast(b.*)));
+                    },
+                    0x13 => {
+                        const a: i256 = @bitCast(sPop(stack, &sp));
+                        const b = sTop(stack, sp);
+                        b.* = @intFromBool(a > @as(i256, @bitCast(b.*)));
+                    },
+                    0x14 => {
+                        const a = sPop(stack, &sp);
+                        const b = sTop(stack, sp);
+                        b.* = @intFromBool(a == b.*);
+                    },
+                    0x15 => sTop(stack, sp).* = @intFromBool(sTop(stack, sp).* == 0),
+                    0x16 => {
+                        const a = sPop(stack, &sp);
+                        sTop(stack, sp).* &= a;
+                    },
+                    0x17 => {
+                        const a = sPop(stack, &sp);
+                        sTop(stack, sp).* |= a;
+                    },
+                    0x18 => {
+                        const a = sPop(stack, &sp);
+                        sTop(stack, sp).* ^= a;
+                    },
+                    0x19 => sTop(stack, sp).* = ~sTop(stack, sp).*,
+                    0x1a => {
+                        const i = sPop(stack, &sp);
+                        const x = sTop(stack, sp);
+                        x.* = if (i >= 32) 0 else (x.* >> @intCast(248 - i * 8)) & 0xff;
+                    },
+                    0x1b => {
+                        const s = sPop(stack, &sp);
+                        const x = sTop(stack, sp);
+                        x.* = if (s >= 256) 0 else x.* << @intCast(s);
+                    },
+                    0x1c => {
+                        const s = sPop(stack, &sp);
+                        const x = sTop(stack, sp);
+                        x.* = if (s >= 256) 0 else x.* >> @intCast(s);
+                    },
+                    0x1d => {
+                        const s = sPop(stack, &sp);
+                        const x = sTop(stack, sp);
+                        const xi: i256 = @bitCast(x.*);
+                        x.* = if (s >= 256) (if (xi < 0) std.math.maxInt(u256) else 0) else @bitCast(xi >> @intCast(s));
+                    },
+                    0x1e => sTop(stack, sp).* = @clz(sTop(stack, sp).*),
+                    0x20 => {
+                        const off = sPop(stack, &sp);
+                        const len = sTop(stack, sp).*;
+                        const o = try f.expandG(&gas, off, len);
+                        const l: usize = @intCast(len);
+                        try chargeT(traced, &gas, 6 * words(l));
+                        sTop(stack, sp).* = P.u256FromBytes(&P.keccak(f.mem.items[o..][0..l]));
+                    },
+                    0x30 => sPush(stack, &sp, P.addressToU256(self)),
+                    0x31 => {
+                        const a = P.u256ToAddress(sTop(stack, sp).*);
+                        try chargeT(traced, &gas, try f.accessCost(a));
+                        sTop(stack, sp).* = st.balance(a);
+                    },
+                    0x32 => sPush(stack, &sp, P.addressToU256(evm.tx.origin)),
+                    0x33 => sPush(stack, &sp, P.addressToU256(msg.caller)),
+                    0x34 => sPush(stack, &sp, msg.value),
+                    0x35 => {
+                        const off = sTop(stack, sp).*;
+                        var buf: [32]u8 = @splat(0);
+                        copyPadded(&buf, msg.input, off);
+                        sTop(stack, sp).* = P.u256FromBytes(&buf);
+                    },
+                    0x36 => sPush(stack, &sp, msg.input.len),
+                    0x37, 0x39, 0x3e => {
+                        const dst = sPop(stack, &sp);
+                        const src = sPop(stack, &sp);
+                        const len = sPop(stack, &sp);
+                        if (op == 0x3e) {
+                            if (src > f.ret.len or len > f.ret.len - src) return error.ReturnDataOutOfBounds;
+                        }
+                        const d = try f.expandG(&gas, dst, len);
+                        const l: usize = @intCast(len);
+                        try chargeT(traced, &gas, 3 * words(l));
+                        const source = switch (op) {
+                            0x37 => msg.input,
+                            0x39 => code,
+                            else => f.ret,
+                        };
+                        if (l > 0) copyPadded(f.mem.items[d..][0..l], source, src);
+                    },
+                    0x38 => sPush(stack, &sp, code.len),
+                    0x3a => sPush(stack, &sp, evm.tx.gas_price),
+                    0x3b => {
+                        const a = P.u256ToAddress(sTop(stack, sp).*);
+                        try chargeT(traced, &gas, try f.accessCost(a));
+                        sTop(stack, sp).* = st.code(a).len;
+                    },
+                    0x3c => {
+                        const a = P.u256ToAddress(sPop(stack, &sp));
+                        const dst = sPop(stack, &sp);
+                        const src = sPop(stack, &sp);
+                        const len = sPop(stack, &sp);
+                        try chargeT(traced, &gas, try f.accessCost(a));
+                        const d = try f.expandG(&gas, dst, len);
+                        const l: usize = @intCast(len);
+                        try chargeT(traced, &gas, 3 * words(l));
+                        if (l > 0) copyPadded(f.mem.items[d..][0..l], st.code(a), src);
+                    },
+                    0x3d => sPush(stack, &sp, f.ret.len),
+                    0x3f => {
+                        const a = P.u256ToAddress(sTop(stack, sp).*);
+                        try chargeT(traced, &gas, try f.accessCost(a));
+                        sTop(stack, sp).* = P.u256FromBytes(&st.codeHash(a));
+                    },
+                    0x40 => {
+                        const n = sTop(stack, sp).*;
+                        const cur = evm.block.number;
+                        if (n >= cur or cur - n > 256) {
+                            sTop(stack, sp).* = 0;
+                        } else if (evm.block.block_hashes) |hs| {
+                            const base = evm.block.block_hashes_base;
+                            sTop(stack, sp).* = if (n >= base and n - base < hs.len) P.u256FromBytes(&hs[@intCast(n - base)]) else 0;
+                        } else {
+                            // State tests define BLOCKHASH(n) = keccak256(decimal(n)).
+                            var nb: [24]u8 = undefined;
+                            const s = std.fmt.bufPrint(&nb, "{d}", .{@as(u64, @intCast(n))}) catch unreachable;
+                            sTop(stack, sp).* = P.u256FromBytes(&P.keccak(s));
+                        }
+                    },
+                    0x41 => sPush(stack, &sp, P.addressToU256(evm.block.coinbase)),
+                    0x42 => sPush(stack, &sp, evm.block.timestamp),
+                    0x43 => sPush(stack, &sp, evm.block.number),
+                    0x44 => sPush(stack, &sp, P.u256FromBytes(&evm.block.prevrandao)),
+                    0x45 => sPush(stack, &sp, evm.block.gas_limit),
+                    0x46 => sPush(stack, &sp, evm.block.chain_id),
+                    0x47 => sPush(stack, &sp, st.balance(self)),
+                    0x48 => sPush(stack, &sp, evm.block.base_fee),
+                    0x49 => {
+                        const i = sTop(stack, sp).*;
+                        const hs = evm.tx.blob_hashes;
+                        sTop(stack, sp).* = if (i < hs.len) P.u256FromBytes(&hs[@intCast(i)]) else 0;
+                    },
+                    0x4a => sPush(stack, &sp, evm.block.blob_base_fee),
+                    0x50 => _ = sPop(stack, &sp),
+                    0x51 => {
+                        const o = try f.memAtG(&gas, sTop(stack, sp).*, 32);
+                        sTop(stack, sp).* = P.u256FromBytes(f.mem.items[o..][0..32]);
+                    },
+                    0x52 => {
+                        const off = sPop(stack, &sp);
+                        const v = sPop(stack, &sp);
+                        const o = try f.memAtG(&gas, off, 32);
+                        f.mem.items[o..][0..32].* = P.u256ToBytes(v);
+                    },
+                    0x53 => {
+                        const off = sPop(stack, &sp);
+                        const v = sPop(stack, &sp);
+                        const o = try f.memAtG(&gas, off, 1);
+                        f.mem.items[o] = @truncate(v);
+                    },
+                    0x54 => {
+                        const key = sTop(stack, sp).*;
+                        try chargeT(traced, &gas, if (try st.warmSlot(self, key)) 100 else 2100);
+                        sTop(stack, sp).* = st.sload(self, key);
+                    },
+                    0x55 => {
+                        f.sp = sp;
+                        f.gas = gas;
+                        try f.sstore();
+                        sp = f.sp;
+                        gas = f.gas;
+                    },
+                    0x56 => {
+                        const dest = sPop(stack, &sp);
                         if (!f.isJumpdest(dest)) return error.InvalidJump;
                         ip = code0 + @as(usize, @intCast(dest));
-                        continue;
-                    }
-                },
-                0x58 => sPush(stack, &sp, @intFromPtr(ip) - @intFromPtr(code0)),
-                0x59 => sPush(stack, &sp, f.mem.items.len),
-                0x5a => sPush(stack, &sp, gas),
-                0x5b => {},
-                0x5c => sTop(stack, sp).* = st.tload(self, sTop(stack, sp).*),
-                0x5d => {
-                    if (msg.is_static) return error.StaticViolation;
-                    const key = sPop(stack, &sp);
-                    const v = sPop(stack, &sp);
-                    try st.tstore(self, key, v);
-                },
-                0x5e => {
-                    const dst = sPop(stack, &sp);
-                    const src = sPop(stack, &sp);
-                    const len = sPop(stack, &sp);
-                    if (len != 0) {
-                        const hi = if (dst > src) dst else src;
-                        _ = try f.expandG(&gas, hi, len);
+                        continue :dispatch ip[0];
+                    },
+                    0x57 => {
+                        const dest = sPop(stack, &sp);
+                        const cond = sPop(stack, &sp);
+                        if (cond != 0) {
+                            if (!f.isJumpdest(dest)) return error.InvalidJump;
+                            ip = code0 + @as(usize, @intCast(dest));
+                            continue :dispatch ip[0];
+                        }
+                    },
+                    0x58 => sPush(stack, &sp, @intFromPtr(ip) - @intFromPtr(code0)),
+                    0x59 => sPush(stack, &sp, f.mem.items.len),
+                    0x5a => sPush(stack, &sp, gas),
+                    0x5b => {},
+                    0x5c => sTop(stack, sp).* = st.tload(self, sTop(stack, sp).*),
+                    0x5d => {
+                        if (msg.is_static) return error.StaticViolation;
+                        const key = sPop(stack, &sp);
+                        const v = sPop(stack, &sp);
+                        try st.tstore(self, key, v);
+                    },
+                    0x5e => {
+                        const dst = sPop(stack, &sp);
+                        const src = sPop(stack, &sp);
+                        const len = sPop(stack, &sp);
+                        if (len != 0) {
+                            const hi = if (dst > src) dst else src;
+                            _ = try f.expandG(&gas, hi, len);
+                            const l: usize = @intCast(len);
+                            try chargeT(traced, &gas, 3 * words(l));
+                            const d: usize = @intCast(dst);
+                            const s: usize = @intCast(src);
+                            const m = f.mem.items;
+                            if (d < s) std.mem.copyForwards(u8, m[d..][0..l], m[s..][0..l]) else std.mem.copyBackwards(u8, m[d..][0..l], m[s..][0..l]);
+                        }
+                    },
+                    0x5f => sPush(stack, &sp, 0),
+                    inline 0x60...0x7f => |o| {
+                        const n: usize = o - 0x5f;
+                        sPush(stack, &sp, std.mem.readInt(@Int(.unsigned, n * 8), ip[1..][0..n], .big));
+                        ip += n;
+                    },
+                    inline 0x80...0x8f => |o| {
+                        const n: usize = o - 0x7f;
+                        sPush(stack, &sp, stack[sp - n]);
+                    },
+                    inline 0x90...0x9f => |o| {
+                        const n: usize = o - 0x8f;
+                        // Not std.mem.swap: LLVM keeps that out of line here.
+                        const t = stack[sp - 1];
+                        stack[sp - 1] = stack[sp - 1 - n];
+                        stack[sp - 1 - n] = t;
+                    },
+                    0xa0...0xa4 => {
+                        f.sp = sp;
+                        f.gas = gas;
+                        try f.opLog(op - 0xa0);
+                        sp = f.sp;
+                        gas = f.gas;
+                    },
+                    0xf0, 0xf5 => {
+                        f.sp = sp;
+                        f.gas = gas;
+                        try f.opCreate(op == 0xf5);
+                        sp = f.sp;
+                        gas = f.gas;
+                    },
+                    0xf1 => {
+                        f.sp = sp;
+                        f.gas = gas;
+                        try f.opCall(.call);
+                        sp = f.sp;
+                        gas = f.gas;
+                    },
+                    0xf2 => {
+                        f.sp = sp;
+                        f.gas = gas;
+                        try f.opCall(.callcode);
+                        sp = f.sp;
+                        gas = f.gas;
+                    },
+                    0xf4 => {
+                        f.sp = sp;
+                        f.gas = gas;
+                        try f.opCall(.delegatecall);
+                        sp = f.sp;
+                        gas = f.gas;
+                    },
+                    0xfa => {
+                        f.sp = sp;
+                        f.gas = gas;
+                        try f.opCall(.staticcall);
+                        sp = f.sp;
+                        gas = f.gas;
+                    },
+                    0xf3, 0xfd => {
+                        const off = sPop(stack, &sp);
+                        const len = sPop(stack, &sp);
+                        const o = try f.expandG(&gas, off, len);
                         const l: usize = @intCast(len);
-                        try chargeGas(&gas, 3 * words(l));
-                        const d: usize = @intCast(dst);
-                        const s: usize = @intCast(src);
-                        const m = f.mem.items;
-                        if (d < s) std.mem.copyForwards(u8, m[d..][0..l], m[s..][0..l]) else std.mem.copyBackwards(u8, m[d..][0..l], m[s..][0..l]);
-                    }
-                },
-                0x5f => sPush(stack, &sp, 0),
-                inline 0x60...0x7f => |o| {
-                    const n: usize = o - 0x5f;
-                    sPush(stack, &sp, std.mem.readInt(@Int(.unsigned, n * 8), ip[1..][0..n], .big));
-                    ip += n;
-                },
-                inline 0x80...0x8f => |o| {
-                    const n: usize = o - 0x7f;
-                    sPush(stack, &sp, stack[sp - n]);
-                },
-                inline 0x90...0x9f => |o| {
-                    const n: usize = o - 0x8f;
-                    // Not std.mem.swap: LLVM keeps that out of line here.
-                    const t = stack[sp - 1];
-                    stack[sp - 1] = stack[sp - 1 - n];
-                    stack[sp - 1 - n] = t;
-                },
-                0xa0...0xa4 => {
-                    f.sp = sp;
-                    f.gas = gas;
-                    try f.opLog(op - 0xa0);
-                    sp = f.sp;
-                    gas = f.gas;
-                },
-                0xf0, 0xf5 => {
-                    f.sp = sp;
-                    f.gas = gas;
-                    try f.opCreate(op == 0xf5);
-                    sp = f.sp;
-                    gas = f.gas;
-                },
-                0xf1 => {
-                    f.sp = sp;
-                    f.gas = gas;
-                    try f.opCall(.call);
-                    sp = f.sp;
-                    gas = f.gas;
-                },
-                0xf2 => {
-                    f.sp = sp;
-                    f.gas = gas;
-                    try f.opCall(.callcode);
-                    sp = f.sp;
-                    gas = f.gas;
-                },
-                0xf4 => {
-                    f.sp = sp;
-                    f.gas = gas;
-                    try f.opCall(.delegatecall);
-                    sp = f.sp;
-                    gas = f.gas;
-                },
-                0xfa => {
-                    f.sp = sp;
-                    f.gas = gas;
-                    try f.opCall(.staticcall);
-                    sp = f.sp;
-                    gas = f.gas;
-                },
-                0xf3, 0xfd => {
-                    const off = sPop(stack, &sp);
-                    const len = sPop(stack, &sp);
-                    const o = try f.expandG(&gas, off, len);
-                    const l: usize = @intCast(len);
-                    return .{
-                        .status = if (op == 0xf3) .success else .revert,
-                        .gas_left = gas,
-                        .output = f.mem.items[o..][0..l],
-                    };
-                },
-                0xff => {
-                    if (msg.is_static) return error.StaticViolation;
-                    const ben = P.u256ToAddress(sPop(stack, &sp));
-                    if (!(try st.warmAddress(ben))) try chargeGas(&gas, 2600);
-                    const bal = st.balance(self);
-                    if (bal != 0 and st.isDead(ben)) try chargeGas(&gas, 25000);
-                    try st.subBalance(self, bal);
-                    try st.addBalance(ben, bal);
-                    // EIP-6780 (Cancun): only accounts created in this tx are destroyed;
-                    // before it every SELFDESTRUCT deletes the account at the end of the tx.
-                    if (fork == .shanghai or st.createdInTx(self)) {
-                        try st.markDestructed(self);
-                        // Balance sent to self is burned.
-                        if (std.mem.eql(u8, &ben, &self)) try st.subBalance(self, st.balance(self));
-                    }
-                    return .{ .status = .success, .gas_left = gas };
-                },
-                else => return error.InvalidOpcode,
-            }
-            ip += 1;
+                        return .{
+                            .status = if (op == 0xf3) .success else .revert,
+                            .gas_left = gas,
+                            .output = f.mem.items[o..][0..l],
+                        };
+                    },
+                    0xff => {
+                        if (msg.is_static) return error.StaticViolation;
+                        const ben = P.u256ToAddress(sPop(stack, &sp));
+                        if (!(try st.warmAddress(ben))) try chargeT(traced, &gas, 2600);
+                        const bal = st.balance(self);
+                        if (bal != 0 and st.isDead(ben)) try chargeT(traced, &gas, 25000);
+                        try st.subBalance(self, bal);
+                        try st.addBalance(ben, bal);
+                        // EIP-6780 (Cancun): only accounts created in this tx are destroyed;
+                        // before it every SELFDESTRUCT deletes the account at the end of the tx.
+                        if (fork == .shanghai or st.createdInTx(self)) {
+                            try st.markDestructed(self);
+                            // Balance sent to self is burned.
+                            if (std.mem.eql(u8, &ben, &self)) try st.subBalance(self, st.balance(self));
+                        }
+                        if (traced) {
+                            const t = evm.tracer.?;
+                            try t.enter(.{ .kind = .selfdestruct, .depth = msg.depth + 1, .from = self, .to = ben, .input = "", .gas = 0, .value = bal });
+                            try t.exit(.{ .depth = msg.depth + 1, .output = "", .gas_used = 0, .err = null });
+                        }
+                        return .{ .status = .success, .gas_left = gas };
+                    },
+                    else => return error.InvalidOpcode,
+                }
+                ip += 1;
+                continue :dispatch ip[0];
+            },
         }
     }
 
@@ -1093,6 +1415,10 @@ const Frame = struct {
         const l: usize = @intCast(len);
         try f.useGas(375 * @as(u64, ntopics) + 8 * @as(u64, l));
         try f.evm.state.addLog(f.msg.target, topics[0..ntopics], f.mem.items[o..][0..l]);
+        if (f.evm.tracer) |t| if (t.vt.log) |h| {
+            const logs = f.evm.state.logs.items;
+            try h(t.ctx, &logs[logs.len - 1], logs.len - 1);
+        };
     }
 
     fn sstore(f: *Frame) RunError!void {
@@ -1146,7 +1472,16 @@ const Frame = struct {
         f.ret = "";
 
         const child_gas = f.gas - f.gas / 64;
+        if (evm.tracer != null) f.trace_cost = f.trace_gas - f.gas;
         if (f.msg.depth + 1 > max_depth or st.balance(f.msg.target) < value or st.nonce(f.msg.target) == std.math.maxInt(u64)) {
+            if (evm.tracer) |t| { // geth enters the frame before these checks
+                const self = f.msg.target;
+                const err: TraceError = if (f.msg.depth + 1 > max_depth) .depth else if (st.balance(self) < value) .insufficient_balance else .nonce_overflow;
+                const initcode = f.mem.items[o..][0..l];
+                const addr = if (salt) |s| create2Address(self, s, initcode) else createAddress(self, st.nonce(self));
+                try t.enter(.{ .kind = if (salt != null) .create2 else .create, .depth = f.msg.depth + 1, .from = self, .to = addr, .input = initcode, .gas = child_gas, .value = value });
+                try t.exit(.{ .depth = f.msg.depth + 1, .output = "", .gas_used = 0, .err = err });
+            }
             f.push(0);
             return;
         }
@@ -1201,7 +1536,22 @@ const Frame = struct {
         if (value != 0) child_gas += 2300;
 
         f.ret = "";
+        if (evm.tracer != null) {
+            f.trace_cost = f.trace_gas - f.gas;
+            evm.trace_to = addr;
+        }
         if (f.msg.depth + 1 > max_depth or (value != 0 and st.balance(self) < value)) {
+            if (evm.tracer) |t| { // geth enters the frame before these checks
+                const fk: FrameType = switch (kind) {
+                    .call => .call,
+                    .callcode => .callcode,
+                    .delegatecall => .delegatecall,
+                    .staticcall => .staticcall,
+                };
+                const inp = f.mem.items[i..][0..@as(usize, @intCast(in_len))];
+                try t.enter(.{ .kind = fk, .depth = f.msg.depth + 1, .from = self, .to = addr, .input = inp, .gas = child_gas, .value = if (kind == .delegatecall) f.msg.value else value, .has_value = kind != .staticcall });
+                try t.exit(.{ .depth = f.msg.depth + 1, .output = "", .gas_used = 0, .err = if (f.msg.depth + 1 > max_depth) .depth else .insufficient_balance });
+            }
             f.gas += child_gas;
             f.push(0);
             return;

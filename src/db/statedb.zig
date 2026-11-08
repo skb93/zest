@@ -225,7 +225,11 @@ pub const Options = struct {
     lmdb: lmdb.Env.Options = .{},
 };
 
-pub const format_version: u32 = 3;
+/// 1: state; 2: + changesets (`undo`); 3: + chain tables; 4: compact
+/// receipts (no blooms) + history expiry (`chaindb.zig`). Every step is
+/// readable by the next one's code (v3 receipt values stay readable), so
+/// older stores are upgraded in place by rewriting the version.
+pub const format_version: u32 = 4;
 
 /// Present while an overlapped-sync store may be ahead of the disk.
 pub const unsynced_marker = "zest-unsynced";
@@ -304,6 +308,12 @@ pub const Db = struct {
     workers: []Worker,
     /// Time spent in `apply`, summed over calls (ns).
     timing: Timing = .{},
+    /// The last `apply`: its account keys (sorted) and each live account's resulting
+    /// storage root (what `writeAccounts` stored), so the caller can refresh cached
+    /// storage roots after the commit without reading the accounts back. In the
+    /// workers[0] arena: valid until the next `apply`.
+    applied_keys: []const Hash = &.{},
+    applied_roots: []const Hash = &.{},
     /// Changeset of the open transaction.
     pending: Pending,
     /// Off while `unwind` applies a changeset (nothing to record).
@@ -405,7 +415,8 @@ pub const Db = struct {
         const old: ?u32 = if (try t.get(db.meta, "version")) |v| (if (v.len == 4) std.mem.readInt(u32, v[0..4], .big) else return error.UnsupportedFormat) else null;
         if (old != null and old.? > format_version) return error.UnsupportedFormat;
         if (old == null or old.? < format_version) {
-            // New store, or version 1 / 2 (additive changes: upgrade in place).
+            // New store, or version 1..3 (additive changes / both receipt
+            // formats read: upgrade in place).
             var v: [4]u8 = undefined;
             std.mem.writeInt(u32, &v, format_version, .big);
             try t.put(db.meta, "version", &v, 0);
@@ -616,6 +627,81 @@ pub const Db = struct {
         return (try db.tx()).get(db.code, code_hash);
     }
 
+    // ------------------------------------------------------------------
+    // Merkle proofs (EIP-1186) from the flat state + branch records
+    // ------------------------------------------------------------------
+
+    /// Proof of account `key` (= keccak(address)) in the account trie of the
+    /// open transaction's state (the last commit when clean): the RLP of every
+    /// node on the path, root first, hashed nodes only plus the root (geth
+    /// `Trie.Prove`); an absent key gets the exclusion proof. See `proveIn`.
+    pub fn proveAccount(db: *Db, ar: Allocator, key: *const Hash, out: *std.ArrayList([]const u8)) !void {
+        const cur = try db.getAccount(key);
+        const ch = [1]AccountChange{.{ .key = key.*, .account = cur }};
+        const sroots = [1]?Hash{null};
+        const changed = [1]Hash{key.*};
+        const job: Job = .{ .sp = .accounts, .changed = &changed, .accounts = &ch, .sroots = &sroots };
+        try db.proveIn(ar, &job, key, out);
+    }
+
+    /// Proof of slot `skey` (= keccak(slot)) in the storage trie of account `akey`.
+    pub fn proveStorage(db: *Db, ar: Allocator, akey: *const Hash, skey: *const Hash, out: *std.ArrayList([]const u8)) !void {
+        const v = try db.getStorage(akey, skey);
+        const sl = [1]SlotChange{.{ .key = skey.*, .value = v }};
+        const changed = [1]Hash{skey.*};
+        const job: Job = .{ .sp = .{ .storage = akey }, .changed = &changed, .slots = &sl };
+        try db.proveIn(ar, &job, skey, out);
+    }
+
+    /// The nodes on `key`'s path are rebuilt, not stored (no leaves or
+    /// extension nodes are on disk; records may stop above the key when
+    /// `record_min` > 1). The root walk is run with `key` as the only "changed"
+    /// key, overlaid with its *current* value: it then descends exactly the
+    /// records on the key's path, emits every subtree off the path as one
+    /// opaque item (its recorded ref) and the small subtree around the key as
+    /// leaves from the flat state. Every node on the path is then built from
+    /// that item stream by `bld.Builder.node` at the node's depth (its
+    /// encoding is the builder's level-0 buffer); the walk never places the
+    /// key's path inside an opaque item, so each such node is fully known.
+    fn proveIn(db: *Db, ar: Allocator, job: *const Job, key: *const Hash, out: *std.ArrayList([]const u8)) !void {
+        var w: Walk = .{ .db = db, .t = try db.tx(), .ar = ar, .job = job };
+        defer w.deinit();
+        try w.emitAll();
+        var b = bld.Builder.init(ar);
+        b.min_built = std.math.maxInt(u64);
+        defer b.deinit();
+        const kn = bld.nibbles(key);
+        var items: []const bld.Item = w.items.items;
+        var depth: usize = 0;
+        var first = true;
+        while (items.len > 0) {
+            if (items.len == 1 and items[0].ref != null and items[0].path.len == depth) return error.OpaqueOnProofPath;
+            const r = try b.node(items, depth, 0);
+            if (first or r.ref.is_hash) try out.append(ar, try ar.dupe(u8, b.scratch.items[0].items));
+            first = false;
+            const p0 = items[0].path[depth..];
+            if (items.len == 1) {
+                // A leaf ends the path; an extension above an opaque branch
+                // (which cannot be on the key's path) ends an exclusion proof.
+                if (items[0].ref != null and std.mem.startsWith(u8, kn[depth..], p0)) return error.OpaqueOnProofPath;
+                return;
+            }
+            const lcp = std.mem.indexOfDiff(u8, p0, items[items.len - 1].path[depth..]) orelse return error.Corrupt;
+            if (lcp > 0) { // extension: the key must follow it
+                if (!std.mem.eql(u8, kn[depth..][0..lcp], p0[0..lcp])) return;
+                depth += lcp;
+                continue;
+            }
+            const nib = kn[depth];
+            var lo: usize = 0;
+            while (lo < items.len and items[lo].path[depth] < nib) lo += 1;
+            var hi = lo;
+            while (hi < items.len and items[hi].path[depth] == nib) hi += 1;
+            items = items[lo..hi];
+            depth += 1;
+        }
+    }
+
     pub fn getHead(db: *Db) !?Head {
         const v = try (try db.tx()).get(db.meta, "head") orelse return null;
         if (v.len != 72) return error.Corrupt;
@@ -804,6 +890,9 @@ pub const Db = struct {
         // Storage roots: computed (a job), emptied (wiped), or kept (null).
         const sroots = try ar.alloc(?Hash, changes.len);
         const akeys = try ar.alloc(Hash, changes.len);
+        const out_roots = try ar.alloc(Hash, changes.len);
+        db.applied_keys = &.{};
+        db.applied_roots = &.{};
         var nkeys: usize = changes.len;
         var nstor: usize = 0;
         for (changes, sroots, akeys) |ch, *r, *k| {
@@ -858,12 +947,13 @@ pub const Db = struct {
                 changes: []const AccountChange,
                 sroots: []const ?Hash,
                 sjobs: []const Job,
+                out_roots: []Hash,
                 fn run(m: @This()) !void {
-                    try m.db.writeAccounts(m.t, m.changes, m.sroots);
+                    try m.db.writeAccounts(m.t, m.changes, m.sroots, m.out_roots);
                     for (m.sjobs) |*j| try m.db.writeRecords(m.t, j);
                 }
             };
-            db.timing.accounts += try db.runPhase(atasks, nthreads, wt, true, Rest{ .db = db, .t = wt, .changes = changes, .sroots = sroots, .sjobs = sjobs }, &db.timing.account_writes);
+            db.timing.accounts += try db.runPhase(atasks, nthreads, wt, true, Rest{ .db = db, .t = wt, .changes = changes, .sroots = sroots, .sjobs = sjobs, .out_roots = out_roots }, &db.timing.account_writes);
             try db.finishJob(&ajob);
             try db.writeRecords(wt, &ajob);
         } else {
@@ -878,11 +968,13 @@ pub const Db = struct {
             db.timing.accounts += try db.runPhase(atasks, 1, wt, false, None{}, null);
             try db.finishJob(&ajob);
             try db.writeFlat(wt, changes);
-            try db.writeAccounts(wt, changes, sroots);
+            try db.writeAccounts(wt, changes, sroots, out_roots);
             for (sjobs) |*j| try db.writeRecords(wt, j);
             try db.writeRecords(wt, &ajob);
         }
         if (db.recording) db.pending.root = ajob.root;
+        db.applied_keys = akeys;
+        db.applied_roots = out_roots;
         return ajob.root;
     }
 
@@ -939,11 +1031,13 @@ pub const Db = struct {
 
     /// Account records; an unchanged storage root is read from the base.
     /// Runs before any account record of this call is written.
-    fn writeAccounts(db: *Db, t: lmdb.Txn, changes: []const AccountChange, sroots: []const ?Hash) !void {
+    fn writeAccounts(db: *Db, t: lmdb.Txn, changes: []const AccountChange, sroots: []const ?Hash, out_roots: []Hash) !void {
         var buf: [max_account_len]u8 = undefined;
-        for (changes, sroots) |ch, r| {
+        for (changes, sroots, out_roots) |ch, r, *o| {
+            o.* = trie.empty_root;
             var a = ch.account orelse continue;
             a.storage_root = r orelse if (try t.get(db.acct, &ch.key)) |v| (try decodeAccount(v)).storage_root else trie.empty_root;
+            o.* = a.storage_root;
             try t.put(db.acct, &ch.key, encodeAccount(&buf, a), 0);
         }
     }
@@ -1050,6 +1144,62 @@ pub const Db = struct {
         @memcpy(out[0..pre.len], pre);
         @memcpy(out[pre.len..], path);
         return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Snap sync support (`snapshot.zig`; additive, agent 30, 2026-11-08)
+    // ------------------------------------------------------------------
+
+    /// Key of the branch record at nibble `path` of the account trie
+    /// (`storage` null) or of `storage`'s storage trie.
+    pub fn snapRecordKey(ar: Allocator, storage: ?*const Hash, path: []const u8) ![]u8 {
+        return nodeKey(ar, if (storage) |k| .{ .storage = k } else .accounts, path);
+    }
+
+    /// The record value a freshly built branch gets (`builder.Built`).
+    pub fn snapRecordValue(db: *const Db, out: *std.ArrayList(u8), ar: Allocator, b: bld.Built) !void {
+        try encodeRecord(out, ar, b, db.opts.ref_min);
+    }
+
+    /// Reference (and leaf count) of the node that sits in the slot at nibble
+    /// path `path` of the local trie, from the flat state and the branch
+    /// records (as committed in the open transaction); null if no key has
+    /// that prefix. For `path` = "" this is the root node's reference.
+    pub fn snapSlotRef(db: *Db, gpa: Allocator, storage: ?*const Hash, path: []const u8) !?struct { ref: NodeRef, count: u64 } {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
+        const t = try db.tx();
+        const sp: Space = if (storage) |k| .{ .storage = k } else .accounts;
+        const job: Job = .{ .sp = sp, .changed = &.{} };
+        var w: Walk = .{ .db = db, .t = t, .ar = ar, .job = &job };
+        defer w.deinit();
+        const pre = try nodeKey(ar, sp, path);
+        const base_len = pre.len - path.len;
+        const c = try t.cursor(db.nodesDbi(sp));
+        const kv = try c.get(.set_range, pre, null);
+        var top: ?struct { path: []const u8, rec: Record } = null;
+        if (kv) |x| if (std.mem.startsWith(u8, x.key, pre)) {
+            top = .{ .path = try ar.dupe(u8, x.key[base_len..]), .rec = try decodeRecord(ar, try ar.dupe(u8, x.val)) };
+        };
+        c.close();
+        if (top) |tp| try w.emitAround(path, tp.path, tp.rec) else try w.scan(path, path, null);
+        if (w.items.items.len == 0) return null;
+        var b = bld.Builder.init(ar);
+        defer b.deinit();
+        const r = try b.node(w.items.items, path.len, 0);
+        return .{ .ref = r.ref, .count = r.count };
+    }
+
+    /// Commit the open transaction as a new base whose state was written
+    /// directly (snap sync: flat tables + records built by `snapshot.zig`,
+    /// root already checked): head = (number, hash, root), changesets dropped.
+    pub fn snapCommitBase(db: *Db, number: u64, hash: Hash, root: Hash) !void {
+        if (db.pending.active) return error.UncommittedBlock;
+        const t = try db.writeTxn();
+        try t.drop(db.undo);
+        try db.writeHead(t, .{ .number = number, .hash = hash, .state_root = root });
+        try db.commitTxn();
     }
 
     // ------------------------------------------------------------------
@@ -2137,7 +2287,7 @@ test "changesets: pruned beyond the history depth; commitBase drops them" {
     db.abort();
 }
 
-test "statedb: format version (v1 upgraded in place, unknown versions refused)" {
+test "statedb: format version (v1..v3 upgraded in place, unknown versions refused)" {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2161,6 +2311,18 @@ test "statedb: format version (v1 upgraded in place, unknown versions refused)" 
         try testing.expectEqual(format_version, std.mem.readInt(u32, (try t.get(db.meta, "version")).?[0..4], .big));
         var v: [4]u8 = undefined;
         std.mem.writeInt(u32, &v, 2, .big);
+        try t.put(db.meta, "version", &v, 0);
+        db.dirty = true;
+        try db.commit();
+    }
+    {
+        // Version 3 (receipts with blooms): upgraded in place.
+        var db = try Db.open(gpa, path, opts);
+        defer db.close();
+        const t = try db.tx();
+        try testing.expectEqual(format_version, std.mem.readInt(u32, (try t.get(db.meta, "version")).?[0..4], .big));
+        var v: [4]u8 = undefined;
+        std.mem.writeInt(u32, &v, 3, .big);
         try t.put(db.meta, "version", &v, 0);
         db.dirty = true;
         try db.commit();
@@ -2230,7 +2392,28 @@ test "overlapped sync: killed at random points, the store reopens at a committed
             }
         }
         try testing.expect(pid > 0);
-        const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast((5 + trial * 23) * std.time.ns_per_ms) };
+        // Kill point: progress-based, so host load cannot change what is
+        // tested. Trial 0 kills after a short delay alone (anywhere from
+        // opening the store to the first commits, possibly before any);
+        // trial t ≥ 1 first waits until the child's commit of block 50·t
+        // returned, then kills after a 1–4 ms jitter (inside or between the
+        // following commits): a committed store is guaranteed to exist.
+        if (trial > 0) {
+            const target: i64 = @intCast(50 * trial);
+            var waited: usize = 0;
+            while (shared[1].load(.seq_cst) < target) : (waited += 1) {
+                var st: c_int = 0;
+                if (std.c.waitpid(pid, &st, std.c.W.NOHANG) == pid) return error.ChildExited;
+                if (waited > 300_000) { // 60 s: the child is stuck
+                    _ = std.c.kill(pid, .KILL);
+                    _ = std.c.waitpid(pid, &st, 0);
+                    return error.ChildStuck;
+                }
+                const poll: std.c.timespec = .{ .sec = 0, .nsec = 200 * std.time.ns_per_us };
+                _ = std.c.nanosleep(&poll, null);
+            }
+        }
+        const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast((if (trial == 0) 5 else 1 + trial % 4) * std.time.ns_per_ms) };
         _ = std.c.nanosleep(&ts, null);
         _ = std.c.kill(pid, .KILL);
         var status: c_int = 0;
@@ -2247,6 +2430,7 @@ test "overlapped sync: killed at random points, the store reopens at a committed
         const done = shared[1].load(.seq_cst);
         const head = try db.getHead();
         const got: i64 = if (head) |x| @intCast(x.number) else -1;
+        if (trial > 0) try testing.expect(done >= @as(i64, @intCast(50 * trial)));
         if (committing == done) {
             try testing.expectEqual(@max(done - 1, -1), got);
         } else {
@@ -2269,7 +2453,8 @@ test "overlapped sync: killed at random points, the store reopens at a committed
             db.abort();
         }
     }
-    try testing.expect(recovered >= 4);
+    // Trials 1..7 killed after ≥ 50 committed blocks: all reopen at one.
+    try testing.expect(recovered >= 7);
 }
 
 /// Key whose first byte is `b0` (so its first nibble is b0 >> 4).
