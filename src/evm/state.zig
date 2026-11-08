@@ -893,10 +893,40 @@ pub const State = struct {
         return db.apply(changes.items);
     }
 
-    /// Accept the block: forget its undo information (disk mode: commit).
+    /// Accept the block: forget its undo information (disk mode: commit, the
+    /// store numbers the block itself — head + 1, zero hash; use
+    /// `finalizeBlockAs` when the block is known, so its changeset is keyed
+    /// by the real block).
     pub fn finalizeBlock(s: *State) !void {
+        return s.finalizeWith(.next);
+    }
+
+    /// `finalizeBlock` for block `number` (`hash`). Disk mode:
+    /// `statedb.Db.commitBlock` (`number` must follow the store head).
+    pub fn finalizeBlockAs(s: *State, number: u64, hash: Hash) !void {
+        return s.finalizeWith(.{ .block = .{ .number = number, .hash = hash } });
+    }
+
+    /// `finalizeBlock` for a base state (genesis, an imported state) that is
+    /// block `number` (`hash`). Disk mode: `statedb.Db.commitBase` (no
+    /// changeset; nothing below it can be unwound to).
+    pub fn finalizeBase(s: *State, number: u64, hash: Hash) !void {
+        return s.finalizeWith(.{ .base = .{ .number = number, .hash = hash } });
+    }
+
+    const Commit = union(enum) {
+        next,
+        block: struct { number: u64, hash: Hash },
+        base: struct { number: u64, hash: Hash },
+    };
+
+    fn finalizeWith(s: *State, how: Commit) !void {
         if (s.backend) |db| {
-            try db.commit();
+            switch (how) {
+                .next => try db.commit(),
+                .block => |b| try db.commitBlock(b.number, b.hash),
+                .base => |b| try db.commitBase(b.number, b.hash),
+            }
             if (s.accounts.count() >= s.cache_limit) {
                 s.dropCache();
             } else {

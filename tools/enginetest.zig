@@ -1,7 +1,8 @@
 //! zest-enginetest: run EEST BlockchainTestEngine fixtures
 //! (`blockchain_tests_engine`): the chain is fed as `engine_newPayloadVN` calls.
 //!
-//!   zest-enginetest [--fork Prague|Osaka] [--verbose] [--verify-root] [--negative] <dir-or-file>...
+//!   zest-enginetest [--fork Prague|Osaka] [--verbose] [--verify-root] [--negative]
+//!                   [--db <scratch-dir> [--cold] [--record-min N]] <dir-or-file>...
 //!
 //! For each test: load the pre-state, rebuild the genesis header from its JSON
 //! (its RLP hash must equal the fixture's `hash`), then process every payload
@@ -21,6 +22,14 @@
 //! dropped, one spurious one appended, and the first two swapped when they
 //! differ); each must come back INVALID without touching the state. The
 //! v5.4.0 fixtures contain no versioned-hash mismatch of their own.
+//!
+//! `--db` runs every case against a fresh on-disk state database (LMDB) under
+//! <scratch-dir> (deleted afterwards), as in zest-blocktest: the pre-state is
+//! committed as the store's base (genesis number + hash), every VALID payload
+//! as its own block (`State.finalizeBlockAs`), and a payload on a side chain
+//! reorgs the store through its changesets (`chain.tree`). `--cold` drops the
+//! state cache after every block (all reads hit the database); `--record-min`
+//! sets the branch-record threshold.
 //!
 //! Networks and transitions follow zest-blocktest (`fixture.zig`): forks zest
 //! does not implement (Paris … Cancun, and transitions out of them) are counted
@@ -46,6 +55,10 @@ const Ctx = struct {
     verbose: bool,
     verify_root: bool = false,
     negative: bool = false,
+    db_dir: ?[]const u8 = null,
+    cold: bool = false,
+    record_min: u64 = 64,
+    case_seq: std.atomic.Value(usize) = .init(0),
     /// Payload outcomes over all executed cases: VALID, INVALID, JSON-RPC error, negative copies.
     n_valid: std.atomic.Value(usize) = .init(0),
     n_invalid: std.atomic.Value(usize) = .init(0),
@@ -62,6 +75,9 @@ pub fn main(init: std.process.Init) !void {
     var verbose = false;
     var verify_root = false;
     var negative = false;
+    var db_dir: ?[]const u8 = null;
+    var cold = false;
+    var record_min: u64 = 64;
     var files: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -74,6 +90,14 @@ pub fn main(init: std.process.Init) !void {
             verify_root = true;
         } else if (std.mem.eql(u8, args[i], "--negative")) {
             negative = true;
+        } else if (std.mem.eql(u8, args[i], "--db")) {
+            i += 1;
+            db_dir = args[i];
+        } else if (std.mem.eql(u8, args[i], "--cold")) {
+            cold = true;
+        } else if (std.mem.eql(u8, args[i], "--record-min")) {
+            i += 1;
+            record_min = try std.fmt.parseInt(u64, args[i], 10);
         } else try fx.collect(init.io, arena, args[i], &files);
     }
     fx.sortPaths(files.items);
@@ -81,7 +105,7 @@ pub fn main(init: std.process.Init) !void {
 
     const per_file = try arena.alloc(Stats, files.items.len);
     @memset(per_file, .{});
-    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .negative = negative, .per_file = per_file };
+    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .negative = negative, .db_dir = db_dir, .cold = cold, .record_min = record_min, .per_file = per_file };
     const n = @min(std.Thread.getCpuCount() catch 4, 32);
     const threads = try arena.alloc(std.Thread, n);
     for (threads) |*t| t.* = try std.Thread.spawn(.{ .stack_size = 256 << 20 }, worker, .{&ctx});
@@ -201,13 +225,33 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
 
     var st = State.init(gpa);
     defer st.deinit();
+    var db: zest.db.statedb.Db = undefined;
+    var db_path: ?[:0]const u8 = null;
+    if (ctx.db_dir) |base| {
+        const path = try std.fmt.allocPrintSentinel(ar, "{s}/ecase-{d}", .{ base, ctx.case_seq.fetchAdd(1, .monotonic) }, 0);
+        try std.Io.Dir.cwd().createDirPath(ctx.io, path);
+        db = try .open(gpa, path, .{ .record_min = ctx.record_min, .ref_min = @min(2, ctx.record_min), .lmdb = .{ .no_sync = true, .map_size = 1 << 32 } });
+        db_path = path;
+        st.attach(&db);
+        if (ctx.cold) st.cache_limit = 0;
+        try st.enableTracking();
+    }
+    defer if (db_path) |path| {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(ctx.io, path) catch {};
+    };
     try fx.loadAlloc(gpa, ar, &st, t.get("pre").?.object);
 
     const genesis = fx.genesisHeader(ar, t.get("genesisBlockHeader").?.object) catch |e|
         return try std.fmt.allocPrint(ar, "genesis header: {t}", .{e});
+    if (db_path != null) {
+        // The pre-state is the store's base: genesis number and hash, no changeset.
+        _ = try st.commitRoot();
+        try st.finalizeBase(genesis.number, genesis.hash);
+    }
     if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &genesis.state_root)) return "genesis state root mismatch";
 
-    try st.enableTracking();
+    if (db_path == null) try st.enableTracking();
     // Every VALID payload by hash: a payload may extend any of them (side chains).
     var tree = try zest.chain.tree.Tree.init(gpa, spec, &st, genesis, 32);
     defer tree.deinit();
@@ -251,7 +295,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
                     return try std.fmt.allocPrint(ar, "payload {d}: VALID, expected INVALID ({s})", .{ pi, p.get("validationError").?.string });
                 if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
                     return try std.fmt.allocPrint(ar, "payload {d}: incremental root != from-scratch root", .{pi});
-                try st.finalizeBlock();
+                try st.finalizeBlockAs(r.block.?.header.number, r.block.?.header.hash);
                 _ = ctx.n_valid.fetchAdd(1, .monotonic);
                 const blk_ = try ar.create(blk.Block);
                 blk_.* = r.block.?;
