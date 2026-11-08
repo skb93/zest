@@ -94,6 +94,8 @@ pub const Stats = struct {
     /// Times `room()` answered 0 (the downloader held back).
     full: u64 = 0,
     chunks_freed: u64 = 0,
+    /// `rewind`s (reorgs below the executed head while following).
+    rewinds: u64 = 0,
 };
 
 const Item = struct { number: u64, hash: Hash, raw: []u8 };
@@ -175,6 +177,36 @@ pub const Pipeline = struct {
         self.unlock();
         if (self.thread) |t| t.join();
         self.thread = null;
+    }
+
+    /// Following the head: the network replaced the blocks above `to` (a block of the tree,
+    /// an ancestor of the head). Stop the executor (queued blocks dropped), move the state and
+    /// the head back to `to` (`Tree.checkout`: changeset unwind; `setHead`: canonical index;
+    /// the replaced blocks stay stored as side blocks until a finalization prunes them),
+    /// restart; `put` continues at `to + 1`. Call on the thread that drives the store.
+    pub fn rewind(self: *Pipeline, to: Hash) !void {
+        self.stop();
+        if (self.failure() != null) return error.PipelineFailed;
+        const t = self.tree;
+        const h = (t.header(to) orelse return error.UnknownBlock).*;
+        if (self.db.txn != null) {
+            if (self.db.dirty) try t.st.rollbackBlock() else self.db.abort();
+        }
+        try t.checkout(to);
+        try t.setHead(to);
+        self.lock();
+        for (self.queue.items[self.qhead..]) |it| self.gpa.free(it.raw);
+        self.queue.clearRetainingCapacity();
+        self.qhead = 0;
+        self.qbytes = 0;
+        self.put_next = h.number + 1;
+        self.put_hash = to;
+        self.exec = .{ .earliest = self.exec.earliest, .number = h.number, .hash = to, .time = h.timestamp };
+        self.stopping = false;
+        self.closing = false;
+        self.stats.rewinds += 1;
+        self.unlock();
+        try self.start();
     }
 
     /// Execute everything queued, then stop. Returns the failure, if any.

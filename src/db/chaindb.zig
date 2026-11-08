@@ -39,6 +39,11 @@
 //!           "prune_floor"             → number (8 B BE): every stored block at or
 //!                                       below it is canonical (`prune` resumes
 //!                                       above it); absent = the base's number
+//!           "chain_anchor"            → number (8 B BE) of the lowest anchor header
+//!                                       (`putAnchoredBase`: a snap-synced base with
+//!                                       the headers right below it in `hdr` + `canon`
+//!                                       only, for BLOCKHASH and header serving);
+//!                                       absent = no anchors
 //!
 //! History expiry (EIP-4444 style, `Options.history`): the bodies, receipts
 //! and tx-index entries of canonical blocks in (base, tail) are deleted;
@@ -382,6 +387,13 @@ pub const Reader = struct {
         return .{ .earliest = if (tail > b.number + 1) tail else b.number, .latest = (try r.canonicalTop()) orelse b.number };
     }
 
+    /// Lowest anchor header below the base (`putAnchoredBase`), or null.
+    pub fn anchor(r: Reader) !?u64 {
+        const v = try r.t.get(r.meta, "chain_anchor") orelse return null;
+        if (v.len != 8) return error.Corrupt;
+        return std.mem.readInt(u64, v[0..8], .big);
+    }
+
     pub fn canonicalHash(r: Reader, number: u64) !?Hash {
         const v = try r.t.get(r.d.canon, &numKey(number)) orelse return null;
         if (v.len != 32) return error.Corrupt;
@@ -566,7 +578,64 @@ pub fn putBase(db: *Db, ar: Allocator, h: *const blk.Header) !void {
     try t.put(db.meta, "chain_base", &b, 0);
     _ = try t.del(db.meta, "history_tail", null); // nothing expired above a new base
     _ = try t.del(db.meta, "prune_floor", null);
+    _ = try t.del(db.meta, "chain_anchor", null);
     try putForkChoice(db, .{ .head = h.hash });
+}
+
+/// The base block's own body and receipts (`putAnchoredBase`): consensus
+/// receipt encodings, already checked against the header by the caller.
+pub const BaseBlock = struct { block: *const blk.Block, raw_len: u64, receipts: []const []const u8 };
+
+/// Snap-sync hand-off: the base is a recent block (the snap pivot) whose
+/// state was downloaded, not executed. `putBase`, plus:
+///  * `anchors`: the headers right below the base (oldest first, numbers
+///    contiguous, each the parent of the next, the last one the base's
+///    parent; checked here), in `hdr` and `canon` only — they are not stored
+///    blocks (`blocks`): no state, no body — so BLOCKHASH (`Tree.ancestry`
+///    reads the canonical index below the tree's root: ≤ 256 hashes) and
+///    header serving reach below the base; meta "chain_anchor" = the lowest;
+///  * `full`: the base's body and receipts, so the base block itself is
+///    served (eth/69 earliestBlock = the base) and its txs are indexed.
+/// In the open write transaction (commit it with the state's base commit).
+pub fn putAnchoredBase(db: *Db, ar: Allocator, base: *const blk.Header, anchors: []const blk.Header, full: ?BaseBlock) !void {
+    if (anchors.len > base.number) return error.BadAnchors;
+    var want = base.parent_hash;
+    var i = anchors.len;
+    while (i > 0) {
+        i -= 1;
+        const a = &anchors[i];
+        if (a.number != base.number - (anchors.len - i) or !std.mem.eql(u8, &a.hash, &want)) return error.BadAnchors;
+        want = a.parent_hash;
+    }
+    if (full) |f| {
+        if (!std.mem.eql(u8, &f.block.header.hash, &base.hash)) return error.BadAnchors;
+        if (f.receipts.len != f.block.txs.len) return error.ReceiptCount;
+    }
+    try putBase(db, ar, base);
+    const t = try db.writeTxn();
+    const d = db.chain;
+    for (anchors) |*a| {
+        _ = try putHeader(t, d, ar, a);
+        try t.put(d.canon, &numKey(a.number), &a.hash, 0);
+    }
+    if (anchors.len > 0) try t.put(db.meta, "chain_anchor", &numKey(anchors[0].number), 0);
+    const f = full orelse return;
+    const body = try encodeBody(ar, f.block);
+    const hdr = try blk.encodeHeader(ar, base);
+    const payload = hdr.len + (try rlp.decode(body)).payload.len;
+    var lh: [9]u8 = undefined;
+    if (rlp.writeHeader(&lh, 0xc0, payload) + payload != f.raw_len) return error.BlockLengthMismatch;
+    try t.put(d.body, &base.hash, body, 0);
+    try t.put(d.rcpt, &base.hash, try encodeReceiptsCompact(ar, f.receipts), 0);
+    var v: [8]u8 = undefined;
+    std.mem.writeInt(u64, &v, f.raw_len, .big);
+    try t.put(d.blocks, &blockKey(base.number, &base.hash), &v, 0);
+    for (try bodyTxHashes(ar, body), 0..) |th, j| {
+        var x: [36]u8 = undefined;
+        x[0..32].* = base.hash;
+        std.mem.writeInt(u32, x[32..36], @intCast(j), .big);
+        try t.put(d.txidx, &th, &x, 0);
+    }
 }
 
 pub fn putForkChoice(db: *Db, fc: ForkChoice) !void {
@@ -825,7 +894,7 @@ pub fn expire(db: *Db, ar: Allocator, opts: Options, max_blocks: u64, max_txs: u
 // Consistency check (tests, crash test)
 // ---------------------------------------------------------------------------
 
-pub const Verified = struct { canonical: u64, txs: u64, stored: u64, state_head: BlockRef, expired: u64 = 0 };
+pub const Verified = struct { canonical: u64, txs: u64, stored: u64, state_head: BlockRef, expired: u64 = 0, anchors: u64 = 0 };
 
 /// Check the invariants in the header comment; returns what was checked.
 pub fn verify(db: *Db, ar: Allocator, opts: Options) !Verified {
@@ -846,6 +915,23 @@ pub fn verify(db: *Db, ar: Allocator, opts: Options) !Verified {
         const fh = try r.header(ar, &fc.finalized) orelse return error.ForkChoiceNotStored;
         if (tail > fh.number) return error.TailAboveFinalized;
     }
+    // Anchors (snap hand-off): canonical headers below the base, hash-linked to it.
+    const lo = (try r.anchor()) orelse base.number;
+    if (lo > base.number) return error.Corrupt;
+    {
+        var bh = try r.header(ar, &base.hash) orelse return error.HeaderMissing;
+        while (bh.number > lo) {
+            const c = try r.canonicalHash(bh.number - 1) orelse return error.CanonicalHole;
+            if (!std.mem.eql(u8, &c, &bh.parent_hash)) return error.AnchorMismatch;
+            const ah = try r.header(ar, &c) orelse return error.HeaderMissing;
+            if (ah.number != bh.number - 1) return error.AnchorMismatch;
+            bh = ah;
+        }
+    }
+    const anchors = base.number - lo;
+    // A snap-synced base may carry its own body + receipts (`putAnchoredBase`).
+    const base_full = (try r.bodyRaw(&base.hash)) != null;
+    if (base_full and try r.t.get(r.d.rcpt, &base.hash) == null) return error.ReceiptsMissing;
     // Canonical: exactly the fork-choice head's branch, base..head.
     const hh = try r.header(ar, &fc.head) orelse return error.HeadNotStored;
     var txs: u64 = 0;
@@ -858,7 +944,7 @@ pub fn verify(db: *Db, ar: Allocator, opts: Options) !Verified {
             expired += 1;
             if (try r.bodyRaw(&cur.hash) != null) return error.ExpiredBodyKept;
             if (try r.t.get(r.d.rcpt, &cur.hash) != null) return error.ExpiredReceiptsKept;
-        } else if (cur.number != base.number) {
+        } else if (cur.number != base.number or base_full) {
             const body = try r.bodyRaw(&cur.hash) orelse return error.BodyMissing;
             for (try bodyTxHashes(ar, body), 0..) |th, j| {
                 txs += 1;
@@ -875,7 +961,7 @@ pub fn verify(db: *Db, ar: Allocator, opts: Options) !Verified {
         cur = try r.header(ar, &cur.parent_hash) orelse return error.ParentNotStored;
     }
     const canonical = hh.number - base.number + 1;
-    if ((try r.t.stat(r.d.canon)).entries != canonical) return error.CanonicalExtra;
+    if ((try r.t.stat(r.d.canon)).entries != canonical + anchors) return error.CanonicalExtra;
     if (opts.tx_index and (try r.t.stat(r.d.txidx)).entries != txs) return error.TxIndexExtra;
     for ([_]Hash{ fc.safe, fc.finalized }) |p| {
         if (std.mem.eql(u8, &p, &zero_hash)) continue;
@@ -903,11 +989,13 @@ pub fn verify(db: *Db, ar: Allocator, opts: Options) !Verified {
         if (try r.bodyRaw(&hash) == null) return error.BodyMissing;
         if (try r.t.get(r.d.rcpt, &hash) == null) return error.ReceiptsMissing;
     }
-    if ((try r.t.stat(r.d.hdr)).entries != stored) return error.HeaderExtra;
-    // Bodies / receipts: every stored block but the base and the expired ones.
-    if ((try r.t.stat(r.d.body)).entries + expired + 1 != stored) return error.BodyExtra;
-    if ((try r.t.stat(r.d.rcpt)).entries + expired + 1 != stored) return error.ReceiptsExtra;
-    return .{ .canonical = canonical, .txs = txs, .stored = stored, .state_head = .{ .number = sh.number, .hash = sh.hash }, .expired = expired };
+    if ((try r.t.stat(r.d.hdr)).entries != stored + anchors) return error.HeaderExtra;
+    // Bodies / receipts: every stored block but the base (unless it carries
+    // its own: a snap-synced base) and the expired ones.
+    const no_base: u64 = if (base_full) 0 else 1;
+    if ((try r.t.stat(r.d.body)).entries + expired + no_base != stored) return error.BodyExtra;
+    if ((try r.t.stat(r.d.rcpt)).entries + expired + no_base != stored) return error.ReceiptsExtra;
+    return .{ .canonical = canonical, .txs = txs, .stored = stored, .state_head = .{ .number = sh.number, .hash = sh.hash }, .expired = expired, .anchors = anchors };
 }
 
 // ---------------------------------------------------------------------------

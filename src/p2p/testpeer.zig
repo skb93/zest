@@ -30,6 +30,10 @@ pub const Chain = struct {
     bodies: [][]const u8,
     by_hash: std.AutoHashMapUnmanaged([32]u8, u32) = .empty,
     schedule: forkid.Schedule,
+    /// GetReceipts answers per block: the eth/69 and eth/68 Receipts entries (set by the
+    /// test; null: an empty list for every block).
+    receipts69: ?[]const []const u8 = null,
+    receipts68: ?[]const []const u8 = null,
 
     pub fn init(gpa: Allocator, n: usize) !Chain {
         return initFork(gpa, n, n, 0);
@@ -412,6 +416,19 @@ pub const Server = struct {
                         try items.append(ar, if (self.opts.behavior == .bad_body) try badBody(ar, ch.bodies[idx]) else ch.bodies[idx]);
                     }
                     try c.write(proto.MsgId.base + eth.Code.block_bodies, try eth.encodeResponse(ar, d.id, items.items));
+                },
+                eth.Code.get_receipts => {
+                    var d = try eth.decodeResponse(m.payload);
+                    var items: std.ArrayList([]const u8) = .empty;
+                    const rs = if (self.opts.eth68) ch.receipts68 else ch.receipts69;
+                    while (try d.items.next()) |x| {
+                        if (self.opts.behavior == .empty or items.items.len >= self.opts.max_items) break;
+                        const hb = try x.bytes();
+                        if (hb.len != 32) return error.BadRequest;
+                        const idx = ch.by_hash.get(hb[0..32].*) orelse break;
+                        try items.append(ar, if (rs) |list| list[idx] else &proto.empty_list);
+                    }
+                    try c.write(proto.MsgId.base + eth.Code.receipts, try eth.encodeResponse(ar, d.id, items.items));
                 },
                 else => {},
             }
