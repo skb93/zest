@@ -256,7 +256,12 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      is Cancun. Gates: EEST stable `--fork Cancun` state 16,847 / blockchain 17,685 / engine 17,685 (60
      `ShanghaiToCancunAtTime15k` unsupported each: no Shanghai rules); develop state 16,847; the 98
      `CancunToPragueAtTime15k` now pass under `--fork Prague` (blockchain 20,957, engine 20,976, 0 unsupported).
-     Mutation: calldata floor active in Cancun → (see the next commit).
+     Mutations: calldata floor (validity + post-refund floor) active in Cancun → 413 Cancun state + 509 Cancun
+     blockchain failures (`intrinsic_gas_below_floor` on valid txs), Prague state still 18,869 / 18,869; EIP-2935 call
+     active in Cancun → **0** EEST Cancun failures (their pre-states have no code at the 2935 address, so the call is
+     a no-op) but Hoodi block 1 fails `InvalidStateRoot` (Hoodi predeploys the 2935/7002/7251 contracts at genesis):
+     so `test/hoodi.zig` now also executes Hoodi block 1 (`test/hoodi/block1.rlp`, 593 B, rebuilt from the RPC JSON;
+     the test checks its hash) on the genesis state: that unit test fails under the mutation (`InvalidStateRoot`).
    * **Genesis loader** (`src/chain/genesis.zig`): `parse` (config → `spec.fromGenesis`; header template per
      go-ethereum `Genesis.toBlock`: base fee 1 gwei unless given, withdrawals root = empty trie, blob gas fields
      from the JSON or 0, zero parent beacon root, requests hash = sha256("") only if Prague is at genesis),

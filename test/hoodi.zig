@@ -39,4 +39,15 @@ test "hoodi genesis: alloc state root, header hash, fork schedule" {
         try testing.expectEqual(a.rules, b.rules);
         try testing.expectEqual(a.blobs, b.blobs);
     }
+
+    // Block 1 (`hoodi/block1.rlp`, rebuilt from eth_getBlockByNumber(1); empty, Cancun): its state root
+    // reflects the EIP-4788 call and *no* EIP-2935 call although Hoodi predeploys the 2935 contract
+    // (the EEST Cancun fixtures have no code there, so they cannot catch a 2935 call in Cancun).
+    const raw = @embedFile("hoodi/block1.rlp");
+    const b1 = try zest.chain.block.decodeBlock(ar, raw, spec.hoodi.chain_id);
+    try testing.expectEqualSlices(u8, &P.hexBytes(32, "c62962979a16131910a073095eadc7e458679bb9336299cd38a6e715c1c47996"), &b1.header.hash);
+    try testing.expectEqualSlices(u8, &h.hash, &b1.header.parent_hash);
+    const cfg = spec.hoodi.configAt(b1.header.timestamp).?;
+    try zest.chain.block.validateHeader(&cfg, &b1.header, &h);
+    try zest.chain.block.execute(testing.allocator, ar, &cfg, &st, &b1, &.{h.hash}, 0, raw.len);
 }
