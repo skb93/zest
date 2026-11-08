@@ -16,6 +16,8 @@ pub const disc = @import("disc.zig");
 pub const eth = @import("eth.zig");
 pub const session = @import("session.zig");
 pub const hoodi = @import("hoodi.zig");
+pub const peers = @import("peers.zig");
+pub const testpeer = @import("testpeer.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

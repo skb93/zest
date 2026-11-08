@@ -17,8 +17,8 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 > by timestamp). Only transitions from forks zest does not implement (60 `ShanghaiToCancunAtTime15k` cases) are
 > reported as unsupported. **Hoodi from genesis**: zest builds the Hoodi genesis state + header from
 > `genesis.json` (hash `0xbbe31286…c971b`, exact) and executes Hoodi blocks 1–20,000 (144k txs, 344 Ggas, on the
-> disk store) fetched from a public RPC with every state root exact (`zest-sync-rpc`, roadmap 5). Not a networked
-> node yet (devp2p: RLPx, Hello, eth Status, discv4 + ENR, header/body download messages; see roadmap 6).
+> disk store) fetched from a public RPC with every state root exact (`zest-sync-rpc`, roadmap 5). Over devp2p
+> it downloads and verifies the same blocks 0..20,000 from live Hoodi peers (roadmap 6); not a full node yet.
 
 ## Why Zig / why combined
 
@@ -129,9 +129,23 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    next 0) equals the `eth` entry of the EF bootnode and of 5–20 ENRs per live run.
    **Live Hoodi (11-08, `zest-p2p-crawl`, 4 runs):** discovery works (200 nodes seen in 34–51 s, 98–181
    bonded, 47–165 ENRs verified). Download **not** done live: all 18 dialled Hoodi peers completed
-   RLPx and sent `Disconnect(too_many_peers)` before Hello (one more bootnode closed TCP). Headers/bodies are
-   tested only against a scripted peer over loopback TCP so far. Next: retry when Hoodi peers have free
-   slots, snap/1, sync.
+   RLPx and sent `Disconnect(too_many_peers)` before Hello (one more bootnode closed TCP).
+   ✅ **Peer manager + downloader** (`peers.zig`, `src/sync/`): continuous discv4 discovery (plus the
+   EIP-1459 DNS list, `tools/enrtree-fetch.py`) feeds a candidate pool; ≤ 8 concurrent dials, ≤ 10 sessions,
+   a dial budget, 2-min redial floor, exponential backoff after `too_many_peers`, bans for wrong network /
+   useless block range / bad data; one thread per session (Ping keepalive, empty answers to requests, one
+   request at a time with timeouts); scoring + eviction. The downloader fetches 192-header batches and
+   bodies from every peer in parallel, verifies everything from the genesis hash, commits a block only once
+   two peers agree on it (fork → rollback + ban), and appends `geth export`-style block RLP to an
+   append-only store (`zest-p2p-sync`). Tested against in-process scripted peers (timeouts, bad links, bad
+   bodies, empty / truncated answers, a consistent fork, resume).
+   **Live Hoodi (11-08, `zest-p2p-sync`, 3 runs, ~12.5 min live):** blocks **0..20,000 downloaded and
+   verified** (144,070 txs, 315,231 withdrawals, 88 MB of block RLP) twice, from different peers
+   (2 Geth; Nethermind + Geth), byte-identical; the second time in 37 s, 13 s from the first committed block
+   to the last (~1,500 blocks/s). All 20,000 then **execute from genesis with every state root exact**
+   (`zest-p2p-sync --execute`, 1,147 Mgas/s). About 1 % of dials end in a serving session (Geth, Nethermind, reth); the
+   rest mostly `too_many_peers`. Hoodi nodes are found via the EIP-1459 DNS list; plain discv4 yields ~5
+   Hoodi nodes per minute. See HANDOFF 7c. Next: execute the downloaded blocks (Cancun + genesis loader), serving, snap/1.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first. Until zest's own CL exists, the
    Engine API server (milestone 5) is the EL⇄CL path: an external CL could drive zest on a testnet once state

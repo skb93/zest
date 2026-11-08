@@ -126,9 +126,20 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(p2p_crawl);
-    const p2p_step = b.step("p2p", "Build only zest-p2p-probe and zest-p2p-crawl");
+    const p2p_sync = b.addExecutable(.{
+        .name = "zest-p2p-sync",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/p2p_sync.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(p2p_sync);
+    const p2p_step = b.step("p2p", "Build only zest-p2p-probe, zest-p2p-crawl and zest-p2p-sync");
     p2p_step.dependOn(&b.addInstallArtifact(p2p_probe, .{}).step);
     p2p_step.dependOn(&b.addInstallArtifact(p2p_crawl, .{}).step);
+    p2p_step.dependOn(&b.addInstallArtifact(p2p_sync, .{}).step);
 
     // Engine API server + its HTTP replay driver.
     const commit = b.option([]const u8, "commit", "8 hex digits reported by engine_getClientVersionV1") orelse "00000000";
