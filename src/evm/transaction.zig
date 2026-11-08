@@ -155,6 +155,19 @@ pub fn apply(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx) 
 /// Like `apply`, and also appends the transaction's logs to `logs_out`
 /// (allocated with `out_alloc`). Log payloads live in the state's arena.
 pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx, logs_out: ?*std.ArrayList(state_mod.Log), out_alloc: Allocator) interp.Internal!Outcome {
+    return applyImpl(gpa, st, block, tx, logs_out, out_alloc, null);
+}
+
+/// `apply` under an execution tracer (`debug_trace*`): `tx_start` before
+/// any state change (geth `OnTxStart`), every frame/opcode hook during
+/// execution, `tx_end` with the receipt's gas used after refunds and fees
+/// (before the end-of-transaction cleanup). An invalid transaction calls
+/// neither and returns `.invalid`.
+pub fn applyTraced(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx, tracer: *const interp.Tracer) interp.Internal!Outcome {
+    return applyImpl(gpa, st, block, tx, null, gpa, tracer);
+}
+
+fn applyImpl(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx, logs_out: ?*std.ArrayList(state_mod.Log), out_alloc: Allocator, tracer: ?*const interp.Tracer) interp.Internal!Outcome {
     // ---------------- validation (no state changes) ----------------
     const ig = switch (staticCheck(block.fork, tx)) {
         .ok => |x| x,
@@ -184,6 +197,17 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
         if (need > st.balance(tx.sender)) return .{ .invalid = .insufficient_funds };
     }
 
+    var evm = interp.Evm.init(gpa, st, block, .{
+        .origin = tx.sender,
+        .gas_price = price,
+        .blob_hashes = tx.blob_hashes orelse &.{},
+    });
+    defer evm.deinit();
+    if (tracer) |t| {
+        evm.tracer = t;
+        if (t.vt.tx_start) |h| try h(t.ctx, &evm, tx);
+    }
+
     // ---------------- buy gas ----------------
     const upfront: u256 = @as(u256, tx.gas_limit) * price + @as(u256, blob_gas) * block.blob_base_fee;
     try st.subBalance(tx.sender, upfront);
@@ -204,13 +228,6 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
     if (tx.authorizations) |auths| for (auths) |*a| try applyAuthorization(st, block.chain_id, a);
 
     // ---------------- execute ----------------
-    var evm = interp.Evm.init(gpa, st, block, .{
-        .origin = tx.sender,
-        .gas_price = price,
-        .blob_hashes = tx.blob_hashes orelse &.{},
-    });
-    defer evm.deinit();
-
     const exec_gas = tx.gas_limit - ig.gas;
     var r: interp.Result = undefined;
     if (tx.to) |to| {
@@ -245,6 +262,7 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
     try st.addBalance(tx.sender, @as(u256, tx.gas_limit - gas_used) * price);
     try st.addBalance(block.coinbase, @as(u256, gas_used) * (price - block.base_fee));
 
+    if (tracer) |t| if (t.vt.tx_end) |h| try h(t.ctx, &evm, gas_used);
     const lh = try state_mod.logsHash(gpa, st.logs.items);
     if (logs_out) |lo| try lo.appendSlice(out_alloc, st.logs.items);
     st.endTx();
@@ -254,7 +272,28 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
 pub fn applyAuthorization(st: *State, chain_id: u256, a: *const Authorization) !void {
     if (a.chain_id != 0 and a.chain_id != chain_id) return;
     if (a.nonce >= std.math.maxInt(u64)) return;
-    if (a.y_parity > 1 or a.s > secp.half_n) return;
+    const authority = authorityOf(a) orelse return;
+    _ = try st.warmAddress(authority);
+    const code = st.code(authority);
+    if (code.len != 0 and state_mod.delegationTarget(code) == null) return;
+    if (st.nonce(authority) != a.nonce) return;
+    if (st.exists(authority)) try st.addRefund(25000 - 12500);
+    if (std.mem.allEqual(u8, &a.address, 0)) {
+        try st.setCode(authority, "");
+    } else {
+        var designator: [23]u8 = undefined;
+        designator[0..3].* = state_mod.delegation_prefix;
+        designator[3..23].* = a.address;
+        try st.setCode(authority, &designator);
+    }
+    try st.setNonce(authority, @intCast(a.nonce + 1));
+}
+
+/// The signer of an EIP-7702 authorization (null: invalid signature). Used by
+/// `applyAuthorization` and the prestate tracer (geth `auth.Authority()`).
+pub fn authorityOf(a: *const Authorization) ?Address {
+    if (a.y_parity > 1 or a.s > secp.half_n) return null;
+    if (a.nonce >= std.math.maxInt(u64)) return null;
 
     // keccak(0x05 || rlp([chain_id, address, nonce]))
     var buf: [128]u8 = undefined;
@@ -271,22 +310,7 @@ pub fn applyAuthorization(st: *State, chain_id: u256, a: *const Authorization) !
     list.appendSliceAssumeCapacity(hdr[0..h]);
     list.appendSliceAssumeCapacity(pl.items);
     const msg = P.keccak(list.items);
-
-    const authority = secp.recoverAddress(msg, @intCast(a.y_parity), a.r, a.s) orelse return;
-    _ = try st.warmAddress(authority);
-    const code = st.code(authority);
-    if (code.len != 0 and state_mod.delegationTarget(code) == null) return;
-    if (st.nonce(authority) != a.nonce) return;
-    if (st.exists(authority)) try st.addRefund(25000 - 12500);
-    if (std.mem.allEqual(u8, &a.address, 0)) {
-        try st.setCode(authority, "");
-    } else {
-        var designator: [23]u8 = undefined;
-        designator[0..3].* = state_mod.delegation_prefix;
-        designator[3..23].* = a.address;
-        try st.setCode(authority, &designator);
-    }
-    try st.setNonce(authority, @intCast(a.nonce + 1));
+    return secp.recoverAddress(msg, @intCast(a.y_parity), a.r, a.s);
 }
 
 /// RLP-encode a u256 into a pre-sized buffer.

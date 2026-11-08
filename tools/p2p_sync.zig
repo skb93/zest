@@ -732,11 +732,11 @@ fn plSummary(out: *Io.Writer, pl: *pipeline.Pipeline, start: u64, wall_s: f64) !
     const s = pl.snapshot();
     const st = s.stats;
     const ex = @as(f64, @floatFromInt(st.exec_ns)) / 1e9;
-    const busy = @as(f64, @floatFromInt(st.decode_ns + st.exec_ns + st.commit_ns + st.fc_ns)) / 1e9;
-    try out.print("pipeline  blocks {d}..{d} executed + committed ({d} new), {d} txs, {d} gas; {d:.1} blocks/s and {d:.1} Mgas/s over {d:.1} s wall; exec {d:.1} s ({d:.1} Mgas/s), decode+header {d:.1} s, commit {d:.1} s, fork choice {d:.1} s ({d} updates), executor idle {d:.1} s; queue max {d}, downloader held back {d} times; head 0x{x}\n", .{
+    const busy = @as(f64, @floatFromInt(st.header_ns + st.exec_ns + st.commit_ns + st.fc_ns)) / 1e9;
+    try out.print("pipeline  blocks {d}..{d} executed + committed ({d} new), {d} txs, {d} gas; {d:.1} blocks/s and {d:.1} Mgas/s over {d:.1} s wall; exec {d:.1} s ({d:.1} Mgas/s), header {d:.1} s, decode {d:.1} s (decoder thread, overlapped), commit {d:.1} s, fork choice {d:.1} s ({d} updates), executor idle {d:.1} s; queue max {d}, downloader held back {d} times; head 0x{x}\n", .{
         start + 1,                                                start + st.blocks,                                                       st.blocks,                                               st.txs,           st.gas,
         @as(f64, @floatFromInt(st.blocks)) / @max(wall_s, 0.001), @as(f64, @floatFromInt(st.gas)) / 1e6 / @max(wall_s, 0.001),              wall_s,                                                  ex,               if (ex > 0) @as(f64, @floatFromInt(st.gas)) / 1e6 / ex else 0,
-        @as(f64, @floatFromInt(st.decode_ns)) / 1e9,              @as(f64, @floatFromInt(st.commit_ns)) / 1e9,                             @as(f64, @floatFromInt(st.fc_ns)) / 1e9,                 st.fc_updates,    @as(f64, @floatFromInt(st.idle_ns)) / 1e9,
+        @as(f64, @floatFromInt(st.header_ns)) / 1e9, @as(f64, @floatFromInt(st.decode_ns)) / 1e9,              @as(f64, @floatFromInt(st.commit_ns)) / 1e9,                             @as(f64, @floatFromInt(st.fc_ns)) / 1e9,                 st.fc_updates,    @as(f64, @floatFromInt(st.idle_ns)) / 1e9,
         st.queue_max,                                             st.full,                                                                 &s.head.hash,
     });
     _ = busy;
