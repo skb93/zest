@@ -17,7 +17,7 @@ mainnet last, and mainnet only as a non-validating follower.
 
 ## P2 — Persistence
 - [x] Disk state store (LMDB, flat state + branch records), per-block changesets + `unwind`
-- [ ] Reorgs on disk (tree ↔ `State.unwind`), real block numbers/hashes in commits — agent 16
+- [x] Reorgs on disk (tree ↔ `State.unwind`), real block numbers/hashes in commits (11-08; 9,250 forked EEST pairs pass on disk)
 - [ ] Chain DB: headers, bodies, receipts, canonical index, tx-hash lookup, block tree persisted
 - [ ] Restart recovery: reopen at the last committed block, fork choice restored, crash test (SIGKILL loop)
 - [ ] Pruning: changesets below finalized, receipts/history policy (EIP-4444 style)
