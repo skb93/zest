@@ -148,7 +148,7 @@ test "Conn: handshake over in-memory streams, Hello, then compressed messages" {
     var big: [5000]u8 = undefined;
     for (&big, 0..) |*x, i| x.* = @truncate(i / 10);
     try a.write(0x10, &big);
-    try a.write(proto.MsgId.disconnect, &proto.encodeDisconnect(.client_quitting));
+    try a.write(proto.MsgId.disconnect, proto.encodeDisconnect(.client_quitting));
 
     var b_in: std.Io.Reader = .fixed(a_out.written());
     b.r = &b_in;

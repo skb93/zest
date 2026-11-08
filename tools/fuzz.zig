@@ -93,27 +93,49 @@ fn startWatchdog() !void {
 const Counting = struct {
     child: Allocator,
     live: isize = 0,
+    /// Bytes currently allocated, and the cap for one input (0 = none). An allocation that
+    /// would exceed the cap fails (OutOfMemory) and marks the input `overalloc`: decoders must
+    /// not size buffers from attacker-controlled lengths beyond what the input can back.
+    bytes: usize = 0,
+    cap: usize = 0,
+    over: bool = false,
 
     fn allocator(c: *Counting) Allocator {
         return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
+    fn admit(c: *Counting, old: usize, new: usize) bool {
+        if (c.cap == 0 or new <= old or c.bytes - old + new <= c.cap) return true;
+        c.over = true;
+        return false;
+    }
     fn alloc(p: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
         const c: *Counting = @ptrCast(@alignCast(p));
+        if (!c.admit(0, len)) return null;
         const r = c.child.vtable.alloc(c.child.ptr, len, a, ra);
-        if (r != null) c.live += 1;
+        if (r != null) {
+            c.live += 1;
+            c.bytes += len;
+        }
         return r;
     }
     fn resize(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
         const c: *Counting = @ptrCast(@alignCast(p));
-        return c.child.vtable.resize(c.child.ptr, m, a, n, ra);
+        if (!c.admit(m.len, n)) return false;
+        const ok = c.child.vtable.resize(c.child.ptr, m, a, n, ra);
+        if (ok) c.bytes = c.bytes - m.len + n;
+        return ok;
     }
     fn remap(p: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
         const c: *Counting = @ptrCast(@alignCast(p));
-        return c.child.vtable.remap(c.child.ptr, m, a, n, ra);
+        if (!c.admit(m.len, n)) return null;
+        const r = c.child.vtable.remap(c.child.ptr, m, a, n, ra);
+        if (r != null) c.bytes = c.bytes - m.len + n;
+        return r;
     }
     fn free(p: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
         const c: *Counting = @ptrCast(@alignCast(p));
         c.live -= 1;
+        c.bytes -|= m.len;
         c.child.vtable.free(c.child.ptr, m, a, ra);
     }
 };
@@ -175,18 +197,32 @@ fn genInput(rng: std.Random, buf: []u8, max_len: usize, corpus: []const []const 
 // main
 // ---------------------------------------------------------------------------
 
-const Verdict = enum { pass, mismatch, leak };
+const Verdict = enum { pass, mismatch, leak, overalloc };
 
 fn runOne(t: *const targets.Target, counting: *Counting, input: []const u8, verbose: bool) Verdict {
     cur_input = input;
     _ = progress.fetchAdd(1, .monotonic);
     var ctx: targets.Ctx = .{ .gpa = counting.allocator(), .verbose = verbose };
     counting.live = 0;
+    counting.bytes = 0;
+    counting.over = false;
+    counting.cap = if (t.alloc_ratio == 0) 0 else t.alloc_base + t.alloc_ratio * input.len;
+    defer counting.cap = 0;
     t.run(&ctx, input) catch |e| {
+        if (counting.over) {
+            if (verbose) std.debug.print("OVERALLOC: an allocation would exceed {d} bytes for a {d}-byte input\n", .{ counting.cap, input.len });
+            counting.live = 0;
+            return .overalloc;
+        }
         if (verbose and e != error.Mismatch) std.debug.print("target returned error.{t}\n", .{e});
         counting.live = 0;
         return .mismatch;
     };
+    if (counting.over) {
+        if (verbose) std.debug.print("OVERALLOC: an allocation would exceed {d} bytes for a {d}-byte input (error swallowed)\n", .{ counting.cap, input.len });
+        counting.live = 0;
+        return .overalloc;
+    }
     if (counting.live != 0) {
         if (verbose) std.debug.print("LEAK: {d} allocations outstanding\n", .{counting.live});
         counting.live = 0;

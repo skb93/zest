@@ -80,6 +80,57 @@ pub fn decode(ar: Allocator, buf: []const u8) DecodeError!Node {
     return r.node;
 }
 
+/// Decode the first item of `buf` (fully validated); the remainder is returned untouched.
+pub fn decodePrefix(ar: Allocator, buf: []const u8) DecodeError!struct { node: Node, rest: []const u8 } {
+    const r = try decodeOne(ar, buf, 0);
+    return .{ .node = r.node, .rest = r.rest };
+}
+
+/// Like `decodePrefix`, but a list stops at its first malformed element (kept out of the tree):
+/// the parts a lazy decoder that ignores extra elements never looks at need not be well formed
+/// (go-ethereum keeps such tails as raw values, checking only their framing).
+pub fn decodePrefixLoose(ar: Allocator, buf: []const u8) DecodeError!struct { node: Node, rest: []const u8 } {
+    const r = try decodeLooseOne(ar, buf, 0);
+    return .{ .node = r.node, .rest = r.rest };
+}
+
+fn decodeLooseOne(ar: Allocator, buf: []const u8, depth: usize) DecodeError!One {
+    if (buf.len == 0 or buf[0] < 0xc0) return decodeOne(ar, buf, depth);
+    if (depth > 4096) return error.Invalid;
+    // List framing exactly as in decodeOne.
+    var payload_start: usize = 1;
+    var len: u64 = 0;
+    if (buf[0] <= 0xf7) len = buf[0] - 0xc0 else {
+        const ll: usize = buf[0] - 0xf7;
+        if (buf.len < 1 + ll) return error.Invalid;
+        len = try longLen(buf[1 .. 1 + ll]);
+        payload_start = 1 + ll;
+    }
+    if (len > buf.len - payload_start) return error.Invalid;
+    const end = payload_start + @as(usize, @intCast(len));
+    var kids: std.ArrayList(Node) = .empty;
+    var rest = buf[payload_start..end];
+    while (rest.len > 0) {
+        const c = decodeLooseOne(ar, rest, depth + 1) catch break;
+        try kids.append(ar, c.node);
+        rest = c.rest;
+    }
+    return .{ .node = .{ .list = try kids.toOwnedSlice(ar) }, .rest = buf[end..] };
+}
+
+/// `small` is `big` with some list elements dropped from the end of lists (at any depth):
+/// what a decoder that ignores extra list elements (EIP-8) and re-encodes may produce.
+pub fn prefixOf(small: Node, big: Node) bool {
+    switch (small) {
+        .bytes => |b| return big == .bytes and std.mem.eql(u8, b, big.bytes),
+        .list => |s| {
+            if (big != .list or big.list.len < s.len) return false;
+            for (s, big.list[0..s.len]) |x, y| if (!prefixOf(x, y)) return false;
+            return true;
+        },
+    }
+}
+
 /// Canonical unsigned integer from an RLP string: at most `max_bytes`, no leading zero.
 pub fn uint(n: Node, max_bytes: usize) ?u256 {
     const b = switch (n) {
@@ -407,4 +458,152 @@ test "ref rlp and ripemd self-check" {
     var want: u256 = 1;
     for (0..256) |_| want = want * 3 % 65537;
     try std.testing.expectEqual(want, std.mem.readInt(u24, r[0..3], .big));
+}
+
+// ---------------------------------------------------------------------------
+// Snappy block format (google/snappy format_description.txt), decoder only
+// ---------------------------------------------------------------------------
+
+/// Decompress a raw Snappy block; null if it is not a valid block. The output is grown
+/// element by element (never sized from the header), so a lying header cannot make it allocate.
+pub fn snappyDecode(ar: Allocator, src: []const u8) !?[]u8 {
+    // Preamble: the uncompressed length as a little-endian base-128 varint, at most 32 bits.
+    var want: u64 = 0;
+    var i: usize = 0;
+    var shift: u6 = 0;
+    while (true) {
+        if (i >= src.len or i == 5) return null;
+        const b = src[i];
+        i += 1;
+        want |= @as(u64, b & 0x7f) << shift;
+        if (b & 0x80 == 0) break;
+        shift += 7;
+    }
+    if (want > std.math.maxInt(u32)) return null;
+    var out: std.ArrayList(u8) = .empty;
+    while (i < src.len) {
+        const tag = src[i];
+        i += 1;
+        var len: u64 = 0;
+        var off: u64 = 0;
+        switch (tag & 3) {
+            0 => {
+                const l6 = tag >> 2;
+                if (l6 < 60) len = l6 + 1 else {
+                    const extra: usize = l6 - 59; // 1..4 little-endian bytes of len-1
+                    if (src.len - i < extra) return null;
+                    var v: u64 = 0;
+                    for (0..extra) |k| v |= @as(u64, src[i + k]) << @intCast(8 * k);
+                    i += extra;
+                    len = v + 1;
+                }
+                if (src.len - i < len or out.items.len + len > want) return null;
+                try out.appendSlice(ar, src[i..][0..@intCast(len)]);
+                i += @intCast(len);
+                continue;
+            },
+            1 => {
+                if (src.len - i < 1) return null;
+                len = 4 + ((tag >> 2) & 7);
+                off = (@as(u64, tag >> 5) << 8) | src[i];
+                i += 1;
+            },
+            2 => {
+                if (src.len - i < 2) return null;
+                len = 1 + (tag >> 2);
+                off = @as(u64, src[i]) | @as(u64, src[i + 1]) << 8;
+                i += 2;
+            },
+            else => {
+                if (src.len - i < 4) return null;
+                len = 1 + (tag >> 2);
+                off = 0;
+                for (0..4) |k| off |= @as(u64, src[i + k]) << @intCast(8 * k);
+                i += 4;
+            },
+        }
+        // A copy: offset 1..produced, may overlap its own output.
+        if (off == 0 or off > out.items.len or out.items.len + len > want) return null;
+        for (0..@intCast(len)) |_| try out.append(ar, out.items[out.items.len - @as(usize, @intCast(off))]);
+    }
+    if (out.items.len != want) return null;
+    return out.items;
+}
+
+// ---------------------------------------------------------------------------
+// EIP-2124 fork identifier, from the EIP text
+// ---------------------------------------------------------------------------
+
+pub const ForkVerdict = enum { ok, remote_stale, local_incompatible_or_stale };
+
+fn crcAppend(crc: u32, fork: u64) u32 {
+    var be: [8]u8 = undefined;
+    std.mem.writeInt(u64, &be, fork, .big);
+    // CRC-32 (IEEE 802.3, reflected 0xEDB88320) continued over 8 more bytes, bit by bit.
+    var c = ~crc;
+    for (be) |b| {
+        c ^= b;
+        for (0..8) |_| c = if (c & 1 != 0) (c >> 1) ^ 0xEDB88320 else c >> 1;
+    }
+    return ~c;
+}
+
+pub fn crc32(data: []const u8) u32 {
+    var c: u32 = 0xffffffff;
+    for (data) |b| {
+        c ^= b;
+        for (0..8) |_| c = if (c & 1 != 0) (c >> 1) ^ 0xEDB88320 else c >> 1;
+    }
+    return ~c;
+}
+
+/// Forks in activation order: block-numbered ones (> 0) ascending, then time-based ones
+/// (> genesis time) ascending, duplicates removed within each group.
+pub fn forkList(ar: Allocator, blocks: []const u64, times: []const u64, genesis_time: u64) !struct { all: []u64, n_blocks: usize } {
+    var out: std.ArrayList(u64) = .empty;
+    for (blocks) |b| if (b > 0 and std.mem.indexOfScalar(u64, out.items, b) == null) try out.append(ar, b);
+    std.mem.sort(u64, out.items, {}, std.sort.asc(u64));
+    const nb = out.items.len;
+    var ts: std.ArrayList(u64) = .empty;
+    for (times) |t| if (t > genesis_time and std.mem.indexOfScalar(u64, ts.items, t) == null) try ts.append(ar, t);
+    std.mem.sort(u64, ts.items, {}, std.sort.asc(u64));
+    try out.appendSlice(ar, ts.items);
+    return .{ .all = out.items, .n_blocks = nb };
+}
+
+/// FORK_HASH / FORK_NEXT of a node at (block, time).
+pub fn forkId(genesis: [32]u8, forks: []const u64, n_blocks: usize, block: u64, time: u64) struct { hash: u32, next: u64 } {
+    var h = crc32(&genesis);
+    for (forks, 0..) |fk, i| {
+        const head = if (i < n_blocks) block else time;
+        if (head < fk) return .{ .hash = h, .next = fk };
+        h = crcAppend(h, fk);
+    }
+    return .{ .hash = h, .next = 0 };
+}
+
+/// The EIP's validation rules, transcribed: find the first fork the local head has not
+/// passed, then rule 1 (same state; 1a remote's announced next already passed locally),
+/// rule 2 (remote is a subset: its next must be our following fork), rule 3 (superset),
+/// rule 4 (reject). Head past every fork (only possible at u64 max): accept, as go-ethereum.
+pub fn forkValidate(genesis: [32]u8, forks: []const u64, n_blocks: usize, block: u64, time: u64, remote_hash: u32, remote_next: u64) ForkVerdict {
+    const timestamp_threshold: u64 = 1_438_269_973;
+    var sums: [130]u32 = undefined;
+    sums[0] = crc32(&genesis);
+    for (forks, 0..) |fk, i| sums[i + 1] = crcAppend(sums[i], fk);
+    var i: usize = 0;
+    while (i <= forks.len) : (i += 1) {
+        const fk: u64 = if (i < forks.len) forks[i] else std.math.maxInt(u64);
+        // go-ethereum: with no time forks the sentinel compares against the block number.
+        const head = if (i < n_blocks or (i == forks.len and n_blocks == forks.len)) block else time;
+        if (head >= fk) continue;
+        if (sums[i] == remote_hash) {
+            if (remote_next > 0 and (head >= remote_next or (remote_next > timestamp_threshold and time >= remote_next))) return .local_incompatible_or_stale;
+            return .ok;
+        }
+        for (0..i) |j| if (sums[j] == remote_hash) return if (forks[j] != remote_next) .remote_stale else .ok;
+        for (i + 1..forks.len + 1) |j| if (sums[j] == remote_hash) return .ok;
+        return .local_incompatible_or_stale;
+    }
+    return .ok;
 }
