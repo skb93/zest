@@ -121,9 +121,12 @@ pub fn validate(s: *const Schedule, block: u64, time: u64, remote: ForkId) Verdi
     const n = f.len;
     var i: usize = 0;
     while (i <= n) : (i += 1) {
-        // forks[n] is a sentinel that never passes.
+        // forks[n] is a sentinel that only a head of exactly 2^64-1 passes. As in go-ethereum,
+        // it is compared with the block number when there are no time forks (fuzzing: zest
+        // used the time there, so a block-only chain accepted peers announcing a FORK_NEXT
+        // its head block had already passed, rule 1a).
         const fork: u64 = if (i < n) f.vals[i] else std.math.maxInt(u64);
-        const head = if (i < f.n_blocks) block else time;
+        const head = if (i < f.n_blocks or (i == n and f.n_blocks == n)) block else time;
         if (head >= fork) continue; // already passed
         // Rule 1: same current state.
         if (sums[i] == rh) {
@@ -137,7 +140,9 @@ pub fn validate(s: *const Schedule, block: u64, time: u64, remote: ForkId) Verdi
         for (i + 1..n + 1) |j| if (sums[j] == rh) return .ok;
         return .local_incompatible_or_stale; // Rule 4
     }
-    unreachable;
+    // Head at 2^64-1 passed even the sentinel (was `unreachable`: a panic / UB on a corrupt or
+    // hostile head value). go-ethereum logs "Impossible fork ID validation" and accepts.
+    return .ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -244,4 +249,16 @@ test "fork id validation (go-ethereum core/forkid TestValidation, mainnet timest
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "fork id validation: block-only schedule sentinel, head at 2^64-1 (fuzz regressions)" {
+    const max = std.math.maxInt(u64);
+    const s: Schedule = .{ .genesis = @splat(7), .blocks = &.{ 10, 20 }, .times = &.{} };
+    const now = forkId(&s, 30, 0); // past both forks
+    // Same state, remote announces block 25 as its next fork: our head block 30 passed it (1a).
+    try std.testing.expectEqual(Verdict.local_incompatible_or_stale, validate(&s, 30, 0, .{ .hash = now.hash, .next = 25 }));
+    try std.testing.expectEqual(Verdict.ok, validate(&s, 30, 0, .{ .hash = now.hash, .next = 31 }));
+    // A head of 2^64-1 passes the sentinel too: accepted as go-ethereum does (was `unreachable`).
+    try std.testing.expectEqual(Verdict.ok, validate(&s, max, 0, .{ .hash = now.hash, .next = 0 }));
+    try std.testing.expectEqual(Verdict.ok, validate(&mainnet, max, max, mkId(0xdeadbeef, 0)));
 }

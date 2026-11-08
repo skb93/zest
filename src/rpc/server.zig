@@ -174,19 +174,20 @@ pub const Server = struct {
         }
     }
 
-    /// Returns whether the connection may be reused.
-    fn serveOne(s: *Server, req: *http.Server.Request) !bool {
+    /// Returns whether the connection may be reused. Public for the `http` fuzz target, which
+    /// drives it over in-memory streams.
+    pub fn serveOne(s: *Server, req: *http.Server.Request) !bool {
         _ = s.stats.requests.fetchAdd(1, .monotonic);
-        var auth: ?[]const u8 = null;
-        var it = req.iterateHeaders();
-        while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
-            auth = h.value;
-        };
+        const auth = authorizationHeader(req.head_buffer);
         const json_hdr: []const http.Header = &.{.{ .name = "content-type", .value = "application/json" }};
 
         if (req.head.method != .POST) {
-            try req.respond("", .{ .status = .method_not_allowed, .keep_alive = req.head.keep_alive });
-            return req.head.keep_alive;
+            // Close instead of keeping the connection: keep-alive makes std.http discard the
+            // unread body, and a Content-Length/chunked body cut short by EOF trips an assertion
+            // there (`r.state == .ready`, http/Server.zig discardBody) — a pre-auth panic in safe
+            // builds, UB in ReleaseFast (fuzz finding, `http` target).
+            try req.respond("", .{ .status = .method_not_allowed, .keep_alive = false });
+            return false;
         }
         jwt.verifyHeader(&s.opts.secret, auth, s.now()) catch |e| {
             _ = s.stats.unauthorized.fetchAdd(1, .monotonic);
@@ -218,6 +219,23 @@ pub const Server = struct {
         return keep_alive;
     }
 };
+
+/// The (last) `Authorization` header value of a request head, trimmed like std.http's
+/// HeaderIterator does. Not `Request.iterateHeaders()`: Zig 0.17.1's HeadParser can end a
+/// head 2 bytes early (`"POST  HTTP/1.0\r\nx\r\n\r\n"` → 19 of 21 bytes), and HeaderIterator
+/// then unwraps a missing "\r\n" — a pre-auth panic / UB from a 21-byte request (fuzz finding,
+/// `http` target). This never assumes the head is well terminated.
+pub fn authorizationHeader(head: []const u8) ?[]const u8 {
+    var auth: ?[]const u8 = null;
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next(); // request line
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], "authorization")) auth = std.mem.trim(u8, line[colon + 1 ..], " \t");
+    }
+    return auth;
+}
 
 // ---------------------------------------------------------------------------
 // Minimal HTTP/1.1 client (tests, the replay tool): keep-alive POSTs.
@@ -363,4 +381,44 @@ test "server: JWT required on every request (HTTP 401), keep-alive, batch" {
     try testing.expectEqual(@as(u16, 200), r3.status);
     try testing.expect(std.mem.indexOf(u8, r3.body, "-32700") != null);
     try testing.expectEqual(@as(usize, 5), s.stats.unauthorized.load(.monotonic));
+}
+
+/// Serve requests from `raw` through `serveOne` (no sockets); returns what was written.
+fn serveBuffered(ar: Allocator, raw: []const u8, handler: rpc.Handler) ![]const u8 {
+    var s: Server = .{ .gpa = ar, .io = undefined, .opts = .{ .secret = @splat(0x11), .now = testNow }, .handler = handler, .listener = undefined, .port = 0 };
+    var in: std.Io.Reader = .fixed(raw);
+    var out: std.Io.Writer.Allocating = .init(ar);
+    var hs = http.Server.init(&in, &out.writer);
+    for (0..8) |_| {
+        var req = hs.receiveHead() catch break;
+        if (!(s.serveOne(&req) catch break)) break;
+    }
+    return out.written();
+}
+
+test "server: non-POST with a body cut short by EOF closes instead of discarding (fuzz regression)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const h: rpc.Handler = .{ .ctx = undefined, .call = TestHandler.call };
+    // Before the fix: keep-alive 405 → std.http discardBody → assertion `r.state == .ready`.
+    for ([_][]const u8{
+        "GET / HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\nabc",
+        "PUT / HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n10\r\nabc",
+    }) |raw| {
+        const out = try serveBuffered(arena.allocator(), raw, h);
+        try testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 405"));
+        try testing.expect(std.mem.indexOf(u8, out, "connection: close") != null);
+    }
+}
+
+test "server: a head std.http cuts short does not reach HeaderIterator (fuzz regression)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const h: rpc.Handler = .{ .ctx = undefined, .call = TestHandler.call };
+    // HeadParser returns 19 of these 21 bytes; iterateHeaders() then panicked on `.?`.
+    const out = try serveBuffered(arena.allocator(), "POST  HTTP/1.0\r\nx\r\n\r\n", h);
+    try testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 401"));
+    try testing.expectEqualStrings("Bearer a.b.c", authorizationHeader("POST / HTTP/1.1\r\nx\r\nAuthorization:  Bearer a.b.c \r\n\r\n").?);
+    try testing.expect(authorizationHeader("POST / HTTP/1.1\r\nauthorization") == null);
+    try testing.expect(authorizationHeader("POST / HTTP/1.1\r\nhost: x") == null);
 }

@@ -123,12 +123,19 @@ pub const DisconnectReason = enum(u8) {
     _,
 };
 
-/// RLP [reason].
-pub fn encodeDisconnect(reason: DisconnectReason) [2]u8 {
+/// RLP [reason] for every reason byte: `c1 rr` below 0x80 (0 encodes as 0x80), `c2 81 rr` above.
+/// (Fuzzing: `decodeDisconnect` accepts any u8, and the old 2-byte form encoded 0x80–0xff as
+/// invalid RLP.) Static storage: the slice is valid forever.
+pub fn encodeDisconnect(reason: DisconnectReason) []const u8 {
     const r = @intFromEnum(reason);
-    // A reason byte below 0x80 is its own RLP encoding (0 encodes as 0x80).
-    return .{ 0xc1, if (r == 0) 0x80 else r };
+    return disconnect_rlp[r][0 .. 2 + @as(usize, @intFromBool(r >= 0x80))];
 }
+
+const disconnect_rlp: [256][3]u8 = blk: {
+    var t: [256][3]u8 = undefined;
+    for (&t, 0..) |*e, i| e.* = if (i == 0) .{ 0xc1, 0x80, 0 } else if (i < 0x80) .{ 0xc1, i, 0 } else .{ 0xc2, 0x81, i };
+    break :blk t;
+};
 
 /// Accepts `[reason]`, `[]`, and the legacy bare `reason` some clients send.
 pub fn decodeDisconnect(payload: []const u8) Error!?DisconnectReason {
@@ -273,8 +280,13 @@ test "Hello round trip and capability negotiation" {
 }
 
 test "Disconnect encodings" {
-    try testing.expectEqual([2]u8{ 0xc1, 0x08 }, encodeDisconnect(.client_quitting));
-    try testing.expectEqual([2]u8{ 0xc1, 0x80 }, encodeDisconnect(.requested));
+    try testing.expectEqualSlices(u8, &.{ 0xc1, 0x08 }, encodeDisconnect(.client_quitting));
+    try testing.expectEqualSlices(u8, &.{ 0xc1, 0x80 }, encodeDisconnect(.requested));
+    // Every reason byte round-trips (0x80–0xff need the long string form).
+    for (0..256) |i| {
+        const r: DisconnectReason = @enumFromInt(@as(u8, @intCast(i)));
+        try testing.expectEqual(r, (try decodeDisconnect(encodeDisconnect(r))).?);
+    }
     try testing.expectEqual(DisconnectReason.client_quitting, (try decodeDisconnect(&.{ 0xc1, 0x08 })).?);
     try testing.expectEqual(DisconnectReason.requested, (try decodeDisconnect(&.{ 0xc1, 0x80 })).?);
     try testing.expectEqual(DisconnectReason.too_many_peers, (try decodeDisconnect(&.{0x04})).?); // legacy bare byte
