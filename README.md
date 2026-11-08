@@ -307,6 +307,38 @@ one pass (`mpt.Trie.hashRoots`): on mainnet-50, 94.6k full 4-lane groups vs 514 
   alternated. In the profile the 4-way kernel costs ~2,970 cycles per 4-lane permutation in situ
   (~1,900 in the microbenchmark), so the end-to-end win is smaller than the instruction drop.
 
+**Hoodi import through the sync pipeline (11-08, agent 29).** Offline, no network: Hoodi blocks exported from
+the live chain DB (`zest-p2p-sync --export`), fed through the same pipeline from genesis with `--source`
+(`--sync overlap`, `taskset -c 26,34`; the HT siblings 2 and 10 were busy with other agents' builds, so wall time
+swings ±15%; base = bb997d2, new = a2e9770 (both before the chain DB v4 merge), alternated). Every run ends at the header's state root =
+the from-scratch root of the flat state.
+
+| range | base | new | |
+|---|---|---|---|
+| 0..8,000 (gas-burner contract, 6.5 tx / 14.4 Mgas per block) | 45.8 / 49.3 blocks/s, 660 / 711 Mgas/s (exec 748 / 792) | **75.4 / 77.6 blocks/s, 1,087 / 1,119 Mgas/s** (exec 1,231 / 1,270) | **+57–65%** |
+| **0..30,000 from genesis** (fixed range; 251k txs, 535.5 Ggas), one run each, alternated | 26.8 blocks/s, 478.5 Mgas/s, 1,119 s (exec 944 s, commit 148 s) | **42.2 blocks/s, 752.9 Mgas/s, 711 s** (exec 657 s, commit 36 s) | **+57%**; head 30,000 `0xee7fc696…`, state root `0x29132a31…d8fea2` both |
+| 60,001..62,000 (post-Prague, from a 60k snapshot) | 20.0 / 21.3 blocks/s, 382 / 406 Mgas/s | 19.8 / 20.1 blocks/s, 377 / 383 Mgas/s | **no wall gain**; `instructions:u` 442.9 → 327.6 G (−26%), `cycles:u` 253 / 239 → 184 / 175 G |
+| mainnet-50 `zest-import`, `instructions:u` (`--repeat 4` − `--repeat 1`) | 50.47 G | 48.19 G (−4.5%) | cycles 53.0 → 47.1 G |
+
+Per lever, 0..8,000, same session: threaded dispatch alone 68.7 / 72.4 blocks/s (exec 1,165 / 1,215 Mgas/s, +45–50%
+over base); + decoder thread 75.4 / 77.6 (+7–10% over threaded dispatch alone: decode + sender recovery, 6–7 s of
+a 100–170 s run, now overlaps on the second core). Batched leaf hashing and the storage-root reuse are not separately
+visible on the gas-burner ranges (`instructions:u` on 60,001..61,000: 222.72 G with the decoder thread, 222.15 G with batched hashing (−0.25%), 222.12 G with the root reuse; that window does little trie work. In the ~33k profile the removed storage-root read-back was 3.2% of cycles; a state-heavy window could not be benchmarked from a snapshot, see HANDOFF 7e). In the 0..30,000 run the pipeline's
+"commit" (which includes `State.finalizeWith`, where the read-back was) fell from 148 s to 36 s, most of it in the
+state-heavy 24k..30k stretch — consistent with that, but one run each.
+
+Where the time goes depends on the range (`perf record`; 0..8,000 user cycles, ~33,000 all cycles of the live process for 60 s):
+* 0..8,000: interpreter 60% (`Frame.run`, mostly dispatch + stack traffic), Keccak 9%, LMDB 7%, memcpy 4%. Threaded
+  dispatch (`continue :dispatch` over `inline else`: 164 dispatch sites instead of one shared `jmp *%rax`, stack
+  bounds + static gas as constants) is the big win here.
+* ~33,000 (a state-bloat contract, ~11 tx / 20 Mgas per block): interpreter 0.8%; LMDB 26% (`mdb_node_search` 15%:
+  account reads in `CALL`/`isDead`, the changeset's pre-value reads, and — removed now — the post-commit read-back of
+  every block account's storage root), kernel 23% (writeback of the WRITEMAP map, write-protect faults, TLB
+  shootdowns: one msync per block), Keccak 11% (disk root builder), memcpy 9% (LMDB copy-on-write of every touched
+  page, once per block). This range is I/O + commit bound; the next lever is fewer, larger transactions (see HANDOFF 7e).
+* 60,001..62,000: user cycles fell 27% but wall time did not move, so this window is bound outside user code
+  (kernel / I/O; not profiled further). 60,001..61,000 alone ran at 48–55 blocks/s even beside a build: the slow part is 61k..62k.
+
 Still open: cyclotomic squaring in the final exponentiation (~470 µs), endomorphism-based G2
 subgroup check (~235 µs/pair). ecrecover: libsecp256k1 is ~3.8× faster than the old pure-Zig path
 (58 vs 220 µs/op in the same loaded-host session, where the README's 134 µs figure measured ~220).

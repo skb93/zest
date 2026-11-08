@@ -16,7 +16,7 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
 | `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`) (see known gaps 7, 7b, 7c). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`); user JSON-RPC: `eth.zig` (eth_/net_/web3_ methods, item 5d), `call.zig` (eth_call execution), `chaindata.zig` (receipts + tx-lookup interface: `Mem`, `ChainDb`) |
-| `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider) — known gaps 7c, 7d |
+| `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → decode thread → execute → commit into the chain DB, serving provider) — known gaps 7c, 7d, 7e |
 | `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-rpctest` (user JSON-RPC over HTTP, item 5d), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
@@ -315,14 +315,14 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    ✅ Lazy, proof-checked witness reads in State (item 3).
    Full review: /home/eth/zest-vectors/review-argon-2026-11-07.md (outside the repo).
 4. **Disk-store speed**: ~52 ms/block on the synthetic bench with 2 threads (was ~130 single-threaded;
-   44 ms in RAM; breakdown in README). Left: leaf refs in records, batch hashing in the disk builder.
+   44 ms in RAM; breakdown in README). Left: leaf refs in records. ✅ Batch hashing in the disk builder (11-08,
+   item 7e: a branch's single-leaf children go through one `keccakMany`).
    ✅ Overlapped commit (11-07, opt-in `Options.overlap_sync`): with 30 ms of "execution" between blocks the
    ~19 ms fsync is fully hidden (commit 1.1 ms, wait 0.0 ms); without a gap it only moves into `apply`.
    To use it for real, turn it on where blocks are imported (`zest-import`/the future node), not in tests.
    ✅ 4-way Keccak exists (11-07, `keccak.keccakMany`, AVX2-only module, see README);
-   the in-memory `mpt.Trie` uses it, `src/db/builder.zig` does not yet: `Builder.node`'s branch loop
-   (`while (i < items.len)`) could encode every single-leaf child group (`items[i..j].len == 1`, no
-   `ref`) into its own buffer and hash them with one `keccakMany` before encoding the branch.
+   the in-memory `mpt.Trie` uses it, and since 11-08 `src/db/builder.zig` too (single-leaf children of a
+   branch, per branch; batching across a whole level would give fuller 4-lane groups).
    Also unbatched: the witness index in `tools/import.zig` (`nodes.putAssumeCapacity(P.keccak(b), b)`
    over 15–20k independent nodes per block: ~4% of a `--repeat 4` profile, ~11% of a single run).
 5. ✅ **Engine API payload import** (11-07): `src/chain/payload.zig` (`fromJson` → `checkParams` → `toBlock` →
@@ -801,8 +801,31 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    **Disk:** chain DB at 102,800 = 2.2 GB (65 GB apparent: sparse LMDB map) — **left in place for reuse**
    (`zest-p2p-sync --db /home/eth/zest-vectors/agent26-db` resumes at 102,801).
    Open: header skeleton (not done: the unconfirmed tail is still bounded only by `lookahead` = 4,096), `chaindb.prune`
-   from the previous finalized number, faster execution (the pipeline is execution-bound: 2 cores), receipts serving
+   from the previous finalized number, faster execution (the pipeline is execution-bound: 2 cores; see 7e), receipts serving
    from pruned history, an inbound listener (Sam's call), tx gossip, snap/1.
+
+   **7e. Import throughput through the pipeline (11-08, agent 29)** — numbers in README Benchmarks ("Hoodi import
+   through the sync pipeline"). Benchmark source: `/home/eth/zest-vectors/agent29/blocks` (blocks 0..102,800 exported
+   from a copy of agent26-db; deleted at the end, re-export with `zest-p2p-sync --export DIR --db DB --last N`).
+   | change | where | effect |
+   |---|---|---|
+   | threaded interpreter dispatch | `evm/interpreter.zig` `run`: `dispatch: switch (ip[0]) { inline else => \|op\| … continue :dispatch ip[0] }`; the old body is the inner `switch (op)` (comptime-resolved per prong); `info = comptime ops[op]`, gas charged only if non-zero | 164 indirect-jump sites instead of one; Hoodi 0..8,000 exec +45–50%; mainnet-50 `instructions:u` −4.5% |
+   | decoder thread | `sync/pipeline.zig` `decodeLoop`: decodes queued blocks in order into the chunk arenas (`chunkFor` + `finalize` under `chunk_mu`); `Item.block` / `Item.err`; the executor waits for `ready()` and reports a decode error as stage `decode` at that block; `finish` releases the decoder after the executor; `Stats.decode_ns` = decoder thread, new `header_ns` | +7–10% on 0..8,000 (decode + ecrecover off the executor) |
+   | batched leaf hashing (item 4) | `db/builder.zig` `Builder.node`: single-leaf children encoded into per-level `leaf_bufs[level][nib]`, ≥ 32-byte ones hashed with one `keccak.keccakMany` | −0.25% instructions on 60k..61k; not measurable in wall time here |
+   | no storage-root read-back | `db/statedb.zig` `apply` → `applied_keys` / `applied_roots` (filled in `writeAccounts`, valid until the next `apply`); `evm/state.zig` `finalizeWith` binary-searches them (`State.applied`, cleared on finalize / rollback / unwind) instead of `getAccount` per block account | removes the post-commit `mdb_get` per changed account (3.2% of cycles in the ~33k profile) |
+   Not done / measured no-go: **parallel sender recovery** beyond the decoder thread (decode was 4–5% of a run; one
+   thread hides it); **commit cadence** (K blocks per LMDB txn): the biggest remaining lever for the state-heavy range
+   (~24k..50k: kernel writeback/faults 23%, LMDB COW memcpy 9%, one msync per block), but blocks 2..K of a batch would
+   take `apply`'s single-threaded dirty-txn path and the changeset/`commitBlock` API is per transaction — needs a
+   `Db.endBlock` (changeset + head into the open txn) and a batch `commit`, plus crash-test coverage; **prefetch**
+   (account reads in CALL are ~3.6% there) not tried. `overlap_sync` was already on in the pipeline.
+   **Benchmark pitfall:** resuming a *copy* of a cleanly closed 30k snapshot (`cp --sparse=always` or `auto`) stalled in
+   the first fsyncs (GBs of writeback per 5 s, sync thread in D state) for the base binary too, while a copy of the 60k
+   snapshot resumed normally; not investigated — window benchmarks were therefore taken from the 60k snapshot only.
+   **Also seen:** `zig build test` prints "failed command: …/test --listen=-" under the vectors test binary's stderr
+   ("RLPTests: 55 cases passed", "TrieTests: 25 cases passed") on a fresh compile, yet exits 0 (`--summary all`: 11/11
+   steps succeeded; the binary run directly: "All 2 tests passed") — the build runner echoing the command of a test
+   that wrote to stderr, not a failure.
 
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
@@ -1146,4 +1169,10 @@ mismatches all InvalidBlockHash), block 2.40M (2.28M blocks re-encoded identical
   allocation in the big switch is fragile: a change elsewhere in `run` once spilled the op-table
   pointer and cost +0.6 G instructions. After editing `run`, check `instructions:u` and look at the
   dispatch (`objdump -d`, search for `jmp *%rax`): ip, sp, gas and the stack base should be registers.
+* Since 11-08 `run` is threaded: `dispatch: switch (ip[0]) { inline else => |op| … }`, every handler ends in its own
+  `continue :dispatch ip[0]` (JUMP/JUMPI too), and the op-table entry is `comptime ops[op]`. A `continue` inside the
+  body must name the label. Check after edits: ~164 `jmp *` in each `Frame.run__func_*` (one per opcode family), not 1.
 * Never point the live validator ensemble on this host at zest.
+* There are no spare cores: the pairs handed to agents (e.g. `taskset -c 26,34`) are live validator clients'
+  cpusets (26,34 = the ethrex-lighthouse pair). Run every build / test / benchmark as `nice -n 19 taskset -c …`
+  so the clients always win; expect noisier timings and alternate old/new runs.
