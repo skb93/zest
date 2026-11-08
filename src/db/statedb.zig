@@ -304,6 +304,12 @@ pub const Db = struct {
     workers: []Worker,
     /// Time spent in `apply`, summed over calls (ns).
     timing: Timing = .{},
+    /// The last `apply`: its account keys (sorted) and each live account's resulting
+    /// storage root (what `writeAccounts` stored), so the caller can refresh cached
+    /// storage roots after the commit without reading the accounts back. In the
+    /// workers[0] arena: valid until the next `apply`.
+    applied_keys: []const Hash = &.{},
+    applied_roots: []const Hash = &.{},
     /// Changeset of the open transaction.
     pending: Pending,
     /// Off while `unwind` applies a changeset (nothing to record).
@@ -804,6 +810,9 @@ pub const Db = struct {
         // Storage roots: computed (a job), emptied (wiped), or kept (null).
         const sroots = try ar.alloc(?Hash, changes.len);
         const akeys = try ar.alloc(Hash, changes.len);
+        const out_roots = try ar.alloc(Hash, changes.len);
+        db.applied_keys = &.{};
+        db.applied_roots = &.{};
         var nkeys: usize = changes.len;
         var nstor: usize = 0;
         for (changes, sroots, akeys) |ch, *r, *k| {
@@ -858,12 +867,13 @@ pub const Db = struct {
                 changes: []const AccountChange,
                 sroots: []const ?Hash,
                 sjobs: []const Job,
+                out_roots: []Hash,
                 fn run(m: @This()) !void {
-                    try m.db.writeAccounts(m.t, m.changes, m.sroots);
+                    try m.db.writeAccounts(m.t, m.changes, m.sroots, m.out_roots);
                     for (m.sjobs) |*j| try m.db.writeRecords(m.t, j);
                 }
             };
-            db.timing.accounts += try db.runPhase(atasks, nthreads, wt, true, Rest{ .db = db, .t = wt, .changes = changes, .sroots = sroots, .sjobs = sjobs }, &db.timing.account_writes);
+            db.timing.accounts += try db.runPhase(atasks, nthreads, wt, true, Rest{ .db = db, .t = wt, .changes = changes, .sroots = sroots, .sjobs = sjobs, .out_roots = out_roots }, &db.timing.account_writes);
             try db.finishJob(&ajob);
             try db.writeRecords(wt, &ajob);
         } else {
@@ -878,11 +888,13 @@ pub const Db = struct {
             db.timing.accounts += try db.runPhase(atasks, 1, wt, false, None{}, null);
             try db.finishJob(&ajob);
             try db.writeFlat(wt, changes);
-            try db.writeAccounts(wt, changes, sroots);
+            try db.writeAccounts(wt, changes, sroots, out_roots);
             for (sjobs) |*j| try db.writeRecords(wt, j);
             try db.writeRecords(wt, &ajob);
         }
         if (db.recording) db.pending.root = ajob.root;
+        db.applied_keys = akeys;
+        db.applied_roots = out_roots;
         return ajob.root;
     }
 
@@ -939,11 +951,13 @@ pub const Db = struct {
 
     /// Account records; an unchanged storage root is read from the base.
     /// Runs before any account record of this call is written.
-    fn writeAccounts(db: *Db, t: lmdb.Txn, changes: []const AccountChange, sroots: []const ?Hash) !void {
+    fn writeAccounts(db: *Db, t: lmdb.Txn, changes: []const AccountChange, sroots: []const ?Hash, out_roots: []Hash) !void {
         var buf: [max_account_len]u8 = undefined;
-        for (changes, sroots) |ch, r| {
+        for (changes, sroots, out_roots) |ch, r, *o| {
+            o.* = trie.empty_root;
             var a = ch.account orelse continue;
             a.storage_root = r orelse if (try t.get(db.acct, &ch.key)) |v| (try decodeAccount(v)).storage_root else trie.empty_root;
+            o.* = a.storage_root;
             try t.put(db.acct, &ch.key, encodeAccount(&buf, a), 0);
         }
     }

@@ -151,6 +151,7 @@ pub fn build(b: *std.Build) void {
     p2p_step.dependOn(&b.addInstallArtifact(p2p_probe, .{}).step);
     p2p_step.dependOn(&b.addInstallArtifact(p2p_crawl, .{}).step);
     p2p_step.dependOn(&b.addInstallArtifact(p2p_sync, .{}).step);
+    b.step("sync", "Build only zig-out/bin/zest-p2p-sync").dependOn(&b.addInstallArtifact(p2p_sync, .{}).step);
 
     // Engine API server + its HTTP replay driver.
     const commit = b.option([]const u8, "commit", "8 hex digits reported by engine_getClientVersionV1") orelse "00000000";
