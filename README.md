@@ -76,7 +76,9 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    ✅ **Chain spec** (`src/chain/spec.zig`): fork schedule by timestamp, built-in mainnet (Prague, Osaka, BPO1, BPO2;
    checked against reth's `eth_config` fork id), EIP-2124 fork id; all runners and `zest-import` choose each block's
    rules from it. ✅ **Block tree** (`src/chain/tree.zig`): side chains and reorgs in memory (snapshots +
-   re-execution); disk reorgs need changesets (open).
+   re-execution) and on disk (unwind to the fork point from the per-block changesets, re-execute the other
+   branch; fork point at most 128 blocks below the store head, else `error.ReorgTooDeep` with nothing changed).
+   `zest-blocktest --db` and `zest-enginetest --db` run every chain on disk this way.
    Next: 5b full-state import into the disk store (needs a state bootstrap: snap or a reth export).
 6. 🚧 **devp2p / snap** — ✅ **RLPx groundwork** (`src/p2p/`): secp256k1 node keys, ECDH and recoverable
    signatures (libsecp256k1 `ecdh` + `recovery`), RLPx ECIES (concat KDF/SHA-256, AES-128-CTR,
@@ -249,9 +251,13 @@ Blockchain tests: `zest-blocktest --fork Osaka|Prague [--verify-root] [--db <scr
 then undoes the chain block by block from its changesets, checking every earlier header state root).
 `zig build test -Dtest-filter=changesets` runs a subset of the unit tests.
 
-Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague [--verify-root] [--negative] <dir>`
+Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague [--verify-root] [--negative] [--db <scratch> [--cold] [--record-min N]] <dir>`
 (`--negative` also submits corrupted copies of every valid payload — flipped `blockHash`, dropped / extra /
-reordered blob versioned hashes — which must all be INVALID with the state untouched).
+reordered blob versioned hashes — which must all be INVALID with the state untouched; `--db` as for blocktest).
+
+Side chains: EEST has none for Prague/Osaka, so `python3 -I tools/sidechain-fixtures.py blockchain_tests|blockchain_tests_engine
+<fixtures dir> <scratch out> --network Osaka` pairs real tests that share a genesis into forked chains (A's blocks,
+then B's, head on either tip); run the runners (in memory and `--db`) over the output directory.
 
 Engine API server: `zest-engine --jwt-secret <hex file> --fixture <engine fixture.json> [--case <name>] [--port 8551]`
 (127.0.0.1 unless `--addr` + `--allow-non-loopback`; `--exit-on-stdin-eof` for test drivers). Over HTTP:

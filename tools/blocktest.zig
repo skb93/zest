@@ -18,14 +18,18 @@
 //! `--unwind` finally undoes the chain block by block from its changesets
 //! (`Db.unwind`) and requires every earlier block's header state root (and
 //! the genesis root) from the from-scratch root of the flat tables, plus
-//! `checkRecords`, at each step.
+//! `checkRecords`, at each step. The pre-state is the store's base
+//! (`State.finalizeBase` at the genesis number/hash), every block is committed
+//! under its own number and hash (`State.finalizeBlockAs`), and side chains
+//! reorg through the changesets (`chain.tree`: unwind to the fork point,
+//! re-execute the other branch).
 //!
 //! For each test: load the pre-state, then import every block in order. A
 //! block must be rejected iff the fixture says `expectException`. A valid
 //! block must reproduce every header commitment (state/tx/receipt/withdrawal
 //! roots, bloom, gas, blob gas, requests hash). A block may extend any
 //! imported block (`chain.tree`: the state is moved to its parent first; disk
-//! mode cannot reorg below the last commit and fails such a case). Finally the
+//! mode fails a case whose fork point is deeper than the changeset history). Finally the
 //! chain head must equal `lastblockhash`: the head reached by import (a child
 //! of the head, or a longer branch) or, if the fixture has side chains, any
 //! imported block it names. The fork schedule is `chain.spec.fromFixture`:
@@ -228,23 +232,18 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
         std.Io.Dir.cwd().deleteTree(ctx.io, p) catch {};
     };
     try fx.loadAlloc(gpa, ar, &st, t.get("pre").?.object);
-    if (db_path != null) {
-        _ = try st.commitRoot();
-        try st.finalizeBlock();
-    }
 
     // Genesis.
     const genesis_raw = try fx.hexBytes(ar, t.get("genesisRLP").?.string);
     const gtop = try rlp.decode(genesis_raw);
     var git = try gtop.list();
     const genesis = try blk.decodeHeader((try git.next()).?);
+    if (db_path != null) {
+        _ = try st.commitRoot();
+        try st.finalizeBase(genesis.number, genesis.hash);
+    }
     if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &genesis.state_root)) return "genesis state root mismatch";
 
-    // --unwind: state root of every committed block (the pre-state is block 0).
-    // Disk mode cannot fork (checkout off the current block needs changesets in
-    // the tree), so committed blocks are linear.
-    var roots: std.ArrayList(P.Hash) = .empty;
-    try roots.append(ar, genesis.state_root);
     // Incremental root + block undo log (no per-block state copies).
     if (db_path == null) try st.enableTracking();
     // Every imported block by hash; a block may extend any of them (side chains).
@@ -301,12 +300,11 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
         }
         if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
             return try std.fmt.allocPrint(ar, "block {d}: incremental root != from-scratch root", .{bi});
-        try st.finalizeBlock();
+        try st.finalizeBlockAs(block.header.number, block.header.hash);
         try tree.add(&block, raw.len);
         // Head while importing: a child of the head, or a longer side chain.
         if (std.mem.eql(u8, &parent.hash, &tree.head) or block.header.number > tree.header(tree.head).?.number)
             try tree.setHead(block.header.hash);
-        try roots.append(ar, block.header.state_root);
     }
 
     // Canonical head = the fixture's expectation. Without side chains it must be
@@ -323,14 +321,24 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
         // Back through every block the changesets still cover. (An open
         // transaction holds at most the empty re-apply after a rejected block.)
         db.abort();
-        const top = (try db.getHead()).?.number;
-        if (top != roots.items.len - 1) return "store head number != committed blocks";
-        const lowest = top - @min(top, db.opts.history);
+        // The store holds the head's branch: its state roots by block number.
+        const hh = tree.header(tree.head).?;
+        const sh = (try db.getHead()).?;
+        if (sh.number != hh.number or !std.mem.eql(u8, &sh.hash, &hh.hash)) return "store head != chain head";
+        const top = sh.number;
+        const roots = try ar.alloc(P.Hash, top + 1 - genesis.number);
+        var cur = hh;
+        while (true) {
+            roots[cur.number - genesis.number] = cur.state_root;
+            if (cur.number == genesis.number) break;
+            cur = tree.header(cur.parent_hash).?;
+        }
+        const lowest = @max(genesis.number, top - @min(top, db.opts.history));
         var n = top;
         while (n > lowest) {
             n -= 1;
             try st.unwind(n);
-            if (!std.mem.eql(u8, &(try db.referenceRoot(gpa)), &roots.items[n]))
+            if (!std.mem.eql(u8, &(try db.referenceRoot(gpa)), &roots[n - genesis.number]))
                 return try std.fmt.allocPrint(ar, "unwind to block {d}: state root mismatch", .{n});
             _ = try db.checkRecords(gpa);
             db.abort();

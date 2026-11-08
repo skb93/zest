@@ -12,7 +12,7 @@ State as of 2026-11-07 (commit after this file lands). Read `README.md` first.
 | `src/db/` | LMDB binding (`lmdb.zig`), stream trie builder with opaque subtrees (`builder.zig`), disk state store (`statedb.zig`) |
 | `src/chain/payload.zig` | Engine API `engine_newPayloadV4`: JSON params → payload, payload → block (blockHash + blob versioned hashes), VALID / INVALID / -32602 / -38005 |
 | `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet`, `fromFixture` (EEST networks) |
-| `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution) |
+| `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
 | `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn` (see known gaps 7). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`) |
 | `tools/` | `zest-p2p-probe`, `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP); `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
@@ -34,6 +34,8 @@ zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --verify-root .  # exer
 zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --unwind .       # + undo every block from its changeset
 zest-blocktest --fork Osaka --witness .                                   # every block again on partial tries
 zest-blocktest --fork Osaka --witness-lazy .                              # same, nothing preloaded (lazy proof reads)
+zest-enginetest --fork Osaka --db /tmp/zet --verify-root .                # engine payloads on disk (reorgs via changesets)
+python3 -I tools/sidechain-fixtures.py blockchain_tests . /tmp/sc --network Osaka   # forked chains from real tests (item 2)
 # engine tests (the same chains fed as engine_newPayloadV4 calls)
 cd ../zest-vectors/eest/fixtures/blockchain_tests_engine         && ../../../../zest/zig-out/bin/zest-enginetest --fork Prague --verify-root --negative .
 cd ../zest-vectors/eest-develop/fixtures/blockchain_tests_engine && ../../../../zest/zig-out/bin/zest-enginetest --fork Osaka --verify-root --negative .
@@ -57,7 +59,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    When a new fork is scheduled: add it to `mainnet_forks`, and the fork-id test (from reth's `eth_config`).
    Mutations: fixture switch at 15,001 → 33 Osaka blocktest + 33 enginetest failures (+ unit test); mainnet BPO2
    +1 s → 2 spec unit tests fail and `zest-import` stops with "config.json `current` … activation time".
-2. ✅ **Side chains / reorgs (in memory)** (11-07): `src/chain/tree.zig` `Tree` — imported blocks by hash, a block
+2. ✅ **Side chains / reorgs (in memory 11-07, on disk 11-08)**: `src/chain/tree.zig` `Tree` — imported blocks by hash, a block
    may extend any known block; `checkout(hash)` moves the working `State` to that block's post-state from the nearest
    ancestor snapshot (`State.clone`; base always, every `snapshot_interval`-th block) or from the current block, by
    re-executing the blocks in between (`ancestry` gives each branch its own BLOCKHASH window). `blk.execute` is
@@ -69,11 +71,41 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    blocks sealed on independent linear reference states, balances checked analytically). Mutations: replay that
    skips re-execution → 2 of 3 fail (the every-block-snapshot case never replays); checkout without the snapshot
    restore → 3 of 3 fail.
-   **Disk mode: the store can now undo blocks** (agent 12: `statedb.Db.unwind(to)` / `State.unwind(to)`, last
-   `Options.history` = 128 blocks, see the disk design notes), but the tree does not use it yet: `checkout` of anything
-   but the current block is still `error.ReorgNeedsChangesets`. Left: tree `checkout` on disk = `State.unwind` to the
-   fork point + re-execution along the new branch, and `commitBlock(number, hash)` calls from `src/chain` (today
-   `State.finalizeBlock` → `Db.commit()` numbers blocks itself with a zero hash).
+   ✅ **Disk reorgs** (11-08): the store holds exactly the chain base..`at`, every block under its real number and
+   hash — `State.finalizeBase(number, hash)` (= `Db.commitBase`: genesis / imported state, no changeset) and
+   `State.finalizeBlockAs(number, hash)` (= `Db.commitBlock`); `State.finalizeBlock()` (store-numbered, zero hash)
+   still exists for callers that don't know the block. `Tree.init`/`add`/`checkout` check the store head
+   (`error.StoreHeadMismatch`). `checkout(hash)` on disk: fork point = newest common ancestor of `at` and the target
+   (walk both by number); an open dirty txn (the empty re-apply after a rejected block) is discarded
+   (`rollbackBlock`); `State.unwind(fork)`; then the target branch's blocks are re-executed from the tree
+   (`replay`, committing each with `finalizeBlockAs`). **Limit**: the fork point must be ≤ `Options.history` (128)
+   blocks below the store head, else `error.ReorgTooDeep` before anything changes (also when `Db.unwind` finds a
+   changeset missing: `ChangesetPruned` → `ReorgTooDeep`). History does not regrow by unwinding: undone blocks'
+   changesets are deleted and the ones below were pruned against the old, higher head, so after unwinding k blocks
+   the reach is history − k until new blocks are committed. A failure part-way through an unwind (root mismatch)
+   leaves `at` = the store head. No snapshots on disk; every reorg = unwind + full re-execution of the new branch.
+   Runners: `zest-blocktest --db` and **`zest-enginetest --db <dir> [--cold] [--record-min N]`** (new) commit the
+   pre-state as base, each block as itself, and reorg through the tree; blocktest `--unwind` now takes the expected
+   roots from the head's branch (not from the import order). Unit tests ("side chain on disk: …", record_min 2,
+   cache_limit 0 so every read hits LMDB): (1) fork at block 1, B longer wins, reorgs both ways + middle of each +
+   straight down/up a branch, each step against an in-memory `Tree` on the same blocks (roots, balances, store
+   head, `checkRecords`, unwind/replay counts, changeset 2 keyed by B2's hash with prev A1); (2) history = 2:
+   A1..A4, B3..B5 off A2 (fork exactly at the limit: works), fork points 3 and 4 below → `ReorgTooDeep` with the
+   state/head unchanged, unwind 2 then A4 out of reach (pruned), forward replay still fine, a side block on an
+   out-of-reach parent cannot be imported; `Tree.init` on a wrong base → `StoreHeadMismatch`.
+   **EEST-shaped check**: `tools/sidechain-fixtures.py` pairs real EEST tests that share network + config + genesis
+   (same pre-state) into forked chains — blocktest: A's blocks then B's (B forks at genesis), `lastblockhash` = A's
+   tip (final reorg back) or B's; engine: A then B and B then A (every VALID payload becomes the head). Blocks are
+   sealed by EEST, not zest. Osaka develop: 4,625 pairs → 9,250 cases each (454 files, ~470 MB, scratch only; pairs
+   need ≥ 1 valid block per side, so these hold no invalid blocks/payloads). Results: blocktest in memory 9,250 /
+   9,250, `--db --cold --verify-root --unwind` 9,250 / 9,250; enginetest (18,536 VALID payloads) in memory and
+   `--db --cold --verify-root` 9,250 / 9,250. The 11-07 binary (`ReorgNeedsChangesets`) fails all 9,250 on disk.
+   Mutations: checkout without the unwind → both disk unit tests fail (InvalidStateRoot on re-execution) and
+   the side-chain fixtures fail 9,250 / 9,250 blocktest `--db` and 9,247 / 9,250 enginetest `--db` (blocks of
+   one branch executed on the other's state: InvalidTransaction; plain EEST is unaffected, it never forks); replay
+   committing with `finalizeBlock()` (zero hash) → both fail (`StoreHeadMismatch` at the next checkout); `ChangesetPruned` not mapped → the history test fails (StateStore instead of ReorgTooDeep).
+   Open: `zest-engine`/`Node` (`src/rpc/engine.zig`) has no `--db` yet (see 5c); finer reorgs (keep the
+   changesets of undone blocks to re-apply instead of re-execute); a reorg-depth answer for the Engine API.
 3. **Milestone 5: import from the local reth.** ✅ **5a (11-07): stateless witness import.**
    `sudo python3 -I tools/fetch-witness.py <dir> <first> <count>` → `zest-import <dir>`. reth's HTTP
    RPC has no `debug` namespace; its IPC socket (`/proc/<pid>/root/tmp/reth.ipc`, host-only) serves
@@ -135,8 +167,8 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    no versioned-hash check → **0 fixture failures** (v5.4.0 has no mismatch case; verified by decoding every
    blob tx), 20,407 with `--negative` + unit test; no -32602 requests check → 20 per fork; no rollback → 1,178 Osaka.
    ✅ **Engine API JSON-RPC server** (11-07): `src/rpc/` + `zest-engine` + `zest-rpcreplay` — see 5c below.
-   Open: SYNCING handling (unknown parents are answered, not fetched), `--db` mode in zest-enginetest (and
-   disk reorgs, item 2).
+   Open: SYNCING handling (unknown parents are answered, not fetched). ✅ `zest-enginetest --db` and disk reorgs
+   (11-08, item 2): Osaka 21,686 / 21,686 on disk with `--verify-root`.
 5c. ✅ **Engine API server** (11-07). Layers: `jwt.zig` → `jsonrpc.zig` → `engine.zig` (`Node`) → `server.zig`.
    * **Transport**: HTTP/1.1 POST, keep-alive, thread per connection, all methods under one mutex (in order).
      Binds loopback only (`isLoopback`: 127/8, ::1) unless `allow_non_loopback` / `--allow-non-loopback`.
@@ -179,7 +211,11 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      JSON with a large alloc, or snap/reth export — `zest-engine` only takes an EEST fixture today); SYNCING with
      download (devp2p, or keep unknown-parent payloads and import when the parent arrives); block building
      (`forkchoiceUpdated` attributes → payloadId, `getPayloadV5` with a tx pool and blobs bundle); persistence
-     (`--db` mode + changesets for reorgs; today everything is in memory and every block's arena is kept);
+     (`--db` mode for `Node`: the tree + changesets already reorg on disk, see item 2 — `Node` must commit the
+     pre-state with `st.finalizeBase(genesis.number, genesis.hash)` before `Tree.init`, call
+     `st.finalizeBlockAs(number, hash)` instead of `finalizeBlock()` for VALID payloads, and map
+     `Tree.checkout`'s `error.ReorgTooDeep` to an answer instead of an internal error; today everything is in
+     memory and every block's arena is kept);
      pruning below finalized; `eth_` methods a CL actually uses beyond these (`eth_getBlockByNumber` exists;
      `eth_syncing`, deposit-contract logs pre-Electra are not needed post-Prague); WebSocket/IPC transports.
 6. Perf: cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
