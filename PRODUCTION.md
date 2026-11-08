@@ -27,11 +27,14 @@ mainnet last, and mainnet only as a non-validating follower.
 - [x] Disk state store (LMDB, flat state + branch records), per-block changesets + `unwind`
 - [x] Reorgs on disk (tree ↔ `State.unwind`), real block numbers/hashes in commits (11-08; 9,250 forked EEST pairs pass on disk)
 - [x] Chain DB: headers, bodies, receipts, canonical index, tx-hash lookup, block tree persisted — agent 20
-      (`src/db/chaindb.zig`, same LMDB env + txn as the state; format v3)
+      (`src/db/chaindb.zig`, same LMDB env + txn as the state; format v4 since agent 28)
 - [x] Restart recovery: reopen at the last committed block, fork choice restored, crash test (SIGKILL loop) — agent 20
       (`Tree.open`, `zest-crashtest`; incl. `overlap_sync`)
-- [ ] Pruning: ✅ changesets ≤ finalized + side blocks that can no longer be canonical (agent 20);
-      receipts/history expiry (EIP-4444 style) still open (`chaindb.Options.receipts` has only `.keep`)
+- [x] Pruning: changesets ≤ finalized + side blocks that can no longer be canonical (agent 20; incremental
+      since agent 28: O(new blocks) per finalization); history expiry (EIP-4444 style, agent 28):
+      `chaindb.Options.history = .full | .since_block(N) | .keep_last(N)`, mainnet/Sepolia pre-merge presets
+      (geth's prune points), bounded batches at finalization + `Tree.expireHistory` catch-up, `HistoryExpired`
+      reads; receipts stored without blooms (format v4, eth/69 form). Open: the RPC/p2p mapping (HANDOFF 2b hooks)
 - [ ] `zest-engine --db` (`src/rpc/engine.zig` `Node` on the persisted tree: see HANDOFF item 2b)
 
 ## P3 — Sync
