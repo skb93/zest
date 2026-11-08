@@ -16,7 +16,7 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
 | `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`) (see known gaps 7, 7b, 7c). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`) |
-| `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`) — known gaps 7c |
+| `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider) — known gaps 7c, 7d |
 | `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
@@ -50,6 +50,8 @@ zest-statetest --fork Shanghai . ; zest-blocktest --fork Shanghai --verify-root 
 zest-txtest --fork Prague /home/eth/zest-vectors/ethereum-tests-tx/TransactionTests
 # Hoodi from genesis (network: ≤ 5 req/s to a public endpoint, blocks cached; --offline = cache only)
 zest-sync-rpc --db /scratch/hoodi-db --to 1000
+# pipelined sync (live Hoodi; resumes at the stored head) / the same pipeline offline from a block store
+zest-p2p-sync --db DBDIR --enrs enrs.txt [--serve 1] ; zest-p2p-sync --db DBDIR --source BLOCKSTORE --check-root 1 --verify-db 1
 ```
 Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`state_tests`, `blockchain_tests`,
 `blockchain_tests_engine` only). Also (item 9, not commit gates): EEST `tests@v21.0.2` in
@@ -540,10 +542,93 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    range — an inbound port (Sam's approval) would add slots from peers dialling us.
 
    Open: a listener (inbound slots: needs an open port, Sam's call), discv5 (most Hoodi CL+EL nodes are on it),
-   serving headers/bodies (we answer empty: some peers will score us down), snap/1, receipts, a pipelined
-   download → execute → `Tree.commitBlock` (chain DB) instead of the two offline steps, header skeleton for long ranges (one peer can feed us a long fork until a second peer
+   (serving headers/bodies/receipts and the pipelined download → execute → `Tree.commitBlock`: done in 7d), snap/1, header skeleton for long ranges (one peer can feed us a long fork until a second peer
    arrives; bounded by `lookahead`), consolidate ForkID onto `chain/spec.zig`, DNS lists in Zig (today: the
    Python fetcher).
+
+   **7d. One sync pipeline + serving peers (11-08, agent 26):**
+   | file | what |
+   |---|---|
+   | `sync/pipeline.zig` | `Pipeline`: the chain DB as the downloader's `Store` (`put` = enqueue a verified block; `room()` = backpressure; `head()` = executed head before the first put → resume), one executor thread (decode → `validateHeader` → `execute` → `Tree.commitBlock(.make_head)`, header+body+receipts+state in one LMDB txn), fork choice `(head, head−64, head−64)` every 2,048 blocks (prunes the tree + changesets), decoded blocks in per-256-block arenas freed once below the tree root; `failure()` (number, hash, stage, error); `provider()` = `serve.Provider` over `chaindb.Reader.begin` snapshots (`ChainView`); `blockRlp` (stored block → RLP, the base with its empty body) |
+   | `p2p/serve.zig` | serving: `Provider` / `View` interfaces, `answer` (GetBlockHeaders / GetBlockBodies / GetReceipts → `[id, [...]]`), limits, eth/69 receipts (`receipts69`), `encodeRangeUpdate`, `MemChain` (tests) |
+   | `p2p/peers.zig` (+) | `Config.provider` (Status = our head; answers from the provider; malformed request → `protocol_breach` + ban; a store error → empty answer), eth/69 BlockRangeUpdate when our head moved ≥ `range_update_blocks` (32), checked every `range_update_ms` (10 s); `Stats.served*`, `sessions_by_len` (< 1 min / 1–5 min / ≥ 5 min), `longest_session_ms` |
+   | `p2p/session.zig` (+) | `exchangeStatusAt(net, now, head)`: eth/69 `earliest..latest` + head hash, eth/68 best hash = head with the genesis TD (post-merge: difficulty 0 after genesis), fork id of the head |
+   | `p2p/testpeer.zig` (+) | `Chain.fromBlocks` (serve real block RLPs), `Options.script` (requests sent after Status, answers recorded), the client's decoded Status and its BlockRangeUpdates in `Stats` |
+   | `sync/store.zig`, `sync/download.zig` (+) | `Store.VTable.room` (optional) and the downloader's commit loop stopping at `room() == 0` |
+   | `tools/p2p_sync.zig` (+) | `--db DBDIR` pipelined mode (`--serve 0|1`, `--sync overlap|none|full`, `--source DIR` offline feed, `--check-root 1`, `--verify-db 1`), `--export DIR --db DBDIR` (chain DB → block store); caps raised to 600 dials / 5,400 s |
+
+   Pipeline rules (`sync/pipeline.zig` header): the downloader's commit point is the last block *queued*; the queue
+   holds ≤ 1,024 blocks / 128 MB (`room()` 0 → the downloader stops committing, header tasks stop `lookahead` =
+   4,096 above the commit point, so everything held is ≤ ~5k blocks above the executed head); the executor is the
+   only thread that touches `Tree` / `Db` after `start()` (the `Db` write txn is bound to the thread that began it —
+   the first version handed a txn opened on the main thread to the executor and hung; `start()` now closes it on the
+   caller's thread, `rollbackBlock` if a `commitRoot` re-apply left it dirty); a block failing decode / header rules /
+   execution / commit stops the pipeline with the state rolled back to its parent (`failure()`, later `put`s fail).
+   Fork choice every 2,048 blocks: `chaindb.prune` scans the whole `blocks` index from the start (O(stored blocks)
+   per call — fine at 2,048-block intervals, would not be per block; a `prune` that starts at the previous finalized
+   number is the follow-up for `chaindb.zig`). Restart: `Tree.open` (root = finalized or head − 128) → `Pipeline`
+   → `Store.head()` = the stored head → the downloader starts at head + 1.
+
+   Serving rules (`p2p/serve.zig` header): ≤ 1,024 headers / bodies / receipt lists per answer, 2 MiB soft limit
+   (items added while below it), ≤ 4,096 hashes looked at; headers by number on the canonical chain (skip, reverse,
+   u64 overflow → stop), by hash: that header (also a side block), continuing only if it is canonical; unknown
+   origin → empty; bodies / receipts in request order up to the first unknown hash (a prefix: reth's semantics; geth
+   skips unknown ones); eth/69 receipts `[type, status, cumulative gas, logs]` (no bloom), eth/68 the consensus
+   encodings; the base (genesis) is served with the empty body / receipts its header commits to. A malformed request
+   = `protocol_breach` + ban; a store error = empty answer. Each answer runs in its own read-only LMDB snapshot on
+   the session thread. Status: eth/69 `earliest..latest` = chain base..executed head, eth/68 best = head with the
+   genesis TD; fork id of the head (block number + timestamp). BlockRangeUpdate when the head moved ≥ 32 blocks,
+   checked every 10 s.
+
+   Tests (`zig build test`): `serve` unit tests on an in-memory chain (2,000 headers / 1,500 bodies: by number,
+   skip, reverse, beyond head, limit 0, skip overflow, the 1,024 cap, the byte limit, by hash canonical / unknown /
+   side block, every header = the canonical hash of its number; bodies in order, unknown hash → prefix / empty,
+   1,024 cap, 2 MiB cap; receipts eth/68 = stored entry, eth/69 layout field by field; malformed requests →
+   BadRequest; range update payload). Pipeline tests on a real chain (300 withdrawal-only Osaka blocks sealed on an
+   independent in-memory state, served by two scripted RLPx peers via `Chain.fromBlocks`): from genesis with queue 8
+   / chunk 8 / fork choice every 16 → stopped abruptly at ≥ 120 executed (queue dropped) → reopen → `Tree.open`
+   restores the head, `Store.head()` = it, sync to 300; each stage checks head/at, incremental + from-scratch root,
+   `chaindb.verify`, every canonical block byte-equal to the source; ≥ 5 fork-choice updates, ≥ 10 arenas freed,
+   backpressure hit, queue ≤ 8. Failure test: block 25 with a wrong state root → `failure()` = {25, execute,
+   InvalidStateRoot}, the store at 24, later `put` → PipelineFailed. Serving test: two peers see BlockRangeUpdates
+   (0..≥ 32) while we sync 0..200 from them, our Status to them announced 0; then a scripted requesting peer gets
+   our Status at 200 (+ hash) and 8 scripted requests answered from the chain DB (5 header requests incl. hash +
+   reverse + skip, beyond-head, unknown hash, limit 5000 → all 201; bodies of genesis/7/150 byte-equal; unknown
+   hash → prefix of 1; receipts).
+
+   **Live runs (Hoodi, 11-08; outbound only, no listening port, ≤ 8 dials at once, ≤ 10 sessions, ≤ 600 dials per
+   run, public IPv4 only, EIP-1459 list `all.hoodi.ethdisco.net` = 334 ENRs + discv4; DB `/home/eth/zest-vectors/agent26-db`
+   on NVMe, `--sync overlap`; `taskset -c 26,34`, host shared with other agents' builds and my own gates/mutation builds
+   during run 2):**
+   | run | live | serving | blocks | rate | sessions (≥ 5 min) | notes |
+   |---|---|---|---|---|---|---|
+   | A | ~330 s (killed by SIGKILL when the agent was paused) | off (genesis Status, empty answers) | 1..~12,168 | ~37 blocks/s, 675 Mgas/s exec | 4: 3 Geth + 1 Nethermind, none ended; 3 at 287–314 s when killed | first block committed after ~15 s (two peers needed) |
+   | B | 3,600 s | on | 12,169..102,800 (90,632) | 25.2 blocks/s, 459.7 Mgas/s wall; exec 3,169 s = 522 Mgas/s, commit 260 s, decode+header 109 s, fork choice 3.9 s (44), executor idle 59 s | 11: 8 Geth, 3 Nethermind; 8 ≥ 5 min, 1 at 1–5 min, 2 < 1 min; longest 3,583 s | resumed at the stored head after A's SIGKILL (overlap recovery, `repaired false`, 128 blocks restored, 71 ms); 600/600 dials (342 distinct): 540 `too_many_peers` at Hello/Status |
+   **Every block 1..102,800 executed with its state root, receipts root, bloom and gas exact** (no failure; Prague from
+   block 60,412 = the first block with timestamp ≥ 1742999832, per Hoodi Blockscout; zest switched rules by timestamp:
+   21-field headers, 2935 history, EIP-7685 requests). Head 102,800 `0x1a7ae186…69bbbf`, state root `0xe58f5a6b…b9e97d`.
+   Run B traffic: TCP 376 MB in / 4.1 MB out, UDP 5.4 MB in / 1.7 MB out; 974 header + 1,000 body requests (95,808
+   headers, 95,564 bodies), 0 timeouts, 0 bad data, 475 tip confirmations; 2,368 BlockRangeUpdates sent.
+   **Serving vs retention, honestly:** no peer sent us a single GetBlockHeaders/Bodies/Receipts in either run (0 served):
+   our head is ~3.9 M blocks behind theirs, nobody syncs from us. Retention was already good in run A (serving off): the
+   Geth and Nethermind peers kept the sessions because we keep requesting (the 11-08 agent-21 observation "Nethermind
+   drops a non-serving peer after ~15 s" did not recur in A: one stayed 287 s). In B, 3 Nethermind dropped us with
+   `too_many_peers` after 6–118 s and 2 Geth with `useless_peer` after 1,372 / 1,924 s (both had served us nothing:
+   idle peers once the queue was full). So: no measurable effect of serving on retention at this distance from the head;
+   the serving path is verified by the unit / scripted-peer tests, not by live requests. 
+   **Kill-resume** (recorded source: blocks 0..8,000 exported from the live DB with `--export`; `--source` feeds the same
+   pipeline offline, `--sync overlap`): 5 SIGKILLs after 4–21 s (resumed at 0, 274, 736, 1,590, 3,372, then 4,394 →
+   8,000), each reopen through the overlap recovery + `Tree.open` (never `repaired`); final head 8,000 `0x5fa6d83c…`,
+   state root `0x4c7d8cbd…e281be` = the header's = the from-scratch root of the flat state, `chaindb.verify` 8,001
+   canonical blocks / 51,601 txs indexed. Plus the live SIGKILL of run A (resumed at 12,168).
+   **Mutations:** serve the header of `num + 1` → "serve headers: …" + "serving: Status announces …" fail; ignore the
+   stored head (`put_next = 1`) → "pipeline: … reopen resumes at the head" fails (expected 124, found 0). The first
+   version of that test *hung* on the failure (the open node was never closed): now `defer n.closeIfOpen()`.
+   **Disk:** chain DB at 102,800 = 2.2 GB (65 GB apparent: sparse LMDB map) — **left in place for reuse**
+   (`zest-p2p-sync --db /home/eth/zest-vectors/agent26-db` resumes at 102,801).
+   Open: header skeleton (not done: the unconfirmed tail is still bounded only by `lookahead` = 4,096), `chaindb.prune`
+   from the previous finalized number, faster execution (the pipeline is execution-bound: 2 cores), receipts serving
+   from pruned history, an inbound listener (Sam's call), tx gossip, snap/1.
 
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each

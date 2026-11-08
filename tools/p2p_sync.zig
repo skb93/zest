@@ -1,5 +1,16 @@
 //! zest-p2p-sync: download + verify Hoodi blocks 0..N over devp2p.
 //!
+//!   zest-p2p-sync --db DBDIR [--last N] [--serve 1] [--sync overlap|none|full] [--enrs FILE]
+//!                 [--max-secs S] [--max-dials N] … [--check-root 0] [--verify-db 0]
+//!                                              # pipelined full sync: download → verify →
+//!                                              # execute → commit into the chain DB (one
+//!                                              # process, resumes at the stored head), serving
+//!                                              # headers/bodies/receipts while it runs
+//!   zest-p2p-sync --db DBDIR --source DIR [--last N]
+//!                                              # the same pipeline fed offline from a block
+//!                                              # store (`--out` / `--export` layout)
+//!   zest-p2p-sync --export DIR --db DBDIR [--last N]
+//!                                              # canonical blocks of a chain DB → block store
 //!   zest-p2p-sync --out DIR [--last 20000] [--max-secs 900] [--max-dials 300] [--max-peers 10]
 //!                 [--max-dialing 8] [--max-nodes 3000] [--confirm 1] [--verbose 0] [--enrs FILE]
 //!   zest-p2p-sync --verify DIR [--last N]      # re-check the block store offline
@@ -40,6 +51,12 @@ const Opts = struct {
     verify: ?[]const u8 = null,
     execute: ?[]const u8 = null,
     db: ?[]const u8 = null,
+    source: ?[]const u8 = null,
+    export_dir: ?[]const u8 = null,
+    serve: bool = true,
+    sync_mode: enum { overlap, none, full } = .overlap,
+    check_root: bool = false,
+    verify_db: bool = false,
     genesis: []const u8 = "/home/eth/zest-vectors/hoodi/genesis.json",
     last: u64 = 20_000,
     max_secs: i64 = 900,
@@ -274,7 +291,6 @@ fn executeStore(io: Io, arena: std.mem.Allocator, dir: []const u8, genesis_path:
     const gpa = std.heap.smp_allocator;
     const blk = zest.chain.block;
     const genesis_mod = zest.chain.genesis;
-    const statedb = zest.db.statedb;
     var fs = try sync.store.FileStore.open(gpa, io, dir);
     defer fs.close();
     const s = fs.store();
@@ -367,13 +383,21 @@ pub fn main(init: std.process.Init) !void {
         if (i + 1 >= args.len) usage();
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--out")) o.out = v else if (std.mem.eql(u8, a, "--enrs")) o.enrs = v else if (std.mem.eql(u8, a, "--verify")) o.verify = v else if (std.mem.eql(u8, a, "--execute")) o.execute = v else if (std.mem.eql(u8, a, "--db")) o.db = v else if (std.mem.eql(u8, a, "--genesis")) o.genesis = v else if (std.mem.eql(u8, a, "--last")) {
+        if (std.mem.eql(u8, a, "--source")) o.source = v else if (std.mem.eql(u8, a, "--export")) o.export_dir = v else if (std.mem.eql(u8, a, "--serve")) {
+            o.serve = !std.mem.eql(u8, v, "0");
+        } else if (std.mem.eql(u8, a, "--check-root")) {
+            o.check_root = std.mem.eql(u8, v, "1");
+        } else if (std.mem.eql(u8, a, "--verify-db")) {
+            o.verify_db = std.mem.eql(u8, v, "1");
+        } else if (std.mem.eql(u8, a, "--sync")) {
+            o.sync_mode = std.meta.stringToEnum(@TypeOf(o.sync_mode), v) orelse usage();
+        } else if (std.mem.eql(u8, a, "--out")) o.out = v else if (std.mem.eql(u8, a, "--enrs")) o.enrs = v else if (std.mem.eql(u8, a, "--verify")) o.verify = v else if (std.mem.eql(u8, a, "--execute")) o.execute = v else if (std.mem.eql(u8, a, "--db")) o.db = v else if (std.mem.eql(u8, a, "--genesis")) o.genesis = v else if (std.mem.eql(u8, a, "--last")) {
             o.last = try std.fmt.parseInt(u64, v, 10);
             last_set = true;
         } else if (std.mem.eql(u8, a, "--max-secs")) {
-            o.max_secs = @min(try std.fmt.parseInt(i64, v, 10), 1800);
+            o.max_secs = @min(try std.fmt.parseInt(i64, v, 10), 5400);
         } else if (std.mem.eql(u8, a, "--max-dials")) {
-            o.max_dials = @min(try std.fmt.parseInt(u32, v, 10), 300);
+            o.max_dials = @min(try std.fmt.parseInt(u32, v, 10), 600);
         } else if (std.mem.eql(u8, a, "--max-peers")) {
             o.max_peers = @max(1, @min(try std.fmt.parseInt(u32, v, 10), 10));
         } else if (std.mem.eql(u8, a, "--max-dialing")) {
@@ -398,6 +422,14 @@ pub fn main(init: std.process.Init) !void {
     }
     if (o.verify) |dir| {
         try verifyStore(gpa, io, dir, if (last_set) o.last else null, out);
+        return;
+    }
+    if (o.export_dir) |dir| {
+        try exportStore(gpa, io, o.db orelse usage(), dir, o.last, out);
+        return;
+    }
+    if (o.db != null and o.out == null) {
+        try runPipelined(gpa, io, arena, &o, out);
         return;
     }
     const dir = o.out orelse usage();
@@ -531,4 +563,309 @@ pub fn main(init: std.process.Init) !void {
     try out.print("traffic   udp {d} B in / {d} B out, tcp {d} B in / {d} B out; pings {d} sent / {d} pongs; requests answered empty {d}; gossip skipped {d}\n", .{ ds.udp_in, ds.udp_out, st.bytes_in, st.bytes_out, st.pings_sent, st.pongs, st.requests_answered, st.gossip_skipped });
     try out.flush();
     if (dl.committed > 0) try verifyStore(gpa, io, dir, null, out);
+}
+
+// --- pipelined sync into the chain DB ----------------------------------------------------
+
+const statedb = zest.db.statedb;
+const chaindb = zest.db.chaindb;
+const Tree = zest.chain.tree.Tree;
+const pipeline = sync.pipeline;
+
+const Node = struct {
+    db: statedb.Db,
+    st: zest.evm.State,
+    tree: Tree,
+    spec: zest.chain.spec.ChainSpec,
+    resumed: bool,
+};
+
+/// Open (or create from genesis.json) the disk node at `db_dir`.
+fn openNode(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, n: *Node, o: *const Opts, out: *Io.Writer) !void {
+    const genesis_mod = zest.chain.genesis;
+    const cwd = Io.Dir.cwd();
+    const g = try genesis_mod.parse(arena, try cwd.readFileAlloc(io, o.genesis, arena, .limited(256 << 20)));
+    n.spec = g.spec;
+    const db_path = try std.fmt.allocPrintSentinel(arena, "{s}", .{o.db.?}, 0);
+    try cwd.createDirPath(io, db_path);
+    n.db = try statedb.Db.open(gpa, db_path, .{ .overlap_sync = o.sync_mode == .overlap, .lmdb = .{ .no_sync = o.sync_mode == .none, .map_size = 1 << 36 } });
+    n.st = zest.evm.State.init(gpa);
+    n.st.attach(&n.db);
+    try n.st.enableTracking();
+    if (try n.db.getHead()) |h| {
+        const t0 = nowMs(io);
+        n.tree = try Tree.open(gpa, &n.spec, &n.st, .{});
+        n.resumed = true;
+        try out.print("db        {s}: resumed at block {d} (0x{x}), {d} blocks restored into the tree, repaired {}, {d} ms\n", .{ o.db.?, h.number, &h.hash, n.tree.restored, n.tree.repaired, nowMs(io) - t0 });
+    } else {
+        try genesis_mod.loadAlloc(gpa, arena, &n.st, g.alloc);
+        const root = try n.st.commitRoot();
+        const genesis = try genesis_mod.header(arena, &g, root);
+        if (!std.mem.eql(u8, &genesis.hash, &hoodi.genesis_hash)) return error.GenesisMismatch;
+        try Tree.commitBase(&n.st, &genesis);
+        n.tree = try Tree.init(gpa, &n.spec, &n.st, genesis, 0);
+        n.resumed = false;
+        try out.print("db        {s}: new, genesis {d} accounts, state root 0x{x}, hash 0x{x} (= Hoodi)\n", .{ o.db.?, g.alloc.count(), &root, &genesis.hash });
+    }
+    try out.flush();
+}
+
+fn closeNode(n: *Node) void {
+    n.tree.deinit();
+    n.st.deinit();
+    n.db.close();
+}
+
+fn plProgress(out: *Io.Writer, io: Io, t0: i64, pl: *pipeline.Pipeline, start: u64, m: ?*peers.Manager, dl: ?*const sync.download.Downloader) !void {
+    const s = pl.snapshot();
+    const secs = @as(f64, @floatFromInt(nowMs(io) - t0)) / 1000.0;
+    const ex = @as(f64, @floatFromInt(s.stats.exec_ns)) / 1e9;
+    try out.print("[{d:>6.1}s] head {d} (+{d}, {d:.1} blocks/s) | {d:.1} Mgas/s exec, {d:.2} ms/block exec, {d:.2} commit | queue {d} ({d} kB), full {d} | tx {d}", .{
+        secs,                                                                             s.head.number, s.head.number - start, @as(f64, @floatFromInt(s.head.number - start)) / @max(secs, 0.001),
+        if (ex > 0) @as(f64, @floatFromInt(s.stats.gas)) / 1e6 / ex else 0,              if (s.stats.blocks > 0) ex * 1000 / @as(f64, @floatFromInt(s.stats.blocks)) else 0,
+        if (s.stats.blocks > 0) @as(f64, @floatFromInt(s.stats.commit_ns)) / 1e6 / @as(f64, @floatFromInt(s.stats.blocks)) else 0, s.queued,
+        s.queued_bytes / 1024,                                                            s.stats.full,
+        s.stats.txs,
+    });
+    if (m) |mm| {
+        const c = mm.counts();
+        const st = mm.stats;
+        try out.print(" | peers {d} dialing {d} dials {d}/{d} cands {d} fresh {d} | dl linked {d} confirmed {d} queued {d} | served h/b/r {d}/{d}/{d}", .{ c.established, c.dialing, st.attempts, mm.cfg.max_dial_attempts, c.candidates, c.fresh, dl.?.linkedEnd(), dl.?.confirmed_end, dl.?.committed, st.served[0], st.served[1], st.served[2] });
+    }
+    try out.print("\n", .{});
+    if (m) |mm| for (0..mm.slots.len) |i| {
+        const sl = mm.slotCopy(i);
+        if (!sl.used) continue;
+        try out.print("            {f}:{d} \"{s}\" eth/{d} head {d} score {d} served {d} up {d} s\n", .{ sl.node.ip, sl.node.tcp, sl.client(), sl.eth_version, sl.latest, sl.score, sl.served, @divFloor(mm.nowMs() - sl.connected_ms, 1000) });
+    };
+    try out.flush();
+}
+
+fn plSummary(out: *Io.Writer, pl: *pipeline.Pipeline, start: u64, wall_s: f64) !void {
+    const s = pl.snapshot();
+    const st = s.stats;
+    const ex = @as(f64, @floatFromInt(st.exec_ns)) / 1e9;
+    const busy = @as(f64, @floatFromInt(st.decode_ns + st.exec_ns + st.commit_ns + st.fc_ns)) / 1e9;
+    try out.print("pipeline  blocks {d}..{d} executed + committed ({d} new), {d} txs, {d} gas; {d:.1} blocks/s and {d:.1} Mgas/s over {d:.1} s wall; exec {d:.1} s ({d:.1} Mgas/s), decode+header {d:.1} s, commit {d:.1} s, fork choice {d:.1} s ({d} updates), executor idle {d:.1} s; queue max {d}, downloader held back {d} times; head 0x{x}\n", .{
+        start + 1,                                                start + st.blocks,                                                       st.blocks,                                               st.txs,           st.gas,
+        @as(f64, @floatFromInt(st.blocks)) / @max(wall_s, 0.001), @as(f64, @floatFromInt(st.gas)) / 1e6 / @max(wall_s, 0.001),              wall_s,                                                  ex,               if (ex > 0) @as(f64, @floatFromInt(st.gas)) / 1e6 / ex else 0,
+        @as(f64, @floatFromInt(st.decode_ns)) / 1e9,              @as(f64, @floatFromInt(st.commit_ns)) / 1e9,                             @as(f64, @floatFromInt(st.fc_ns)) / 1e9,                 st.fc_updates,    @as(f64, @floatFromInt(st.idle_ns)) / 1e9,
+        st.queue_max,                                             st.full,                                                                 &s.head.hash,
+    });
+    _ = busy;
+    if (pl.failure()) |f| try out.print("FAIL      block {d} (0x{x}) at {t}: {t}\n", .{ f.number, &f.hash, f.stage, f.err });
+}
+
+fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *const Opts, out: *Io.Writer) !void {
+    var n: Node = undefined;
+    try openNode(gpa, io, arena, &n, o, out);
+    defer closeNode(&n);
+    const pl = try pipeline.Pipeline.init(gpa, io, &n.spec, &n.tree, .{});
+    defer pl.deinit();
+    try pl.start();
+    const start = pl.head().number;
+    if (start >= o.last) {
+        try out.print("          head {d} ≥ target {d}: nothing to do\n", .{ start, o.last });
+        pl.stop();
+        try finishNode(io, &n, pl, o, out);
+        return;
+    }
+    const t0 = nowMs(io);
+    const deadline = t0 + o.max_secs * 1000;
+    var next_report = t0 + 10_000;
+
+    if (o.source) |src| {
+        // Offline: blocks from a FileStore (e.g. `--export`), same pipeline.
+        var fs = try sync.store.FileStore.open(gpa, io, src);
+        defer fs.close();
+        const s = pl.store();
+        const top = @min(o.last, (fs.store().head() orelse return error.EmptyStore).number);
+        try out.print("source    {s}: blocks to {d}; feeding {d}..{d}\n", .{ src, fs.store().head().?.number, start + 1, top });
+        try out.flush();
+        var next = start + 1;
+        while (next <= top and nowMs(io) < deadline) {
+            if (pl.failure() != null) break;
+            if (s.room() == 0) {
+                pl.waitDrained(50);
+            } else {
+                const b = (try fs.store().get(gpa, next)).?;
+                defer gpa.free(b);
+                const h = try sync.store.blockHash(b);
+                s.put(next, h, b) catch break;
+                next += 1;
+            }
+            if (nowMs(io) >= next_report) {
+                try plProgress(out, io, t0, pl, start, null, null);
+                next_report += 10_000;
+            }
+        }
+        _ = pl.finish();
+        try plProgress(out, io, t0, pl, start, null, null);
+        try plSummary(out, pl, start, @as(f64, @floatFromInt(nowMs(io) - t0)) / 1000.0);
+        try finishNode(io, &n, pl, o, out);
+        return;
+    }
+
+    const now_s: u64 = @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+    const fid = forkid.forkId(&hoodi.schedule, std.math.maxInt(u64), now_s);
+    try out.print("hoodi     network {d}, genesis 0x{x}, fork id now 0x{x}/{d}; serving {s}\n", .{ hoodi.network_id, &hoodi.genesis_hash, &fid.hash, fid.next, if (o.serve) "on (Status = our head, headers/bodies/receipts from the chain DB, BlockRangeUpdate)" else "OFF (genesis-only Status, empty answers)" });
+    try out.print("limits    {d} s, {d} dials, {d} sessions, {d} concurrent dials, {d} discovery nodes; outbound only; target {d}\n", .{ o.max_secs, o.max_dials, o.max_peers, o.max_dialing, o.max_nodes, o.last });
+    try out.flush();
+    const sk = try p2p.secp.generateSecretKey(io);
+    const net: p2p.session.Network = .{ .network_id = hoodi.network_id, .schedule = &hoodi.schedule, .genesis_td = hoodi.genesis_td };
+    const m = try peers.Manager.init(gpa, io, .{
+        .net = net,
+        .sk = sk,
+        .client_id = client_id,
+        .max_dialing = o.max_dialing,
+        .max_peers = o.max_peers,
+        .max_dial_attempts = o.max_dials,
+        .need_from = @max(start + 1, 1),
+        .need_to = o.last,
+        .verbose = o.verbose,
+        .provider = if (o.serve) pl.provider() else null,
+    });
+    defer m.deinit();
+    var dl = sync.download.Downloader.init(gpa, io, m, pl.store(), .{ .genesis_hash = hoodi.genesis_hash, .last = o.last, .confirm = o.confirm, .lookahead = 4096 });
+    defer dl.deinit();
+    if (o.enrs) |path| try addEnrs(io, arena, m, path, out);
+    var d: Discovery = .{ .gpa = gpa, .io = io, .sk = sk, .mgr = m, .max_nodes = o.max_nodes };
+    const dt = try std.Thread.spawn(.{}, Discovery.run, .{&d});
+    var dl_err: ?anyerror = null;
+    while (!dl.done() and nowMs(io) < deadline) {
+        if (pl.failure() != null) break;
+        _ = dl.step(100) catch |e| {
+            dl_err = e;
+            break;
+        };
+        if (nowMs(io) >= next_report) {
+            try plProgress(out, io, t0, pl, start, m, &dl);
+            next_report += 10_000;
+        }
+        const c = m.counts();
+        if (c.established == 0 and c.dialing == 0 and m.stats.attempts >= o.max_dials) {
+            try out.print("          dial budget spent and no sessions left: stopping\n", .{});
+            break;
+        }
+    }
+    // Downloaded to the target: keep serving while the executor catches up.
+    while (dl.done() and pl.failure() == null and pl.head().number < o.last and nowMs(io) < deadline) {
+        pl.waitDrained(1000);
+        m.tick();
+        if (nowMs(io) >= next_report) {
+            try plProgress(out, io, t0, pl, start, m, &dl);
+            next_report += 10_000;
+        }
+    }
+    const t_end = nowMs(io);
+    d.stop.store(true, .release);
+    dt.join();
+    m.stop();
+    pl.stop(); // drop what is still queued (it is re-downloaded on the next run)
+    try plProgress(out, io, t0, pl, start, m, &dl);
+    const wall = @as(f64, @floatFromInt(t_end - t0)) / 1000.0;
+    try out.print("\nsummary   {d:.1} s live\n", .{wall});
+    if (dl_err) |e| try out.print("          downloader error: {s}\n", .{@errorName(e)});
+    try plSummary(out, pl, start, wall);
+    try netSummary(out, m, &dl, &d);
+    try finishNode(io, &n, pl, o, out);
+}
+
+fn finishNode(io: Io, n: *Node, pl: *pipeline.Pipeline, o: *const Opts, out: *Io.Writer) !void {
+    _ = io;
+    const gpa = std.heap.smp_allocator;
+    const h = pl.head();
+    const hh = n.tree.header(n.tree.head).?;
+    try out.print("db        head {d} 0x{x}, state root 0x{x} (header); tree at = head: {}\n", .{ h.number, &h.hash, &hh.state_root, std.mem.eql(u8, &n.tree.at, &n.tree.head) });
+    if (o.check_root) {
+        const r = try n.db.referenceRoot(gpa);
+        try out.print("          from-scratch root of the flat state 0x{x}: {s}\n", .{ &r, if (std.mem.eql(u8, &r, &hh.state_root)) "= head state root" else "MISMATCH" });
+    }
+    if (o.verify_db) {
+        var a = std.heap.ArenaAllocator.init(gpa);
+        defer a.deinit();
+        const v = try chaindb.verify(&n.db, a.allocator(), .{});
+        try out.print("          chaindb.verify: {d} canonical blocks, {d} txs indexed, {d} stored, state head {d}\n", .{ v.canonical, v.txs, v.stored, v.state_head.number });
+    }
+    try out.flush();
+}
+
+/// Canonical blocks 0..last of the chain DB → a FileStore (an offline block source).
+fn exportStore(gpa: std.mem.Allocator, io: Io, db_dir: []const u8, dir: []const u8, last: u64, out: *Io.Writer) !void {
+    const db_path = try std.fmt.allocPrintSentinel(gpa, "{s}", .{db_dir}, 0);
+    defer gpa.free(db_path);
+    var db = try statedb.Db.open(gpa, db_path, .{ .lmdb = .{ .map_size = 1 << 36 } });
+    defer db.close();
+    var fs = try sync.store.FileStore.open(gpa, io, dir);
+    defer fs.close();
+    const s = fs.store();
+    const r = try chaindb.Reader.begin(&db);
+    defer r.end();
+    var i: u64 = if (s.head()) |h| h.number + 1 else 0;
+    var n: u64 = 0;
+    while (i <= last) : (i += 1) {
+        const hash = try r.canonicalHash(i) orelse break;
+        const b = (try pipeline.blockRlp(gpa, r, &hash)).?;
+        defer gpa.free(b);
+        try s.put(i, hash, b);
+        n += 1;
+    }
+    try s.flush();
+    try out.print("export    {d} blocks → {s} (head {d})\n", .{ n, dir, if (s.head()) |h| h.number else 0 });
+}
+
+fn addEnrs(io: Io, arena: std.mem.Allocator, m: *peers.Manager, path: []const u8, out: *Io.Writer) !void {
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 << 20));
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    var n_ok: usize = 0;
+    var n_bad: usize = 0;
+    var n_other: usize = 0;
+    while (lines.next()) |line| {
+        const l = std.mem.trim(u8, line, " \t");
+        if (!std.mem.startsWith(u8, l, "enr:")) continue;
+        var buf: [p2p.enr.max_size]u8 = undefined;
+        const rec = p2p.enr.decodeText(&buf, l) catch {
+            n_bad += 1;
+            continue;
+        };
+        const r = rec.record;
+        const e = r.eth orelse {
+            n_other += 1;
+            continue;
+        };
+        if (!forkid.isChainHash(&hoodi.schedule, e.hash) or r.ip4 == null or r.tcp == null) {
+            n_other += 1;
+            continue;
+        }
+        if (m.addCandidate(.{ .ip = .v4(r.ip4.?), .udp = r.udp orelse 0, .tcp = r.tcp.?, .id = r.pubkey }, r.seq)) n_ok += 1;
+    }
+    try out.print("enrs      {s}: {d} Hoodi candidates added, {d} not Hoodi / no tcp, {d} bad records\n", .{ path, n_ok, n_other, n_bad });
+    try out.flush();
+}
+
+fn netSummary(out: *Io.Writer, m: *peers.Manager, dl: *const sync.download.Downloader, d: *Discovery) !void {
+    const ds = d.stats();
+    const st = m.stats;
+    try out.print("discovery bootnodes bonded {d}/{d}, nodes {d}, bonded {d}, ENRs {d}, Hoodi ENRs {d}, fed to manager {d}, lookups {d}{s}{s}\n", .{
+        ds.boot_bonded, hoodi.bootnodes.len, ds.nodes, ds.bonded, ds.enrs, ds.hoodi, ds.fed, ds.lookups, if (ds.err != null) ", error " else "", if (ds.err) |e| @errorName(e) else "",
+    });
+    try out.print("dials     {d} attempts to {d} distinct nodes (candidates {d}, refused as non-public/self {d}); sessions established {d}\n", .{ st.attempts, st.distinct, st.candidates_added, st.candidates_rejected, st.established_total });
+    try out.print("          outcomes:", .{});
+    inline for (@typeInfo(peers.DialOutcome).@"enum".field_names, 0..) |nm, k| {
+        if (st.outcomes[k] > 0) try out.print(" {s}={d}", .{ nm, st.outcomes[k] });
+    }
+    try out.print("\n", .{});
+    try printReasons(out, "disconnect received while dialling", &st.dc_dial);
+    try printReasons(out, "disconnect received in session", &st.dc_session);
+    try printReasons(out, "disconnect sent by us", &st.dc_sent);
+    try out.print("          sessions dropped without Disconnect {d}; bans {d}; evictions {d}\n", .{ st.dropped, st.bans, st.evictions });
+    try out.print("retention sessions by length: < 1 min {d}, 1–5 min {d}, ≥ 5 min {d}; longest {d} s\n", .{ st.sessions_by_len[0], st.sessions_by_len[1], st.sessions_by_len[2], @divFloor(st.longest_session_ms, 1000) });
+    try out.print("serving   requests answered: headers {d}, bodies {d}, receipts {d} ({d} with no items), {d} items, {d} B; store errors {d}; BlockRangeUpdates sent {d}; other requests answered empty {d}\n", .{ st.served[0], st.served[1], st.served[2], st.served_empty, st.served_items, st.served_bytes, st.serve_errors, st.range_updates_sent, st.requests_answered });
+    try out.print("clients   (name: sessions / requests served / bad / timeouts)\n", .{});
+    for (m.clients.keys(), m.clients.values()) |k, v| try out.print("            {s:<24} {d} / {d} / {d} / {d}\n", .{ k, v.dials_ok, v.served, v.bad, v.timeouts });
+    const s = dl.stats;
+    try out.print("download  header reqs {d} ({d} headers), body reqs {d} ({d} bodies, {d} empty skipped), timeouts {d}, gone {d}, empty {d}, short {d}, requeued {d}\n", .{ s.header_reqs, s.headers_ok, s.body_reqs, s.bodies_ok, s.bodies_skipped_empty, s.timeouts, s.gone, s.empty, s.short, s.requeued });
+    try out.print("          bad headers {d}, bad bodies {d}{s}{s}, link failures {d}, rollbacks {d}, tip confirms {d}; txs {d}, withdrawals {d}; eth payload {d} B\n", .{ s.bad_headers, s.bad_bodies, if (s.last_bad != null) " (last " else "", if (s.last_bad) |e| @errorName(e) else "", s.link_fail, s.rollbacks, s.confirms, s.txs, s.withdrawals, s.payload_bytes });
+    try out.print("traffic   udp {d} B in / {d} B out, tcp {d} B in / {d} B out; pings {d} sent / {d} pongs; gossip skipped {d}\n", .{ ds.udp_in, ds.udp_out, st.bytes_in, st.bytes_out, st.pings_sent, st.pongs, st.gossip_skipped });
+    try out.flush();
 }

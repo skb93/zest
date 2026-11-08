@@ -1,5 +1,6 @@
-//! Where the downloader puts verified blocks: a small interface (`Store`) so the real chain
-//! DB (src/db) can replace the stand-ins here.
+//! Where the downloader puts verified blocks: a small interface (`Store`). The node's store
+//! is the chain DB behind the execution pipeline (`pipeline.zig`: blocks are queued, executed
+//! and committed with their state); the stand-ins here keep raw blocks.
 //!
 //! `FileStore` (a directory):
 //!   blocks.rlp  — block RLPs `[header, txs, ommers, withdrawals]` back to back, block 0 first
@@ -29,6 +30,9 @@ pub const Store = struct {
         /// The block RLP (caller frees), null if absent.
         get: *const fn (*anyopaque, gpa: Allocator, number: u64) anyerror!?[]u8,
         flush: *const fn (*anyopaque) anyerror!void,
+        /// How many more blocks `put` takes right now (backpressure: the downloader stops
+        /// committing at 0 and resumes later). Null = unbounded.
+        room: ?*const fn (*anyopaque) usize = null,
     };
 
     pub fn put(self: Store, number: u64, hash: [32]u8, block: []const u8) !void {
@@ -42,6 +46,9 @@ pub const Store = struct {
     }
     pub fn flush(self: Store) !void {
         return self.vt.flush(self.ptr);
+    }
+    pub fn room(self: Store) usize {
+        return if (self.vt.room) |f| f(self.ptr) else std.math.maxInt(usize);
     }
 };
 

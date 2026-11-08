@@ -96,6 +96,29 @@ pub const Chain = struct {
         return c;
     }
 
+    /// A chain of real block RLPs `[header, txs, ommers, withdrawals]` (block 0 first).
+    pub fn fromBlocks(gpa: Allocator, blocks: []const []const u8) !Chain {
+        var c: Chain = .{ .arena = .init(gpa), .headers = undefined, .bodies = undefined, .schedule = undefined };
+        errdefer c.arena.deinit();
+        const ar = c.arena.allocator();
+        c.headers = try ar.alloc(eth.Header, blocks.len);
+        c.bodies = try ar.alloc([]const u8, blocks.len);
+        for (blocks, 0..) |b, i| {
+            const raw = try ar.dupe(u8, b);
+            var it = try (try rlp.validate(raw)).list();
+            const h = (try it.next()).?;
+            c.headers[i] = try eth.parseHeader(h);
+            const rest = raw[@intFromPtr(h.raw.ptr) - @intFromPtr(raw.ptr) + h.raw.len ..];
+            var body: std.ArrayList(u8) = .empty;
+            try rlp.appendListHeader(&body, ar, rest.len);
+            try body.appendSlice(ar, rest);
+            c.bodies[i] = body.items;
+            try c.by_hash.put(ar, c.headers[i].hash, @intCast(i));
+        }
+        c.schedule = .{ .genesis = c.headers[0].hash, .blocks = &.{}, .times = &.{} };
+        return c;
+    }
+
     pub fn deinit(self: *Chain) void {
         self.arena.deinit();
     }
@@ -144,7 +167,15 @@ pub const Options = struct {
     delay_ms: u32 = 0,
     bad_at: u64 = 100,
     eth68: bool = false,
+    /// eth messages (code relative to the eth offset, payload) sent to the client right after
+    /// Status, one at a time: each answer is recorded (`Server.answers`) before the next.
+    script: []const ScriptMsg = &.{},
 };
+
+pub const ScriptMsg = struct { code: u64, payload: []const u8 };
+
+/// An answer the client gave to a scripted request (gpa-owned payload).
+pub const Recorded = struct { code: u64, payload: []u8 };
 
 pub const Stats = struct {
     conns: u32 = 0,
@@ -153,6 +184,10 @@ pub const Stats = struct {
     header_reqs: u32 = 0,
     body_reqs: u32 = 0,
     pings: u32 = 0,
+    /// The client's Status (decoded) and the BlockRangeUpdates it sent (eth/69).
+    client_status: ?proto.Status = null,
+    range_updates: u32 = 0,
+    last_range: [2]u64 = .{ 0, 0 },
 };
 
 pub const Server = struct {
@@ -170,6 +205,7 @@ pub const Server = struct {
     st: Stats = .{},
     conns: [16]?Io.net.Stream = @splat(null),
     threads: [16]?std.Thread = @splat(null),
+    answers: std.ArrayList(Recorded) = .empty,
 
     /// Heap-allocated (threads keep a pointer to it); `stop` frees it.
     pub fn start(gpa: Allocator, io: Io, chain: *const Chain, opts: Options, seed: u8) !*Server {
@@ -205,6 +241,8 @@ pub const Server = struct {
         self.mu.unlock(self.io);
         for (self.threads) |t| if (t) |x| x.join();
         self.listener.deinit(self.io);
+        for (self.answers.items) |a| self.gpa.free(a.payload);
+        self.answers.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
@@ -263,6 +301,11 @@ pub const Server = struct {
         c.compress = true;
         const sm = try c.read();
         if (sm.code != proto.MsgId.base) return error.ExpectedStatus;
+        if (proto.decodeStatus(sm.payload, if (self.opts.eth68) 68 else 69)) |cs| {
+            self.mu.lockUncancelable(io);
+            self.st.client_status = cs;
+            self.mu.unlock(io);
+        } else |_| {}
         const ch = self.chain;
         const n = ch.headers.len;
         const fid = forkid.forkId(&ch.schedule, n, 0);
@@ -277,8 +320,34 @@ pub const Server = struct {
             defer gpa.free(q);
             try c.write(proto.MsgId.base + eth.Code.get_block_headers, q);
         }
+        var script_i: usize = 0;
+        var waiting = false;
         while (true) {
+            if (!waiting and script_i < self.opts.script.len) {
+                const q = self.opts.script[script_i];
+                try c.write(proto.MsgId.base + q.code, q.payload);
+                waiting = true;
+            }
             const m = c.read() catch return;
+            if (waiting and m.code >= proto.MsgId.base and m.code - proto.MsgId.base == self.opts.script[script_i].code + 1) {
+                const copy = try gpa.dupe(u8, m.payload);
+                self.mu.lockUncancelable(io);
+                self.answers.append(gpa, .{ .code = m.code - proto.MsgId.base, .payload = copy }) catch gpa.free(copy);
+                self.mu.unlock(io);
+                script_i += 1;
+                waiting = false;
+                continue;
+            }
+            if (m.code == proto.MsgId.base + eth.Code.block_range_update) {
+                var it = (rlp.decode(m.payload) catch return error.BadRange).list() catch return error.BadRange;
+                const a = ((it.next() catch return error.BadRange) orelse return error.BadRange).uint(u64) catch return error.BadRange;
+                const b = ((it.next() catch return error.BadRange) orelse return error.BadRange).uint(u64) catch return error.BadRange;
+                self.mu.lockUncancelable(io);
+                self.st.range_updates += 1;
+                self.st.last_range = .{ a, b };
+                self.mu.unlock(io);
+                continue;
+            }
             if (m.code == proto.MsgId.disconnect) {
                 self.mu.lockUncancelable(io);
                 self.st.got_disconnect = true;
