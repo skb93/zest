@@ -1,0 +1,497 @@
+//! discv4 over UDP: one socket, single-threaded. Bonding (endpoint proof), FindNode lookups
+//! (α = 3, k = 16), ENR requests (EIP-868), and replies to the peers we talk to.
+//!
+//! Contact policy (outbound client): only public unicast IPv4 endpoints are ever sent to, never
+//! our own external address (learnt from Pong `to`), and — unless `accept_unsolicited` — packets
+//! are only answered when they come from the endpoint of a node we have pinged ourselves.
+
+const std = @import("std");
+const keccak = @import("../keccak.zig").hash;
+const secp = @import("secp.zig");
+const enr = @import("enr.zig");
+const v4 = @import("discv4.zig");
+const Allocator = std.mem.Allocator;
+const Node = v4.Node;
+const Ip = v4.Ip;
+const Id = [32]u8;
+
+pub const alpha = 3;
+pub const k = v4.bucket_size;
+
+pub const Options = struct {
+    /// Answer Ping/FindNode/ENRRequest from nodes we never pinged (a listener; tests only).
+    accept_unsolicited: bool = false,
+    /// Allow loopback/private endpoints (tests only).
+    allow_private: bool = false,
+    /// Stop adding nodes learnt from Neighbors once this many are known.
+    max_nodes: usize = 200,
+};
+
+pub const Peer = struct {
+    node: Node,
+    ping_hash: ?[32]u8 = null,
+    ping_sent: i64 = 0,
+    pings_sent: u8 = 0,
+    /// Last valid Pong (ms, awake clock); 0 = never (not bonded).
+    pong_at: i64 = 0,
+    /// Last Ping from them that we answered; 0 = never.
+    they_pinged_at: i64 = 0,
+    enr_seq: ?u64 = null,
+    findnode_at: i64 = 0,
+    neighbors_pkts: u32 = 0,
+    last_neighbors_at: i64 = 0,
+    enr_req_hash: ?[32]u8 = null,
+    enr_req_at: i64 = 0,
+    enr: ?enr.Record = null,
+    enr_err: ?anyerror = null,
+    from_boot: bool = false,
+
+    pub fn bonded(self: *const Peer) bool {
+        return self.pong_at != 0;
+    }
+};
+
+pub const Stats = struct {
+    pkts_out: u64 = 0,
+    bytes_out: u64 = 0,
+    pkts_in: u64 = 0,
+    bytes_in: u64 = 0,
+    rejected: u64 = 0,
+    unsolicited: u64 = 0,
+    pings_answered: u64 = 0,
+    pongs: u64 = 0,
+    neighbors_pkts: u64 = 0,
+    neighbors_nodes: u64 = 0,
+    enr_ok: u64 = 0,
+    enr_bad: u64 = 0,
+    findnode_answered: u64 = 0,
+    enr_answered: u64 = 0,
+    last_reject: ?anyerror = null,
+};
+
+pub const Service = struct {
+    gpa: Allocator,
+    io: std.Io,
+    sock: std.Io.net.Socket,
+    sk: secp.SecretKey,
+    pubkey: secp.PublicKey,
+    table: v4.Table,
+    peers: std.AutoArrayHashMapUnmanaged(Id, Peer) = .empty,
+    our_enr: []u8,
+    enr_seq: u64 = 1,
+    external_ip: ?Ip = null,
+    opts: Options,
+    stats: Stats = .{},
+    /// Candidates of the running lookup (ids), fed by Neighbors.
+    lookup_cands: ?*std.ArrayList(Id) = null,
+    rbuf: [v4.max_packet + 64]u8 = undefined,
+    nodes_buf: [v4.max_neighbors]Node = undefined,
+
+    pub fn init(gpa: Allocator, io: std.Io, sk: secp.SecretKey, bind: std.Io.net.IpAddress, opts: Options) !Service {
+        const pubkey = try secp.publicKey(&sk);
+        const sock = try bind.bind(io, .{ .mode = .dgram, .protocol = .udp });
+        errdefer sock.close(io);
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .sock = sock,
+            .sk = sk,
+            .pubkey = pubkey,
+            .table = .init(&pubkey),
+            .our_enr = try enr.encode(gpa, &sk, 1, &.{}),
+            .opts = opts,
+        };
+    }
+
+    pub fn deinit(self: *Service) void {
+        self.sock.close(self.io);
+        self.peers.deinit(self.gpa);
+        self.gpa.free(self.our_enr);
+    }
+
+    pub fn nowMs(self: *const Service) i64 {
+        return @intCast(@divFloor(std.Io.Clock.awake.now(self.io).nanoseconds, std.time.ns_per_ms));
+    }
+
+    fn unixNow(self: *const Service) u64 {
+        return @intCast(@divFloor(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_s));
+    }
+
+    pub fn localPort(self: *const Service) u16 {
+        return self.sock.address.getPort();
+    }
+
+    /// May we send to this endpoint at all?
+    pub fn contactable(self: *const Service, n: *const Node) bool {
+        if (n.udp == 0) return false;
+        if (n.ip.len != 4) return false; // IPv4 socket
+        if (!self.opts.allow_private and !n.ip.isPublicV4()) return false;
+        if (self.external_ip) |e| if (e.eql(n.ip)) return false;
+        return true;
+    }
+
+    /// Record a node (bootnode or learnt). Returns its id, or null if it is us.
+    pub fn addNode(self: *Service, n: Node, boot: bool) !?Id {
+        const id = keccak(&n.id);
+        if (std.mem.eql(u8, &id, &self.table.self_id)) return null;
+        const gop = try self.peers.getOrPut(self.gpa, id);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{ .node = n, .from_boot = boot };
+            if (self.contactable(&n)) _ = self.table.add(n);
+        }
+        return id;
+    }
+
+    fn send(self: *Service, n: *const Node, p: v4.Packet) !v4.Encoded {
+        var out: [v4.max_packet]u8 = undefined;
+        const e = try v4.encode(&out, &self.sk, p);
+        const addr = n.ip.toAddress(n.udp) orelse return error.BadAddress;
+        try self.sock.send(self.io, &addr, e.bytes);
+        self.stats.pkts_out += 1;
+        self.stats.bytes_out += e.bytes.len;
+        return e;
+    }
+
+    fn exp(self: *const Service) u64 {
+        return self.unixNow() + v4.expiration_s;
+    }
+
+    fn ourEndpoint(self: *const Service) v4.Endpoint {
+        return .{ .ip = Ip.fromAddress(self.sock.address), .udp = self.localPort(), .tcp = 0 };
+    }
+
+    pub fn ping(self: *Service, id: *const Id) !void {
+        const p = self.peers.getPtr(id.*) orelse return;
+        if (!self.contactable(&p.node)) return;
+        const e = try self.send(&p.node, .{ .ping = .{ .from = self.ourEndpoint(), .to = p.node.endpoint(), .expiration = self.exp(), .enr_seq = self.enr_seq } });
+        p.ping_hash = e.hash;
+        p.ping_sent = self.nowMs();
+        p.pings_sent +|= 1;
+    }
+
+    pub fn findNode(self: *Service, id: *const Id, target: *const secp.PublicKey) !void {
+        const p = self.peers.getPtr(id.*) orelse return;
+        if (!p.bonded() or !self.contactable(&p.node)) return;
+        _ = try self.send(&p.node, .{ .find_node = .{ .target = target.*, .expiration = self.exp() } });
+        p.findnode_at = self.nowMs();
+    }
+
+    pub fn requestEnr(self: *Service, id: *const Id) !void {
+        const p = self.peers.getPtr(id.*) orelse return;
+        if (!p.bonded() or !self.contactable(&p.node)) return;
+        const e = try self.send(&p.node, .{ .enr_request = .{ .expiration = self.exp() } });
+        p.enr_req_hash = e.hash;
+        p.enr_req_at = self.nowMs();
+    }
+
+    /// Receive and handle packets until `deadline_ms` (awake clock) or the first timeout.
+    pub fn pollUntil(self: *Service, deadline_ms: i64) !void {
+        while (true) {
+            const left = deadline_ms - self.nowMs();
+            if (left <= 0) return;
+            const to: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } };
+            const msg = self.sock.receiveTimeout(self.io, &self.rbuf, to) catch |e| switch (e) {
+                error.Timeout => return,
+                else => return e,
+            };
+            self.stats.pkts_in += 1;
+            self.stats.bytes_in += msg.data.len;
+            if (msg.flags.trunc) {
+                self.stats.rejected += 1;
+                continue;
+            }
+            self.handle(msg.data, msg.from) catch |err| {
+                self.stats.rejected += 1;
+                self.stats.last_reject = err;
+            };
+        }
+    }
+
+    fn handle(self: *Service, data: []const u8, from: std.Io.net.IpAddress) !void {
+        const d = try v4.decode(data, self.unixNow(), &self.nodes_buf);
+        const id = keccak(&d.sender);
+        const from_ip = Ip.fromAddress(from);
+        const from_port = from.getPort();
+        var p = self.peers.getPtr(id);
+        const known_ep = if (p) |x| x.ping_sent != 0 and x.node.ip.eql(from_ip) and x.node.udp == from_port else false;
+        if (!known_ep) {
+            if (!self.opts.accept_unsolicited) {
+                self.stats.unsolicited += 1;
+                return;
+            }
+            if (p == null) {
+                if (d.packet != .ping) {
+                    self.stats.unsolicited += 1;
+                    return;
+                }
+                _ = try self.addNode(.{ .ip = from_ip, .udp = from_port, .tcp = d.packet.ping.from.tcp, .id = d.sender }, false);
+                p = self.peers.getPtr(id);
+            }
+        }
+        const peer = p.?;
+        const now = self.nowMs();
+        switch (d.packet) {
+            .ping => |x| {
+                const reply_to: Node = .{ .ip = from_ip, .udp = from_port, .tcp = x.from.tcp, .id = d.sender };
+                _ = try self.send(&reply_to, .{ .pong = .{ .to = reply_to.endpoint(), .ping_hash = d.hash, .expiration = self.exp(), .enr_seq = self.enr_seq } });
+                peer.they_pinged_at = now;
+                self.stats.pings_answered += 1;
+                if (!peer.bonded() and peer.ping_hash == null) try self.ping(&id);
+            },
+            .pong => |x| {
+                const want = peer.ping_hash orelse return error.UnsolicitedPong;
+                if (!std.mem.eql(u8, &want, &x.ping_hash)) return error.PongHashMismatch;
+                peer.ping_hash = null;
+                peer.pong_at = now;
+                peer.enr_seq = x.enr_seq;
+                self.stats.pongs += 1;
+                if (self.external_ip == null and x.to.ip.len == 4 and x.to.ip.isPublicV4()) self.external_ip = x.to.ip;
+            },
+            .find_node => |x| {
+                if (!peer.bonded()) return error.NotBonded;
+                var near: [12]v4.Table.Entry = undefined;
+                const got = self.table.closest(&keccak(&x.target), &near);
+                var ns: [12]Node = undefined;
+                for (got, 0..) |e, i| ns[i] = e.node;
+                _ = try self.send(&peer.node, .{ .neighbors = .{ .nodes = ns[0..got.len], .expiration = self.exp() } });
+                self.stats.findnode_answered += 1;
+            },
+            .neighbors => |x| {
+                if (peer.findnode_at == 0 or now - peer.findnode_at > 10_000) return error.UnsolicitedNeighbors;
+                peer.neighbors_pkts += 1;
+                peer.last_neighbors_at = now;
+                self.stats.neighbors_pkts += 1;
+                self.stats.neighbors_nodes += x.nodes.len;
+                for (x.nodes) |n| {
+                    if (self.peers.count() >= self.opts.max_nodes) break;
+                    const nid = keccak(&n.id);
+                    const fresh = !self.peers.contains(nid);
+                    const got = try self.addNode(n, false) orelse continue;
+                    if (fresh and self.contactable(&n)) if (self.lookup_cands) |c| try c.append(self.gpa, got);
+                }
+            },
+            .enr_request => {
+                if (!peer.bonded()) return error.NotBonded;
+                _ = try self.send(&peer.node, .{ .enr_response = .{ .request_hash = d.hash, .record = self.our_enr } });
+                self.stats.enr_answered += 1;
+            },
+            .enr_response => |x| {
+                const want = peer.enr_req_hash orelse return error.UnsolicitedEnr;
+                if (!std.mem.eql(u8, &want, &x.request_hash)) return error.EnrHashMismatch;
+                peer.enr_req_hash = null;
+                const rec = enr.decode(x.record) catch |e| {
+                    peer.enr_err = e;
+                    self.stats.enr_bad += 1;
+                    return e;
+                };
+                if (!std.mem.eql(u8, &rec.pubkey, &d.sender)) {
+                    peer.enr_err = error.EnrKeyMismatch;
+                    self.stats.enr_bad += 1;
+                    return error.EnrKeyMismatch;
+                }
+                peer.enr = rec;
+                self.stats.enr_ok += 1;
+            },
+        }
+    }
+
+    /// Ping every not-yet-bonded node in `ids`; wait (≤ timeout) for Pongs and for each bonded
+    /// node's own Ping (geth needs our Pong before it answers FindNode), or 500 ms after its Pong.
+    pub fn bond(self: *Service, ids: []const Id, timeout_ms: i64) !usize {
+        const start = self.nowMs();
+        for (ids) |*id| {
+            const p = self.peers.getPtr(id.*) orelse continue;
+            if (!p.bonded() and self.contactable(&p.node)) try self.ping(id);
+        }
+        while (self.nowMs() - start < timeout_ms) {
+            var waiting = false;
+            const now = self.nowMs();
+            for (ids) |id| {
+                const p = self.peers.getPtr(id) orelse continue;
+                if (!self.contactable(&p.node)) continue;
+                if (!p.bonded()) {
+                    waiting = true;
+                } else if (p.they_pinged_at == 0 and now - p.pong_at < 500) waiting = true;
+            }
+            if (!waiting) break;
+            try self.pollUntil(@min(start + timeout_ms, self.nowMs() + 50));
+        }
+        var n: usize = 0;
+        for (ids) |id| if (self.peers.getPtr(id)) |p| {
+            if (p.bonded()) n += 1 else p.ping_hash = null; // timed out
+        };
+        return n;
+    }
+
+    /// FindNode(target) to the bonded nodes in `ids`; wait until each answered and 300 ms passed
+    /// without another Neighbors packet, or the timeout.
+    pub fn queryNeighbors(self: *Service, ids: []const Id, target: *const secp.PublicKey, timeout_ms: i64) !void {
+        const start = self.nowMs();
+        for (ids) |*id| try self.findNode(id, target);
+        while (self.nowMs() - start < timeout_ms) {
+            var waiting = false;
+            const now = self.nowMs();
+            for (ids) |id| {
+                const p = self.peers.getPtr(id) orelse continue;
+                if (p.findnode_at < start) continue;
+                if (p.last_neighbors_at < start or now - p.last_neighbors_at < 300) waiting = true;
+            }
+            if (!waiting) break;
+            try self.pollUntil(@min(start + timeout_ms, self.nowMs() + 50));
+        }
+    }
+
+    /// ENRRequest to the bonded nodes in `ids`; wait for the answers (≤ timeout).
+    pub fn requestEnrs(self: *Service, ids: []const Id, timeout_ms: i64) !void {
+        const start = self.nowMs();
+        for (ids) |*id| try self.requestEnr(id);
+        while (self.nowMs() - start < timeout_ms) {
+            var waiting = false;
+            for (ids) |id| if (self.peers.getPtr(id)) |p| {
+                if (p.enr_req_hash != null) waiting = true;
+            };
+            if (!waiting) break;
+            try self.pollUntil(@min(start + timeout_ms, self.nowMs() + 50));
+        }
+        for (ids) |id| if (self.peers.getPtr(id)) |p| {
+            p.enr_req_hash = null;
+        };
+    }
+
+    pub const LookupResult = struct { queried: usize = 0, responded: usize = 0, rounds: usize = 0 };
+
+    /// Iterative Kademlia lookup of `target`: query α of the k closest unqueried candidates per
+    /// round until the k closest known have all been queried, `max_nodes` are known, or the
+    /// deadline passes.
+    pub fn lookup(self: *Service, target: *const secp.PublicKey, deadline_ms: i64) !LookupResult {
+        const tid = keccak(target);
+        var cands: std.ArrayList(Id) = .empty;
+        defer cands.deinit(self.gpa);
+        var queried: std.AutoHashMapUnmanaged(Id, void) = .empty;
+        defer queried.deinit(self.gpa);
+        var seed: [k]v4.Table.Entry = undefined;
+        for (self.table.closest(&tid, &seed)) |e| try cands.append(self.gpa, e.id);
+        self.lookup_cands = &cands;
+        defer self.lookup_cands = null;
+        var res: LookupResult = .{};
+        while (self.nowMs() < deadline_ms and self.peers.count() < self.opts.max_nodes) {
+            std.mem.sort(Id, cands.items, &tid, struct {
+                fn lt(t: *const Id, a: Id, b: Id) bool {
+                    return v4.closer(t, &a, &b);
+                }
+            }.lt);
+            // dedupe (sorted ⇒ equal ids adjacent)
+            var w: usize = 0;
+            for (cands.items, 0..) |c, i| {
+                if (i > 0 and std.mem.eql(u8, &c, &cands.items[w - 1])) continue;
+                cands.items[w] = c;
+                w += 1;
+            }
+            cands.shrinkRetainingCapacity(w);
+            var pick: [alpha]Id = undefined;
+            var np: usize = 0;
+            for (cands.items[0..@min(k, cands.items.len)]) |c| {
+                if (np == alpha) break;
+                if (queried.contains(c)) continue;
+                try queried.put(self.gpa, c, {});
+                pick[np] = c;
+                np += 1;
+            }
+            if (np == 0) break;
+            res.rounds += 1;
+            res.queried += np;
+            const left = deadline_ms - self.nowMs();
+            _ = try self.bond(pick[0..np], @min(1500, left));
+            try self.queryNeighbors(pick[0..np], target, @min(1500, @max(0, deadline_ms - self.nowMs())));
+            for (pick[0..np]) |id| {
+                const p = self.peers.getPtr(id).?;
+                if (p.neighbors_pkts > 0) res.responded += 1 else {
+                    // unresponsive: out of consideration (and out of the table)
+                    _ = self.table.remove(&id);
+                }
+            }
+        }
+        return res;
+    }
+};
+
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn serveThread(s: *Service, until: i64) void {
+    s.pollUntil(until) catch |e| std.debug.panic("serve: {s}", .{@errorName(e)});
+}
+
+test "loopback: bond, FindNode/Neighbors, ENR request between three nodes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const lo: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    const opts: Options = .{ .allow_private = true, .accept_unsolicited = true };
+    var a = try Service.init(gpa, io, @splat(0x11), lo, .{ .allow_private = true });
+    defer a.deinit();
+    var b = try Service.init(gpa, io, @splat(0x22), lo, opts);
+    defer b.deinit();
+    var c = try Service.init(gpa, io, @splat(0x33), lo, opts);
+    defer c.deinit();
+    const node = struct {
+        fn of(s: *const Service) Node {
+            return .{ .ip = .v4(.{ 127, 0, 0, 1 }), .udp = s.localPort(), .tcp = 0, .id = s.pubkey };
+        }
+    }.of;
+
+    // C serves while B bonds with it (B learns C into its table).
+    {
+        const t = try std.Thread.spawn(.{}, serveThread, .{ &c, c.nowMs() + 1500 });
+        defer t.join();
+        const cid = (try b.addNode(node(&c), false)).?;
+        try testing.expectEqual(@as(usize, 1), try b.bond(&.{cid}, 1000));
+        try testing.expect(b.peers.getPtr(cid).?.they_pinged_at != 0); // C pinged back (endpoint proof)
+    }
+    try testing.expectEqual(@as(usize, 1), b.table.len());
+
+    // B and C serve while A bonds with B, asks B for neighbours of A, then B's record.
+    const tb = try std.Thread.spawn(.{}, serveThread, .{ &b, b.nowMs() + 3000 });
+    defer tb.join();
+    const tc = try std.Thread.spawn(.{}, serveThread, .{ &c, c.nowMs() + 3000 });
+    defer tc.join();
+    const bid = (try a.addNode(node(&b), true)).?;
+    try testing.expectEqual(@as(usize, 1), try a.bond(&.{bid}, 1000));
+    try a.queryNeighbors(&.{bid}, &a.pubkey, 1000);
+    const cid = keccak(&c.pubkey);
+    try testing.expect(a.peers.contains(cid)); // learnt C from B's Neighbors
+    try a.requestEnrs(&.{bid}, 1000);
+    const rec = a.peers.getPtr(bid).?.enr orelse return error.NoEnr;
+    try testing.expectEqual(b.pubkey, rec.pubkey);
+    // A lookup from A reaches C too (bond + FindNode to C).
+    const res = try a.lookup(&a.pubkey, a.nowMs() + 1500);
+    try testing.expect(res.queried >= 1);
+    try testing.expect(a.peers.getPtr(cid).?.bonded());
+    try testing.expectEqual(@as(u64, 0), a.stats.rejected);
+    try testing.expectEqual(@as(u64, 0), a.stats.unsolicited);
+}
+
+test "unsolicited packets are ignored by an outbound-only service" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const lo: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var a = try Service.init(gpa, io, @splat(0x44), lo, .{ .allow_private = true });
+    defer a.deinit();
+    var b = try Service.init(gpa, io, @splat(0x55), lo, .{ .allow_private = true });
+    defer b.deinit();
+    // B pings A, but A never pinged B: A must not answer (B never bonds).
+    const aid = (try b.addNode(.{ .ip = .v4(.{ 127, 0, 0, 1 }), .udp = a.localPort(), .tcp = 0, .id = a.pubkey }, false)).?;
+    try b.ping(&aid);
+    try a.pollUntil(a.nowMs() + 300);
+    try testing.expectEqual(@as(u64, 1), a.stats.unsolicited);
+    try testing.expectEqual(@as(u64, 0), a.stats.pkts_out);
+    // Private endpoints are not contactable without allow_private.
+    var c = try Service.init(gpa, io, @splat(0x66), lo, .{});
+    defer c.deinit();
+    const n: Node = .{ .ip = .v4(.{ 192, 168, 86, 69 }), .udp = 30303, .tcp = 30303, .id = a.pubkey };
+    try testing.expect(!c.contactable(&n));
+    const nid = (try c.addNode(n, false)).?;
+    try c.ping(&nid);
+    try testing.expectEqual(@as(u64, 0), c.stats.pkts_out);
+    try testing.expectEqual(@as(usize, 0), c.table.len());
+}

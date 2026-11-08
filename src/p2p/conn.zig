@@ -29,6 +29,8 @@ pub const Conn = struct {
     compress: bool = false,
     frame: std.ArrayList(u8) = .empty,
     plain: std.ArrayList(u8) = .empty,
+    /// Bytes written to `w` (handshake + frames), for traffic accounting.
+    bytes_out: u64 = 0,
 
     pub fn deinit(self: *Conn) void {
         self.frame.deinit(self.gpa);
@@ -43,14 +45,17 @@ pub const Conn = struct {
     pub fn initiate(gpa: Allocator, io: std.Io, r: *std.Io.Reader, w: *std.Io.Writer, static_sk: secp.SecretKey, remote: secp.PublicKey) !Conn {
         var hs = try rlpx.Handshake.initRandom(io, true, static_sk);
         hs.remote_pub = remote;
-        try w.writeAll(try hs.makeAuth(io, gpa));
+        const auth = try hs.makeAuth(io, gpa);
+        try w.writeAll(auth);
         try w.flush();
         var pkt: [rlpx.max_handshake_len]u8 = undefined;
         try r.readSliceAll(pkt[0..2]);
         const n = try rlpx.packetLen(pkt[0..2].*, rlpx.legacy_ack_len);
         try r.readSliceAll(pkt[2..n]);
         try hs.handleAck(pkt[0..n]);
-        return fromHandshake(gpa, r, w, &hs);
+        var c = try fromHandshake(gpa, r, w, &hs);
+        c.bytes_out = auth.len;
+        return c;
     }
 
     /// Listen side: read auth, send ack, derive the session.
@@ -82,6 +87,7 @@ pub const Conn = struct {
         try self.frame.resize(self.gpa, rlpx.frameLen(data.items.len));
         try self.session.seal(data.items, self.frame.items);
         try self.w.writeAll(self.frame.items);
+        self.bytes_out += self.frame.items.len;
         try self.w.flush();
     }
 

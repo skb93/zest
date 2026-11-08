@@ -15,7 +15,7 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 > 0 failures. Osaka includes the fork-transition tests `PragueToOsakaAtTime15k` and the blob-parameter-only
 > transitions `OsakaToBPO1` … `BPO3ToBPO4` (fork picked per block by timestamp). Only transitions from forks
 > zest does not implement (98 `CancunToPragueAtTime15k` cases, in both suites) are reported as unsupported. Not a networked
-> node yet (devp2p groundwork only: RLPx + Hello + eth Status, see roadmap 6).
+> node yet (devp2p: RLPx, Hello, eth Status, discv4 + ENR, header/body download messages; see roadmap 6).
 
 ## Why Zig / why combined
 
@@ -91,7 +91,26 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    peer (`tools/rlpx-testpeer.py`, loopback). Against the local reth it has **not** got past TCP accept
    yet: reth sits at 99–100 of `--max-peers 100` and closes inbound connections before the auth is
    answered (ExceedsCapacity, presumably). The mainnet ForkID zest computes (`0x07c9462e`) equals reth's
-   `eth_config`. Next: discv4, eth/68 GetBlockHeaders/Bodies, snap/1, sync.
+   `eth_config`.
+   ✅ **discv4 + ENR** (`discv4.zig`, `disc.zig`, `enr.zig`): packet codec (hash ‖ sig ‖ type ‖ RLP, EIP-8
+   extras ignored, expiry), Ping/Pong with ENR seq, FindNode/Neighbors, ENRRequest/Response (EIP-868),
+   EIP-778 records (v4 scheme, sorted keys, `eth` fork-id entry), bonding, a Kademlia table (k = 16, 256
+   buckets), iterative lookup (α = 3); outbound-only contact policy (public IPv4 only, never our own
+   address, unsolicited packets ignored). Tested on the five EIP-8 discovery packets and the EIP-778 record
+   (decoded and re-encoded byte for byte), plus a three-node loopback test.
+   ✅ **eth/68+69 header/body download** (`eth.zig`, `session.zig`): GetBlockHeaders (number / hash, skip,
+   reverse) / BlockHeaders, GetBlockBodies / BlockBodies with request ids; every header is checked (count,
+   numbers, by-hash origin, parent links) and every body against its header (tx root, ommers hash,
+   withdrawals root). A session answers Ping and requests it cannot serve while waiting, and every read
+   has a deadline (`std.Io.operateTimeout`).
+   ✅ **Hoodi parameters** (`hoodi.zig`): genesis hash re-derived from eth-clients/hoodi `genesis.json`
+   (335-account state root `0xda87d7f5…`, header hash `0xbbe31286…`); current ForkID `0x23aa1351` (BPO2,
+   next 0) equals the `eth` entry of the EF bootnode and of 5–20 ENRs per live run.
+   **Live Hoodi (11-08, `zest-p2p-crawl`, 4 runs):** discovery works (200 nodes seen in 34–51 s, 98–181
+   bonded, 47–165 ENRs verified). Download **not** done live: all 18 dialled Hoodi peers completed
+   RLPx and sent `Disconnect(too_many_peers)` before Hello (one more bootnode closed TCP). Headers/bodies are
+   tested only against a scripted peer over loopback TCP so far. Next: retry when Hoodi peers have free
+   slots, snap/1, sync.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first. Until zest's own CL exists, the
    Engine API server (milestone 5) is the EL⇄CL path: an external CL could drive zest on a testnet once state

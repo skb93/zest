@@ -91,6 +91,20 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(p2p_probe);
 
+    const p2p_crawl = b.addExecutable(.{
+        .name = "zest-p2p-crawl",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/p2p_crawl.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(p2p_crawl);
+    const p2p_step = b.step("p2p", "Build only zest-p2p-probe and zest-p2p-crawl");
+    p2p_step.dependOn(&b.addInstallArtifact(p2p_probe, .{}).step);
+    p2p_step.dependOn(&b.addInstallArtifact(p2p_crawl, .{}).step);
+
     // Engine API server + its HTTP replay driver.
     const commit = b.option([]const u8, "commit", "8 hex digits reported by engine_getClientVersionV1") orelse "00000000";
     if (commit.len != 8) @panic("-Dcommit wants 8 hex digits");
