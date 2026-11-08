@@ -19,9 +19,12 @@
 //!     (`eth_blockNumber` agreeing) — only forkchoiceUpdated moves the head;
 //!   * forkchoice edge cases: unknown head → SYNCING; unknown finalized →
 //!     -38002; missing safeBlockHash → -32602; payloadAttributes with
-//!     timestamp ≤ head → -38003, malformed → -38003, valid → -32000 "payload
-//!     building not supported"; a newPayloadV4 with 3 params → -32602; then the
-//!     head is unchanged;
+//!     timestamp ≤ head → -38003, malformed → -38003, valid → VALID with a
+//!     payloadId whose getPayload (V5 for Osaka, V4 for Prague; the other
+//!     version -38005) builds on the head — or -32000 with a reason when the
+//!     chain cannot carry a block (counted as unbuildable); a newPayloadV4 with
+//!     3 params → -32602; then the head is unchanged (building leaves the
+//!     state at the head);
 //!   * in-process: the node's state at the head has the head's state root
 //!     (from scratch), and the fixture's postState hashes to it.
 //! The first case of every worker also checks authentication (no token, wrong
@@ -67,6 +70,9 @@ const Ctx = struct {
     n_error: std.atomic.Value(usize) = .init(0),
     n_fcu: std.atomic.Value(usize) = .init(0),
     n_edge: std.atomic.Value(usize) = .init(0),
+    /// fcU with valid attributes: payload built + fetched, or -32000 (unbuildable).
+    n_built: std.atomic.Value(usize) = .init(0),
+    n_unbuildable: std.atomic.Value(usize) = .init(0),
     n_auth: std.atomic.Value(usize) = .init(0),
     n_framing: std.atomic.Value(usize) = .init(0),
     n_requests: std.atomic.Value(usize) = .init(0),
@@ -125,8 +131,8 @@ pub fn main(init: std.process.Init) !void {
     for (threads, 0..) |*t, w| t.* = try std.Thread.spawn(.{ .stack_size = 256 << 20 }, worker, .{ &ctx, w, n });
     for (threads) |t| t.join();
 
-    std.debug.print("http: {d} requests, {d} server start/stops; newPayload valid {d} invalid {d} rpc-error {d}; forkchoiceUpdated {d}; edge checks {d}; auth checks {d}; framing checks {d}\n", .{
-        ctx.n_requests.raw, ctx.n_servers.raw, ctx.n_valid.raw, ctx.n_invalid.raw, ctx.n_error.raw, ctx.n_fcu.raw, ctx.n_edge.raw, ctx.n_auth.raw, ctx.n_framing.raw,
+    std.debug.print("http: {d} requests, {d} server start/stops; newPayload valid {d} invalid {d} rpc-error {d}; forkchoiceUpdated {d}; edge checks {d}; payloads built {d}, unbuildable {d}; auth checks {d}; framing checks {d}\n", .{
+        ctx.n_requests.raw, ctx.n_servers.raw, ctx.n_valid.raw, ctx.n_invalid.raw, ctx.n_error.raw, ctx.n_fcu.raw, ctx.n_edge.raw, ctx.n_built.raw, ctx.n_unbuildable.raw, ctx.n_auth.raw, ctx.n_framing.raw,
     });
 
     var node_fail = false;
@@ -404,10 +410,29 @@ fn replay(ctx: *Ctx, r: *Rpc, ar: Allocator, t: json.ObjectMap, genesis: blk.Hea
         const v = try r.call("engine_forkchoiceUpdatedV3", try fcs(ar, last, genesis_hex, genesis_hex, try attrs(ar, next_ts)));
         if (next_ts == head_ts) {
             if (errCode(v) != -38003) return "fcu(attributes, timestamp = head = 2^64-1): not -38003";
+        } else if (result(v)) |res| {
+            // A payload is built on the head: fetch it with the version of its fork.
+            const ps = res.object.get("payloadStatus") orelse return "fcu(valid attributes): no payloadStatus";
+            if (!eqlStr(str(ps.object.get("status")), "VALID")) return "fcu(valid attributes): not VALID";
+            const id = str(res.object.get("payloadId")) orelse return "fcu(valid attributes): no payloadId";
+            if (id.len != 18) return "fcu(valid attributes): payloadId is not 8 bytes";
+            const idp = try std.fmt.allocPrint(ar, "[\"{s}\"]", .{id});
+            const v5 = try r.call("engine_getPayloadV5", idp);
+            const v4 = try r.call("engine_getPayloadV4", idp);
+            const got = result(v5) orelse result(v4) orelse return "getPayload: neither V4 nor V5 answered";
+            if (result(v5) != null and errCode(v4) != -38005) return "getPayload: V5 answered but V4 not -38005";
+            if (result(v4) != null and errCode(v5) != -38005) return "getPayload: V4 answered but V5 not -38005";
+            const ep = got.object.get("executionPayload") orelse return "getPayload: no executionPayload";
+            if (!eqlStr(str(ep.object.get("parentHash")), last)) return "getPayload: parentHash != head";
+            if (got.object.get("shouldOverrideBuilder") == null or got.object.get("blockValue") == null or
+                got.object.get("blobsBundle") == null or got.object.get("executionRequests") == null) return "getPayload: missing field";
+            _ = ctx.n_built.fetchAdd(1, .monotonic);
         } else {
-            if (errCode(v) != -32000) return "fcu(valid attributes): not -32000";
+            // Unbuildable on this chain (e.g. a test's broken system contract): -32000 with the reason.
+            if (errCode(v) != -32000) return "fcu(valid attributes): neither a payloadId nor -32000";
             const data = v.object.get("error").?.object.get("data") orelse return "fcu(valid attributes): no data";
-            if (data != .object or !eqlStr(str(data.object.get("err")), "payload building not supported")) return "fcu(valid attributes): wrong data.err";
+            if (data != .object or str(data.object.get("err")) == null) return "fcu(valid attributes): no data.err";
+            _ = ctx.n_unbuildable.fetchAdd(1, .monotonic);
         }
     }
     if (errCode(try r.call("engine_newPayloadV4", "[{},[],\"" ++ zero_hex ++ "\"]")) != -32602) return "newPayloadV4 with 3 params: not -32602";

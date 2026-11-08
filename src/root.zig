@@ -14,6 +14,8 @@ pub const chain = struct {
     pub const payload = @import("chain/payload.zig");
     pub const spec = @import("chain/spec.zig");
     pub const tree = @import("chain/tree.zig");
+    pub const pool = @import("chain/pool.zig");
+    pub const builder = @import("chain/builder.zig");
 };
 pub const crypto = struct {
     pub const bn254 = @import("crypto/bn254.zig");

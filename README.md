@@ -69,10 +69,17 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    checks → the same validation/execution as RLP import; VALID / INVALID (state rolled back) / -32602 / -38005.
    ✅ **Engine API server** (`src/rpc/`, `zest-engine`): HTTP/1.1 JSON-RPC (single + batch) with JWT HS256
    auth (±60 s `iat`, 401 otherwise), loopback-only by default; `engine_newPayloadV4`, `engine_forkchoiceUpdatedV3`
-   (head/safe/finalized on the block tree; payload building is *not* supported and says so with -32000),
-   `engine_getBlobsV1/V2` (no blob pool), `engine_exchangeCapabilities`, `engine_getClientVersionV1`, `eth_chainId`,
-   `eth_blockNumber`, `eth_getBlockByNumber/Hash`. Starts from an EEST fixture's genesis + pre-state.
-   `zest-rpcreplay` replays the engine fixtures over HTTP against it (see Build / test).
+   (head/safe/finalized on the block tree), `engine_getBlobsV1/V2` (no blob pool), `engine_exchangeCapabilities`,
+   `engine_getClientVersionV1`, `eth_chainId`, `eth_blockNumber`, `eth_getBlockByNumber/Hash`. Starts from an EEST
+   fixture's genesis + pre-state. `zest-rpcreplay` replays the engine fixtures over HTTP against it (see Build / test).
+   ✅ **Block building** (`src/chain/builder.zig`, `src/chain/pool.zig`): `engine_forkchoiceUpdatedV3` with
+   payloadAttributes builds on the head (Prague/Osaka/BPO header rules, geth `CalcGasLimit` toward 60M, system
+   calls, txs by tip while they fit, EIP-7934 size cap, withdrawals, EIP-7685 requests) and returns a deterministic
+   `payloadId`; `engine_getPayloadV4/V5` (`blockValue` = priority fees, `executionRequests`, empty `blobsBundle`);
+   `eth_sendRawTransaction` into an in-memory pool (blob txs rejected: no sidecar/KZG support yet).
+   `zest-buildtest` rebuilds every valid EEST engine-fixture block from its txs and attributes: all 22,889 Osaka
+   built blocks are VALID on a fresh node, 22,586 are byte-identical to the fixture block (the rest: same-block
+   pre-funding the pool cannot see, and fixture tx order not by tip).
    ✅ **Chain spec** (`src/chain/spec.zig`): fork schedule by timestamp, built-in mainnet (Prague, Osaka, BPO1, BPO2;
    checked against reth's `eth_config` fork id), EIP-2124 fork id; all runners and `zest-import` choose each block's
    rules from it. ✅ **Block tree** (`src/chain/tree.zig`): side chains and reorgs in memory (snapshots +
@@ -285,6 +292,14 @@ engine fixtures as `engine_newPayloadV4` + `engine_forkchoiceUpdatedV3` calls wi
 (127.0.0.1:48600–48649; `--node` also drives the real binary on 48650–48689) and checks every status, error code,
 `latestValidHash`, the final head (`eth_getBlockByNumber`), forkchoice edge cases and the state at the head.
 Osaka 21,686 / 21,686 and Prague 20,878 / 20,878 pass over HTTP (98 Cancun-transition cases unsupported).
+
+Block building: `zest-buildtest --fork Osaka|Prague [--verbose] [--http [--port-base 48700]] <engine fixture dir>`.
+Per case two nodes start from the genesis; for every valid fixture payload its txs go to node A's pool
+(`eth_sendRawTransaction`), A builds with the payload's attributes (fcU → getPayload; gas-limit target and extra
+data set to the fixture's), the result is compared with the fixture block (byte-identical = same blockHash, else the
+first differing item is counted), the built payload must be VALID on node B (round trip), then the fixture block is
+imported into both. `--http`: both nodes behind real servers on 127.0.0.1:48700–48799. `--verbose` lists each
+differing block.
 
 Osaka cases ship only in `fixtures_develop` (extracted to `../zest-vectors/eest-develop/fixtures`):
 `zest-statetest --fork Osaka .`

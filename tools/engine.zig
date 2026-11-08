@@ -3,14 +3,16 @@
 //!
 //!   zest-engine --jwt-secret <hex file> --fixture <file.json> [--case <name>]
 //!               [--addr 127.0.0.1] [--port 8551] [--allow-non-loopback]
-//!               [--exit-on-stdin-eof]
+//!               [--exit-on-stdin-eof] [--gas-limit 60000000] [--extra-data <hex>]
 //!
 //! Binds to 127.0.0.1 by default and refuses any non-loopback address unless
 //! `--allow-non-loopback` is given. Without `--case`, the first case of the
 //! file whose network zest implements end to end is used. With
 //! `--exit-on-stdin-eof` the server shuts down cleanly (all connections
 //! closed, threads joined) when stdin reaches EOF, which is how test drivers
-//! stop it; otherwise it runs until killed.
+//! stop it; otherwise it runs until killed. `--gas-limit` is the target the
+//! gas limit of built blocks moves toward (geth `CalcGasLimit`, default 60M),
+//! `--extra-data` their extraData (≤ 32 bytes, default "zest").
 //!
 //! Mainnet is out of scope (no state sync): the chain is whatever the fixture
 //! defines, which is enough for a consensus client or a test driver to feed it
@@ -24,7 +26,7 @@ const State = zest.evm.State;
 const json = std.json;
 
 fn usage() noreturn {
-    std.debug.print("usage: zest-engine --jwt-secret <file> --fixture <file.json> [--case <name>] [--addr 127.0.0.1] [--port 8551] [--allow-non-loopback] [--exit-on-stdin-eof]\n", .{});
+    std.debug.print("usage: zest-engine --jwt-secret <file> --fixture <file.json> [--case <name>] [--addr 127.0.0.1] [--port 8551] [--allow-non-loopback] [--exit-on-stdin-eof] [--gas-limit N] [--extra-data <hex>]\n", .{});
     std.process.exit(2);
 }
 
@@ -41,6 +43,7 @@ pub fn main(init: std.process.Init) !void {
     var port: u16 = 8551;
     var allow_non_loopback = false;
     var exit_on_eof = false;
+    var build_opts: zest.chain.builder.Options = .{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -65,6 +68,14 @@ pub fn main(init: std.process.Init) !void {
             allow_non_loopback = true;
         } else if (std.mem.eql(u8, a, "--exit-on-stdin-eof")) {
             exit_on_eof = true;
+        } else if (std.mem.eql(u8, a, "--gas-limit")) {
+            build_opts.gas_limit_target = std.fmt.parseInt(u64, val(args, &i), 10) catch usage();
+        } else if (std.mem.eql(u8, a, "--extra-data")) {
+            const hx = val(args, &i);
+            const h = if (std.mem.startsWith(u8, hx, "0x")) hx[2..] else hx;
+            const buf = try arena.alloc(u8, h.len / 2);
+            build_opts.extra_data = std.fmt.hexToBytes(buf, h) catch usage();
+            if (build_opts.extra_data.len > 32 or h.len % 2 != 0) usage();
         } else usage();
     }
 
@@ -119,6 +130,7 @@ pub fn main(init: std.process.Init) !void {
     const genesis = try fx.loadEngineCase(gpa, arena, t, &st);
     const node = try zest.rpc.engine.Node.create(gpa, io, spec, &st, genesis);
     defer node.destroy();
+    node.build_opts = build_opts;
     _ = std.fmt.hexToBytes(&node.client.commit, build_options.commit[0..8]) catch {};
 
     const server = zest.rpc.server.Server.start(gpa, io, .{ .address = address, .allow_non_loopback = allow_non_loopback, .secret = secret }, node.handler()) catch |e| {

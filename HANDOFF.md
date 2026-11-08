@@ -186,8 +186,8 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      Key choices: newPayloadV4 never answers ACCEPTED (side chains are executed via `tree.checkout`); a payload
      on a known-INVALID parent → INVALID with that parent's latestValidHash; INVALID from blockHash / tx decode /
      blob hashes → latestValidHash null, from header/execution → the parent. forkchoiceUpdatedV3 with
-     payloadAttributes applies the forkchoice, then answers -38003 (timestamp ≤ head) or **-32000 "payload
-     building not supported"** (no fake payloadId). getPayloadV4/V5 → -38001. getBlobsV1 → -38005 once the head
+     payloadAttributes applies the forkchoice, then answers -38003 (timestamp ≤ head) or builds and returns a
+     payloadId (11-08, see "Block building" below; -32000 + reason if unbuildable). getBlobsV1 → -38005 once the head
      is Osaka, else nulls; getBlobsV2 → null (no blob pool). safe/finalized must be zero or a known ancestor of
      the head (-38002). No reorg-depth limit (-38006 never sent). Client code "ZS" (unregistered), commit from
      `-Dcommit=<8 hex>` (default zeros).
@@ -207,10 +207,60 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      fails (73/74) and the replay fails each worker's first case ("no Authorization header: HTTP 200, expected
      401"); forkchoiceUpdated not moving the head → 1,339 / 1,362 replay failures (the 23 survivors have no VALID
      payload: their head *is* genesis); the unit tests do not catch that one (no block in the engine unit test).
+   * ✅ **Block building** (11-08): `src/chain/builder.zig` (`build`), `src/chain/pool.zig` (`Pool`, `Iterator`),
+     engine methods `forkchoiceUpdatedV3`+attributes → `payloadId`, `getPayloadV4/V5`, `eth_sendRawTransaction`
+     (contracts in the header comments of those three files; `engine.zig`'s is the method list).
+     - Builder: header per fork (base fee `blk.baseFee(parent)`, excess blob gas `blk.excessBlobGas` with the
+       fork-at-timestamp blob schedule incl. BPO + EIP-7918, gas limit = geth `CalcGasLimit` toward
+       `Options.gas_limit_target`, default 60M, `zest-engine --gas-limit/--extra-data`), 4788 + 2935 system calls,
+       txs from the source while ≥ 21,000 gas is left; a tx that does not fit (gas, blob gas, EIP-7934 size — exact
+       header length with gasUsed bounded by the tx gas limit) or fails `evm.transaction` validation is skipped and
+       its sender dropped for the block (geth `commitTransactions`); withdrawals, 6110 deposits + 7002/7251 system
+       calls (missing/failing contract → unbuildable, -32000), requests hash, all roots, block hash. The state is
+       always rolled back to the parent (`rollbackBlock`): the payload is imported only via newPayload.
+       **block.zig change (additive):** `blockEnv`, `systemCall`, `addToBloom`, `encodeReceipt`, `depositData`,
+       `deposit_event_topic`, `max_block_size` made `pub`; `blk.execute` untouched.
+     - Pool: chain id, signature, nonce ≥ account (gaps queued), EOA sender, intrinsic gas + 7623 floor, ≤ head gas
+       limit and Osaka 2^24 cap, initcode size, tip ≤ fee cap, fee cap ≥ next base fee, balance ≥ gas·feeCap + value
+       (per tx, vs the head), replacement needs +10 % on fee cap *and* tip, 64 per sender / 4096 total (no eviction).
+       Order: per sender by nonce (candidate = the tx whose nonce equals the *live* account nonce, re-read at every
+       `peek`, so in-block EIP-7702 nonce bumps are followed), across senders highest effective tip, ties by arrival.
+       Dropped on inclusion (newPayload VALID: per sender all nonces ≤ the included one). Not done: re-injection on
+       reorg, eviction, pending/queued limits by price.
+       **Blob txs are rejected** ("blob transactions are not accepted (no blob sidecar support)"): accepting them
+       needs the network form with a sidecar and KZG blob/cell-proof checks (EIP-4844 / EIP-7594), which the c-kzg
+       shim does not expose yet, and a payload with a blob tx but no blobs would be unproposable. So `blobsBundle`
+       is always empty. `Pool.Options.accept_blobs_without_sidecar` exists for the reproduction harness only.
+     - Engine: `payloadId` = sha256(parent ‖ attributes)[0..8] (same attributes → same id, job reused); last 16
+       jobs kept; getPayload on a job whose pool version moved rebuilds on the same parent and keeps the new block
+       if its value is not lower; V4 ⇔ Prague, V5 ⇔ Osaka/BPO, else -38005; unknown id -38001. Building is
+       synchronous inside fcU (a full 60M block is one block execution, tens of ms).
+     - Tests: unit — pool (validity errors, nonce gap, replacement bump, caps, tip order, live nonce, blob reject),
+       builder (geth `CalcGasLimit` steps, block passes `validateHeader` + `blk.execute`, skips an underfunded tx,
+       blockValue, state restored, empty source, extra-data / timestamp errors, base fee / beacon-root mutations
+       caught by the importer), engine (sendRawTransaction → fcU → same id → getPayloadV4 -38005 → V5 → rebuild
+       after a new tx → newPayload VALID → pool empty → fcU). **`zest-buildtest`** (fixture reproduction + round
+       trip, see README): Osaka (develop) 21,686 / 21,686 cases, **22,889 / 22,889 built blocks VALID on a fresh
+       node**; **22,586 byte-identical** (blockHash; stateRoot / gasUsed equal 22,601, receiptsRoot 22,586, requests
+       22,889). The other 303 are policy, not header bugs: 288 = `test_sufficient_balance_blob_tx_pre_fund_tx`
+       (the sender is funded by an earlier tx *in the same block*; the pool's balance check runs against the head,
+       as geth's does) and 15 = `test_valid_multi_type_requests` (the fixture orders a 7-wei-tip tx between two
+       1-gwei ones; the pool orders by tip). Prague (stable): 20,878 / 20,878 (98 unsupported), 21,559 / 21,559
+       round trip, 21,256 identical, the same 288 + 15 differ. ~35 s for Osaka on 2 cores. Found while measuring:
+       a conservative header-size bound left 10 EIP-7934 at-the-limit blocks one tx short (now exact), and the
+       per-block nonce snapshot missed 6 EIP-7702 same-block cases (now the live nonce). `--http` = the same over HTTP + JWT
+       on 127.0.0.1:48700–48799 (two servers per case). `zest-rpcreplay` now expects a payloadId for valid
+       attributes and fetches the payload (V5/V4, the other version -38005; parentHash = head): Osaka 21,686 /
+       21,686, 21,672 payloads built + fetched over HTTP, 6 answered -32000 (chains whose final state cannot carry
+       another block, e.g. a broken system contract), the rest have no valid successor timestamp.
+       Mutations (osaka/ = 1,362 cases): base fee + 1 → 2 unit tests + 1,339 buildtest failures (round trip
+       InvalidBaseFee; the other 23 cases have no valid payload); skipping the 4788 call → 3 unit tests + 1,339
+       (InvalidStateRoot); blockValue = gas × full price → 2 unit tests (builder, engine), 0 buildtest (fixtures
+       carry no block value).
    * **For a CL to drive zest on a testnet** (missing, in order): a state bootstrap for a real network (genesis
      JSON with a large alloc, or snap/reth export — `zest-engine` only takes an EEST fixture today); SYNCING with
-     download (devp2p, or keep unknown-parent payloads and import when the parent arrives); block building
-     (`forkchoiceUpdated` attributes → payloadId, `getPayloadV5` with a tx pool and blobs bundle); persistence
+     download (devp2p, or keep unknown-parent payloads and import when the parent arrives); blob txs in the pool
+     (network-form sidecars + KZG cell-proof verification, then a real `blobsBundle` V2, and `getBlobsV2`); persistence
      (`--db` mode for `Node`: the tree + changesets already reorg on disk, see item 2 — `Node` must commit the
      pre-state with `st.finalizeBase(genesis.number, genesis.hash)` before `Tree.init`, call
      `st.finalizeBlockAs(number, hash)` instead of `finalizeBlock()` for VALID payloads, and map
