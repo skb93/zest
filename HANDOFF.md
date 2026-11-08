@@ -14,9 +14,10 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet` and `hoodi`, `fromFixture` (EEST networks), `fromGenesis` (geth `config`) |
 | `src/chain/genesis.zig` | geth `genesis.json` → spec + alloc state + genesis header (go-ethereum `toBlock` rules; Cancun must be active at genesis) |
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
-| `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params (see known gaps 7). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
+| `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`) (see known gaps 7, 7b, 7c). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`) |
-| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
+| `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`) — known gaps 7c |
+| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -449,9 +450,87 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    of full peers from earlier runs); a real client would keep dialling dozens of peers until a slot opens.
    That needs a larger dial budget than this run was allowed (≤ 5 per run).
 
-   Open: a listener (inbound would get a slot from peers that dial *us*: needs an open port), discv5,
-   peer management (retry / many dials), snap/1, receipts, the sync pipeline (headers → bodies → execution
-   on the disk store), consolidate ForkID onto `chain/spec.zig`.
+   **7c. Peer manager + downloader, live Hoodi 0..20,000 (11-08, agent 21):**
+   | file | what |
+   |---|---|
+   | `p2p/peers.zig` | `Manager`: candidate pool (`addCandidate`, public IPv4 only, never `blocked_ip` = our external address), dial scheduler (`tick`), one thread per dial that becomes the session thread, per-peer state (`Slot`: client, eth version, eth/69 range kept fresh from BlockRangeUpdate, score, RTT EWMA, served/empty/timeouts/bad), downloader API (`idlePeers`, `submit`, `waitCompletions`, `report`), `stop` (Disconnect + join every thread), `Stats` (dial outcomes, disconnect reasons received while dialling / in session / sent, traffic) |
+   | `p2p/testpeer.zig` | in-process scripted eth peers on 127.0.0.1 (real RLPx/Hello/Status, eth/68 or 69) serving a synthetic chain (every 3rd block 2 typed txs, every 5th a withdrawal) with behaviours: honest, `too_many_peers` after the handshake, silent, broken parent link, wrong tx root, empty answers, truncated answers, slow; `Chain.initFork` = same chain up to N, consistent fork after |
+   | `p2p/session.zig` (+) | session-loop primitives: `waitReadable` (poll before a frame starts), `readMsg` (frame deadline), `sendEth`, `sendPing`, `answerUnservable` |
+   | `p2p/forkid.zig` (+) | `isChainHash`: any fork hash of a schedule (older Hoodi fork ids are the same chain) |
+   | `sync/download.zig` | `Downloader`: header tasks of 192 by number from every idle peer, segments linked from genesis / store head, two-peer confirmation, bodies (128 per request; blocks whose header commits to empty lists are not fetched), in-order commit into a `Store` |
+   | `sync/store.zig` | `Store` interface (put / head / get / flush) for the real chain DB to replace; `FileStore` = `blocks.rlp` (block RLPs back to back, `geth export` layout) + `blocks.idx` (48-byte records: offset, length, hash), crash recovery on open; `MemStore` (tests) |
+   | `tools/p2p_sync.zig` | `zest-p2p-sync --out DIR [--last 20000] [--max-secs ≤1800] [--max-dials ≤300] [--max-peers ≤10] [--max-dialing ≤8] [--max-nodes ≤5000] [--confirm 1] [--enrs FILE] [--verbose 1]`; `--verify DIR` re-checks a store offline; `--execute DIR --db DBDIR [--genesis FILE]` executes it from genesis; resumes at the store head |
+   | `tools/enrtree-fetch.py` | EIP-1459 DNS list → `enr:` lines (root signature + every subtree hash checked; `dig` for TXT): `python3 -I tools/enrtree-fetch.py enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@all.hoodi.ethdisco.net > enrs.txt` |
+
+   Manager rules: ≤ 8 dials at once, ≤ 10 sessions, ≤ `max_dial_attempts` TCP connects per run, one new dial
+   per 250 ms (every 5 s once 3 sessions are up), never the same node within 2 min; Disconnect at Hello/Status
+   (in practice always `too_many_peers`) → retry after 2, 4, 8 … 32 min; connect/RLPx failures → 5, 10 min,
+   dropped after 3; wrong network/genesis/fork, no shared eth version, an eth/69 range that does not cover
+   `need_from..need_to` (crawlers announcing 0..0, history-expired nodes), or bad data → banned. Session thread:
+   Ping every 15 s (no Pong in 20 s → drop), answers Ping and GetBlockHeaders/Bodies/Receipts/PooledTxs with
+   empty lists, ignores gossip, one request at a time with a 15 s timeout (late answers ignored by id), a frame
+   once started must complete in 20 s. Score: served +1 (≤ 50), empty −3, timeout −5 (3 in a row → drop), bad →
+   ban; ≤ −20 → evicted; with all slots full and fresh candidates waiting, the worst negative peer is evicted.
+
+   Downloader rules: every answer is verified (`eth.verifyHeaders`, genesis hash for block 0, `eth.verifyBody`);
+   bad data → `report(.bad)` (disconnect + ban) and the task is requeued avoiding that peer; empty / timeout →
+   requeued (10 s avoid); short answers keep the verified prefix. Segments link from genesis by parent hash. A
+   block is **committed only once a second peer agrees**: either a segment from another peer links on top, or
+   another peer returns the same hash for the tail's last header (a confirm request whenever the tail is
+   unconfirmed and another peer is idle). So the unconfirmed tail is always from one peer: one dissenting peer
+   is noted, a second distinct dissenter rolls the tail back (bodies above it dropped, its peer banned) and it is
+   refetched; if the tail is confirmed instead, the dissenters are banned. Bodies are fetched ahead of
+   confirmation. `--confirm 0` turns the two-peer rule off (single-peer runs).
+
+   Tests (fake peers over loopback TCP, 12 tests, ~8 s): too_many_peers backoff + redial count, Ping keepalive,
+   empty answers to peer requests, Disconnect on stop; request timeout → 3 in a row → drop, dial budget held;
+   eth/69 range filter → banned; download from 3 honest peers (eth/69 + eth/68 + 50-item truncation) byte-equal
+   to the source chain; broken parent links → ban + refetch; wrong tx root → ban + refetch; silent + empty peers
+   first → timeouts / empty → reassigned; a consistent fork from block 50 fully linked alone is never committed,
+   then rolled back when two honest peers join; resume from a store head; FileStore torn-append / torn-index /
+   corrupted-last-block recovery; two chains served in parallel are never joined; `link` without network (fork
+   segment links legitimately, an honest segment on top is refused, a second dissenter rolls back).
+   Code mutations (each makes a test fail): cross-segment parent check removed → "segments from two chains"
+   + "link: … refused"; `verifyHeaders` skipped → "broken parent link"; `verifyBody` skipped → "wrong
+   transactions root"; two-peer confirmation off → "three honest peers" + "consistent fork"; too_many backoff
+   ignored → "too_many_peers backoff"; request timeout never firing → "silent and empty peers". The first
+   version of the cross-segment mutation *survived* (the fork test fed only one chain at a time): the two
+   tests above were added for it.
+
+   **Live runs (Hoodi, 11-08; outbound only, no listening TCP port, ephemeral UDP, node key random per
+   run, public IPv4 only, our external address blocked; 3 runs, ~12.5 min of live time in total):**
+   | run | candidates | dials (distinct) | sessions | served | result |
+   |---|---|---|---|---|---|
+   | 1 (600 s, discv4 only) | 49 Hoodi ENRs of 3,000 nodes seen (1.6 %) | 126 (49) | 10: 6 `enrscout` crawler (blocks 0..0), 3 Geth, 1 reth v2.9.0 | reth: 43 header batches (8,256 headers, 30 ms RTT) | nothing committed: one peer's tail cannot be confirmed, and the lookahead stalled header tasks so the Geth peers got no work → fixed (confirm requests at any time, bodies ahead of confirmation, range filter) |
+   | 2 (82 s, + DNS list) | 326 DNS-list ENRs | 287 (287) | 3: 2 Geth v1.17, 1 reth v2.10 (left at once: too_many_peers) | Geth 331 requests | **0..20,000 committed and verified**; 7 Nethermind turned away for `earliest = 1` → fixed |
+   | 3 (37 s, fresh store) | 326 DNS-list ENRs | 129 (129) | 3: Nethermind v2.2.2 (104 requests, then dropped us with too_many_peers after 15 s), Geth v1.17.5 (168), reth (left at once) | 272 requests | **0..20,000 again, byte-identical store** (`cmp` of blocks.rlp/idx) |
+
+   Dial outcomes, all runs (542 dials): Disconnect instead of Hello 298 and right after Status 150 (445 of
+   these 448 = too_many_peers), RLPx failed 37, TCP timeout 20 / refused 6, useless range 15 (`enrscout`
+   crawlers 0..0, reth/Nethermind/`ethereum-lisp` with expired history), sessions 16, of which 5 served data.
+   A serving session ≈ 1 % of dials; clients that gave slots: Geth 6 (3 served), Nethermind 1 (served), reth 3
+   (1 served; 2 dropped us at once with too_many_peers), `enrscout` 6. Discovery alone finds Hoodi nodes slowly (~1.6 % of discv4
+   nodes carry a Hoodi `eth` entry; 49 in 10 min); the EIP-1459 list `all.hoodi.ethdisco.net` (326 ENRs,
+   root signature checked) is what made runs 2–3 fast. Downloaded: blocks 0..20,000, 144,070 txs, 315,231
+   withdrawals, 143 empty bodies not fetched, 88,358,667 bytes of block RLP (61 MB on the wire, Snappy),
+   tip `0x6e3dcb0e6954d676c1f91df05f85b0dcc1156979dfe08e851de7290fdd23dd33`. Rate: run 3 committed 19,999
+   blocks in 13.0 s (~1,540 blocks/s) once two peers were up; one peer delivers ~200 header batches/30 s.
+   Re-check offline: `zest-p2p-sync --verify DIR` (genesis hash, every parent link, every body root).
+   **Executed:** `zest-p2p-sync --execute DIR --db DBDIR [--genesis /home/eth/zest-vectors/hoodi/genesis.json]`
+   runs the stored blocks through the same path as `zest-sync-rpc` (genesis.json → disk state, block 0 of the
+   store must equal the genesis header hash; then `decodeBlock` → `validateHeader` → `execute` per block):
+   **blocks 1..20,000 downloaded over devp2p all execute with every state root exact** (144,070 txs, 344 Ggas,
+   1,147 Mgas/s exec+roots, 300 s on 2 cores; block 20,000 state root `0x01a27f8a…`).
+   Notes: (1) peers do give outbound slots, but only a few % of dials — a real node keeps ~300 dials/10 min
+   going; (2) Nethermind drops a genesis-only, non-serving peer after ~15 s (too_many_peers), so serving
+   headers/bodies and an up-to-date Status will matter for long syncs; (3) no inbound port was needed for this
+   range — an inbound port (Sam's approval) would add slots from peers dialling us.
+
+   Open: a listener (inbound slots: needs an open port, Sam's call), discv5 (most Hoodi CL+EL nodes are on it),
+   serving headers/bodies (we answer empty: some peers will score us down), snap/1, receipts, a pipelined
+   download → execute → `Tree.commitBlock` (chain DB) instead of the two offline steps, header skeleton for long ranges (one peer can feed us a long fork until a second peer
+   arrives; bounded by `lookahead`), consolidate ForkID onto `chain/spec.zig`, DNS lists in Zig (today: the
+   Python fetcher).
 
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
