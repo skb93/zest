@@ -146,6 +146,9 @@ pub const Header = struct {
     transactions_root: [32]u8,
     number: u64,
     timestamp: u64,
+    /// Bounds the transaction count of the body (every tx costs ≥ 21000 gas). Headers built
+    /// by hand (tests) may leave the default: no bound.
+    gas_limit: u64 = std.math.maxInt(u64),
     /// Shanghai+ (≥ 17 fields).
     withdrawals_root: ?[32]u8,
     fields: u8,
@@ -175,8 +178,14 @@ pub fn parseHeader(item: rlp.Item) Error!Header {
         if (b.len != sz) return error.BadHeader;
     }
     for ([_]usize{ 7, 8, 9, 10, 11 }) |i| _ = f[i].uint(u256) catch return error.BadHeader;
+    _ = f[12].bytes() catch return error.BadHeader; // extraData (fuzzing: a list was accepted)
     _ = try hash32(f[13]);
     if ((f[14].bytes() catch return error.BadHeader).len != 8) return error.BadHeader;
+    // Later forks' fields, typed as go-ethereum decodes them: baseFee (London), withdrawalsRoot
+    // (Shanghai, below), blobGasUsed + excessBlobGas (Cancun), parentBeaconRoot, requestsHash.
+    if (n > 15) _ = f[15].uint(u256) catch return error.BadHeader;
+    for (@min(n, 17)..@min(n, 19)) |i| _ = f[i].uint(u64) catch return error.BadHeader;
+    for (@min(n, 19)..n) |i| _ = try hash32(f[i]);
     return .{
         .raw = item.raw,
         .hash = keccak(item.raw),
@@ -185,6 +194,7 @@ pub fn parseHeader(item: rlp.Item) Error!Header {
         .transactions_root = try hash32(f[4]),
         .number = f[8].uint(u64) catch return error.BadHeader,
         .timestamp = f[11].uint(u64) catch return error.BadHeader,
+        .gas_limit = f[9].uint(u64) catch return error.BadHeader,
         .withdrawals_root = if (n >= 17) try hash32(f[16]) else null,
         .fields = @intCast(n),
     };
@@ -228,9 +238,16 @@ pub fn verifyBody(gpa: Allocator, h: *const Header, body: rlp.Item) Error!BodyIn
     var tx_vals: std.ArrayList([]const u8) = .empty;
     defer tx_vals.deinit(gpa);
     var tit = txs.list() catch return error.BadBody;
+    // Resource limit (fuzzing: a body of 16 MiB of empty lists — "legacy txs" to the root check —
+    // made the transactions trie of ~16M entries, GBs of memory): at most gas_limit / 21000 txs.
+    if ((tit.count() catch return error.BadBody) > h.gas_limit / 21_000) return error.BadBody;
     while (tit.next() catch return error.BadBody) |t| {
         // A typed transaction is a byte string (type ‖ payload): the trie value is its content.
-        // A legacy one is a list: the trie value is its encoding.
+        // A legacy one is a list: the trie value is its encoding. An empty string would be an
+        // empty trie value — i.e. no entry — so appending empty "transactions" left the root
+        // unchanged and the padded body verified (fuzz finding); a type byte ≥ 0x7f is no
+        // typed transaction (EIP-2718).
+        if (t.kind == .bytes and (t.payload.len < 2 or t.payload[0] >= 0x7f)) return error.BadBody;
         try tx_vals.append(gpa, if (t.kind == .bytes) t.payload else t.raw);
     }
     const tx_root = trie.orderedRoot(gpa, tx_vals.items) catch return error.OutOfMemory;
@@ -246,6 +263,8 @@ pub fn verifyBody(gpa: Allocator, h: *const Header, body: rlp.Item) Error!BodyIn
         var wit = w.list() catch return error.BadBody;
         while (wit.next() catch return error.BadBody) |x| {
             if (x.kind != .list) return error.BadBody;
+            // [index, validator, address, amount]: also bounds the entry count by size (≥ 25 bytes each).
+            if (((x.list() catch return error.BadBody).count() catch return error.BadBody) != 4) return error.BadBody;
             try w_vals.append(gpa, x.raw);
         }
         nw = w_vals.items.len;
@@ -354,6 +373,15 @@ test "header chain checks: forward, reverse, skip, by hash; mutations rejected" 
     // Malformed headers.
     const raw = try makeHeader(ar, @splat(0), 1, empty_trie, empty_trie);
     try testing.expectError(error.BadHeader, parseHeader(.{ .kind = .list, .payload = raw[3..100], .raw = raw[0..100] }));
+    // Fuzz regression: fields of the wrong RLP kind (extraData, baseFee as lists) were accepted.
+    _ = try parseHeader(try rlp.decode(raw));
+    const extra = std.mem.indexOf(u8, raw, "\x84zest").?;
+    raw[extra] = 0xc4; // extraData = list of four single bytes
+    try testing.expectError(error.BadHeader, parseHeader(try rlp.decode(raw)));
+    raw[extra] = 0x84;
+    const base_fee = std.mem.indexOf(u8, raw, "\x88\x00\x00\x00\x00\x00\x00\x00\x00\x07").? + 9;
+    raw[base_fee] = 0xc0; // baseFee = []
+    try testing.expectError(error.BadHeader, parseHeader(try rlp.decode(raw)));
 }
 
 test "body roots: transactions, ommers, withdrawals; mutations rejected" {
@@ -413,4 +441,21 @@ test "body roots: transactions, ommers, withdrawals; mutations rejected" {
     pre.withdrawals_root = null;
     try testing.expectError(error.BadBody, verifyBody(ar, &pre, try rlp.decode(&[_]u8{ 0xc3, 0xc0, 0xc0, 0xc0 })));
     _ = try verifyBody(ar, &pre, try rlp.decode(&[_]u8{ 0xc2, 0xc0, 0xc0 }));
+    // Fuzz regression: an empty string appended to the transactions is an empty trie value
+    // (no entry), so the root did not change and the padded body verified.
+    for ([_][]const u8{ &.{0x80}, &.{0x02}, &.{ 0x82, 0x7f, 0xc0 } }) |junk| {
+        var padded: std.ArrayList(u8) = .empty;
+        const pm = try rlp.beginList(&padded, ar);
+        const ptm = try rlp.beginList(&padded, ar);
+        try rlp.appendBytes(&padded, ar, &typed);
+        try padded.appendSlice(ar, &legacy);
+        try padded.appendSlice(ar, junk);
+        rlp.endList(&padded, ptm);
+        try rlp.appendListHeader(&padded, ar, 0);
+        const pwm = try rlp.beginList(&padded, ar);
+        for (w_raw) |w| try padded.appendSlice(ar, w);
+        rlp.endList(&padded, pwm);
+        rlp.endList(&padded, pm);
+        try testing.expectError(error.BadBody, verifyBody(ar, &h, try rlp.decode(padded.items)));
+    }
 }

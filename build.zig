@@ -195,6 +195,17 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(sync_rpc);
 
+    const rpctest = b.addExecutable(.{
+        .name = "zest-rpctest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/rpctest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(rpctest);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();

@@ -39,7 +39,7 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 |---|---|
 | State | LMDB: flat account/storage tables keyed by hashed address/slot (trie order = snap-sync order); slim account encoding; storage as DUPSORT under the account key; **no leaf nodes stored** |
 | State root | Incremental: only dirty paths re-hashed; branch records persisted only for subtrees with ≥ 64 leaves (3.5 B/leaf), smaller subtrees re-derived from the flat state by range scan; one LMDB write txn per block (abort = exact rollback); per-block changesets for the last 128 blocks (`unwind` = reorg undo; branch records re-derived, not stored) |
-| History | Headers, bodies, receipts, canonical + tx-hash index in the state store's LMDB env (one txn per block with its state); side blocks + changesets pruned at finalization; EIP-4444-style receipt/body expiry: planned (policy flag) |
+| History | Headers, bodies, receipts, canonical + tx-hash index in the state store's LMDB env (one txn per block with its state); side blocks + changesets pruned at finalization; receipts stored without blooms (eth/69 form, blooms recomputed on read); EIP-4444-style history expiry (`chaindb.Options.history = .full / .since_block / .keep_last`, mainnet/Sepolia pre-merge presets) in bounded batches at finalization |
 | Beacon side | Finalized state + recent blocks only; blobs pruned at the 4096-epoch retention boundary |
 | Sync | Checkpoint sync (CL) + snap-style state download (EL) — never full replay from genesis |
 | Execution | Interpreter with per-fork comptime jump tables, stack on a fixed array, gas checked per basic block |
@@ -86,6 +86,17 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    `zest-buildtest` rebuilds every valid EEST engine-fixture block from its txs and attributes: all 22,889 Osaka
    built blocks are VALID on a fresh node, 22,586 are byte-identical to the fixture block (the rest: same-block
    pre-funding the pool cannot see, and fixture tx order not by tip).
+   ✅ **User JSON-RPC** (`src/rpc/eth.zig`, `call.zig`, `chaindata.zig`; `zest-engine --http`): a separate plain-HTTP
+   port (no JWT, 127.0.0.1 by default) sharing the node and its lock with the Engine API — `eth_chainId`,
+   `net_version`, `web3_clientVersion`, `eth_blockNumber`, `eth_syncing`, `eth_getBalance` / `TransactionCount` /
+   `Code` / `StorageAt` (block tags, numbers, hashes, EIP-1898 objects; historical state for every block in the
+   tree), `eth_call` (state overrides, revert → error 3 with the revert data), `eth_estimateGas` (geth's search,
+   exact), `eth_createAccessList`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_blobBaseFee`,
+   blocks / headers / txs / receipts by hash, number and index, `eth_getBlockReceipts`, `eth_getLogs` (address +
+   topic filters, range limit, header-bloom prefilter), `eth_sendRawTransaction`. Receipts and the tx index sit
+   behind `chaindata.ChainData` (in memory now; a `chaindb.Reader` adapter exists for the disk node).
+   `zest-rpctest` checks it over HTTP on every EEST engine chain (see Build / test). Plus `engine_newPayloadV2/V3`
+   (Shanghai / Cancun) and fork-correct header JSON.
    ✅ **Chain spec** (`src/chain/spec.zig`): fork schedule by timestamp, built-in mainnet (Cancun, Prague, Osaka,
    BPO1, BPO2; checked against reth's `eth_config` fork id) and Hoodi (checked against go-ethereum's fork-id table),
    EIP-2124 fork id, geth `genesis.json` configs; all runners and `zest-import` choose each block's rules from it.
@@ -98,11 +109,13 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    re-execution) and on disk (unwind to the fork point from the per-block changesets, re-execute the other
    branch; fork point at most 128 blocks below the store head, else `error.ReorgTooDeep` with nothing changed).
    `zest-blocktest --db` and `zest-enginetest --db` run every chain on disk this way.
-   ✅ **Chain database + restart recovery** (`src/db/chaindb.zig`, format v3): headers, bodies, receipts (consensus
-   encoding), number → canonical hash, tx hash → (block, index), head/safe/finalized — in the state store's LMDB
+   ✅ **Chain database + restart recovery** (`src/db/chaindb.zig`, format v4): headers, bodies, receipts (compact:
+   the eth/69 form without blooms, recomputed on read), number → canonical hash, tx hash → (block, index), head/safe/finalized — in the state store's LMDB
    environment, a block's chain data committed in the *same* transaction as its state. The tree is persisted
    (side chains included) and `Tree.open` restores it after a restart or crash (state moved to the fork-choice head
-   if needed); finalization prunes changesets and dead side blocks. `zest-crashtest` SIGKILLs a disk node at random
+   if needed); finalization prunes changesets and dead side blocks and runs one bounded history-expiry batch
+   (bodies, receipts, tx index of canonical blocks below the policy's cutoff; headers + canonical index kept; reads
+   answer `error.HistoryExpired`). `zest-crashtest` SIGKILLs a disk node at random
    points and requires every reopen to be consistent and to finish the chain correctly (HANDOFF item 2b).
    Next: 5b full-state import into the disk store (needs a state bootstrap: snap or a reth export).
 6. 🚧 **devp2p / snap** — ✅ **RLPx groundwork** (`src/p2p/`): secp256k1 node keys, ECDH and recoverable
@@ -325,10 +338,10 @@ then undoes the chain block by block from its changesets, checking every earlier
 check of the chain store through its read APIs (canonical index, blocks by number/hash, receipts + their root,
 receipt by tx hash).
 
-Crash recovery: `zest-crashtest --scratch <dir> [--fork Osaka] [--iters N] [--overlap] [--finalize-lag K] <dir>`
+Crash recovery: `zest-crashtest --scratch <dir> [--fork Osaka] [--iters N] [--overlap] [--finalize-lag K] [--history keep_last:N|since:N] [--expire-batch B] [--expire-step S] <dir>`
 (per multi-block case: N forked child nodes importing the chain on disk, SIGKILLed after a random delay; each reopen
 must land on a commit the child made, pass `chaindb.verify` + `checkRecords` before and after `Tree.open`, and
-then finish the chain with the fixture's final head and state).
+then finish the chain with the fixture's final head and state; `--history` adds an expiry policy, see HANDOFF 2b).
 
 Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague|Cancun|Shanghai [--verify-root] [--negative] [--db <scratch> [--cold] [--record-min N]] <dir>`
 (`--negative` also submits corrupted copies of every valid payload — flipped `blockHash`, dropped / extra /
@@ -363,6 +376,15 @@ data set to the fixture's), the result is compared with the fixture block (byte-
 first differing item is counted), the built payload must be VALID on node B (round trip), then the fixture block is
 imported into both. `--http`: both nodes behind real servers on 127.0.0.1:48700–48799. `--verbose` lists each
 differing block.
+
+User JSON-RPC: `zest-engine … --http [--http-addr 127.0.0.1] [--http-port 8545]`. End to end:
+`zest-rpctest --fork Osaka [--threads N] [--port-base 48800] [--estimates 4] <engine fixture dir>` imports each
+case into a node, starts the user port on 127.0.0.1:48800–48899 and checks over HTTP: every `postState` account
+(balance, nonce, code, every slot) at `latest`, removed `pre` accounts empty, every `pre` account at `earliest`;
+every canonical block's txs and receipts (receipts root re-derived from the RPC receipts = header, blooms, gas,
+and status / gas / logs vs an independent re-execution), by-hash lookups, `eth_getLogs` over the chain, and
+`eth_estimateGas` → `eth_call` at the estimate succeeds / at estimate − 1 fails for the first txs; finally the node's
+state must still be the head's.
 
 Osaka cases ship only in `fixtures_develop` (extracted to `../zest-vectors/eest-develop/fixtures`):
 `zest-statetest --fork Osaka .`

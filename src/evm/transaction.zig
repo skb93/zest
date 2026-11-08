@@ -251,7 +251,7 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
     return .{ .ok = .{ .status = r.status == .success, .gas_used = gas_used, .logs_hash = lh } };
 }
 
-fn applyAuthorization(st: *State, chain_id: u256, a: *const Authorization) !void {
+pub fn applyAuthorization(st: *State, chain_id: u256, a: *const Authorization) !void {
     if (a.chain_id != 0 and a.chain_id != chain_id) return;
     if (a.nonce >= std.math.maxInt(u64)) return;
     if (a.y_parity > 1 or a.s > secp.half_n) return;

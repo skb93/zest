@@ -200,7 +200,7 @@ pub const Peer = struct {
     }
 
     pub fn disconnect(self: *Peer, reason: proto.DisconnectReason) void {
-        self.conn.write(proto.MsgId.disconnect, &proto.encodeDisconnect(reason)) catch {};
+        self.conn.write(proto.MsgId.disconnect, proto.encodeDisconnect(reason)) catch {};
     }
 
     fn ethCode(code: u64) u64 {
@@ -387,6 +387,9 @@ pub const Peer = struct {
         try self.conn.write(ethCode(eth.Code.get_block_headers), q);
         const payload = try ar.dupe(u8, try self.readUntil(eth.Code.block_headers, id));
         var r = try eth.decodeResponse(payload);
+        // Before allocating: a 16 MiB message of empty lists would otherwise allocate ~200
+        // bytes of Header per byte received.
+        if (r.count > req.limit) return error.TooMany;
         const hs = try ar.alloc(eth.Header, r.count);
         for (hs) |*h| h.* = try eth.parseHeader((r.items.next() catch return error.BadMessage).?);
         try eth.verifyHeaders(req, hs);

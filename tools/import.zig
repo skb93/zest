@@ -130,7 +130,7 @@ pub fn main(init: std.process.Init) !void {
             total += b;
             try out.print(" {s} {d}", .{ nm, b / @max(1, chain_blocks) });
         }
-        try out.print("  total {d} B/block; encoded (no page overhead): header {d}, body {d}, receipts {d} B/block\n", .{ total / @max(1, chain_blocks), chain_enc[0] / @max(1, chain_blocks), chain_enc[1] / @max(1, chain_blocks), chain_enc[2] / @max(1, chain_blocks) });
+        try out.print("  total {d} B/block; encoded (no page overhead): header {d}, body {d}, receipts {d} (with blooms, format v3: {d}) B/block\n", .{ total / @max(1, chain_blocks), chain_enc[0] / @max(1, chain_blocks), chain_enc[1] / @max(1, chain_blocks), chain_enc[2] / @max(1, chain_blocks), chain_enc[3] / @max(1, chain_blocks) });
         db.close();
     }
     if (verbose) try out.print("PHASES: read+parse {d:.1} ms  decode+senders {d:.1} ms  index {d:.1} ms  exec+root (incl. proof reads) {d:.1} ms  check-preload {d:.1} ms\n", .{ ms(phase[0]), ms(phase[1]), ms(phase[2]), ms(exec_ns_total), ms(phase[3]) });
@@ -508,7 +508,7 @@ var chain_blocks: usize = 0;
 var chain_txs: usize = 0;
 var chain_put_ns: u64 = 0;
 var chain_commit_ns: u64 = 0;
-var chain_enc: [3]usize = @splat(0); // header, body, receipts encodings
+var chain_enc: [4]usize = @splat(0); // header, body, receipts (stored, compact), receipts (consensus = format v3)
 
 /// `--chain-db`: store the executed block (its own committed transaction).
 fn storeBlock(io: std.Io, ar: Allocator, db: *zest.db.statedb.Db, block: *const blk.Block, raw_len: usize, receipts: []const []const u8) !void {
@@ -524,7 +524,8 @@ fn storeBlock(io: std.Io, ar: Allocator, db: *zest.db.statedb.Db, block: *const 
     chain_txs += block.txs.len;
     chain_enc[0] += (try blk.encodeHeader(ar, &block.header)).len;
     chain_enc[1] += (try cdb.encodeBody(ar, block)).len;
-    chain_enc[2] += (try cdb.encodeReceipts(ar, receipts)).len;
+    chain_enc[2] += (try cdb.encodeReceiptsCompact(ar, receipts)).len;
+    chain_enc[3] += (try cdb.encodeReceipts(ar, receipts)).len;
 }
 
 const CheckStats = struct { accounts: usize = 0, absent: usize = 0, unprovable: usize = 0, codeless: usize = 0, slots: usize = 0, pairs: usize = 0, unprovable_pairs: usize = 0 };

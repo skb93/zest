@@ -6,8 +6,9 @@
 //! order (common.md: forkchoiceUpdated calls MUST be processed in order).
 //!
 //! Methods and their edge cases:
-//!  * `engine_newPayloadV4` (Prague / Osaka; Osaka has no V5): params → -32602,
-//!    timestamp not in an implemented fork ≥ Prague → -38005, then the
+//!  * `engine_newPayloadV2` (Shanghai) / `engine_newPayloadV3` (Cancun) /
+//!    `engine_newPayloadV4` (Prague / Osaka; Osaka has no V5): params → -32602, the payload's timestamp not in an
+//!    implemented fork, or in a fork of the other version → -38005, then the
 //!    `chain.payload` path. blockHash / transaction decoding / blob versioned
 //!    hashes failing → INVALID with `latestValidHash: null`; header or
 //!    execution failing on a known parent → INVALID with `latestValidHash` =
@@ -48,12 +49,15 @@
 //!    -38005 (osaka.md); else one `null` per hash (no blob pool).
 //!  * `engine_getBlobsV2`: > 128 → -38004; else `null` (cannot serve blobs).
 //!  * `engine_exchangeCapabilities`, `engine_getClientVersionV1`.
-//!  * `eth_chainId`, `eth_blockNumber` (head), `eth_getBlockByNumber`
-//!    (`latest`/`pending` = head, `safe`, `finalized`, `earliest`, or a number on
-//!    the canonical chain; null if unknown), `eth_getBlockByHash` (any known
-//!    block, side chains included). Block objects carry the header fields, `size`,
-//!    `withdrawals` and the transaction hashes (full objects: hash, from, nonce,
-//!    to, value, gas, input, type, block position).
+//!  * Every other method (`eth_`, `net_`, `web3_`: `eth_chainId`,
+//!    `eth_blockNumber`, `eth_getBlockByNumber`, `eth_call`, `eth_getLogs`, ...)
+//!    is answered by `eth.zig`, the same code as the user RPC port.
+//!
+//! Receipts: every VALID payload's receipts (the consensus encodings
+//! `blk.execute` leaves in `State.last_receipts`, copied into the block's
+//! arena) are handed to `chain` (`chaindata.ChainData`, in memory today)
+//! together with the block; the user RPC reads receipts and the tx-hash
+//! index from there.
 
 const std = @import("std");
 const json = std.json;
@@ -68,6 +72,8 @@ const builder = @import("../chain/builder.zig");
 const Fork = @import("../evm/interpreter.zig").Fork;
 const State = @import("../evm/state.zig").State;
 const rpc = @import("jsonrpc.zig");
+const eth = @import("eth.zig");
+const chaindata = @import("chaindata.zig");
 const Hash = P.Hash;
 const Outcome = rpc.Outcome;
 
@@ -84,6 +90,8 @@ pub const ClientVersion = struct {
 
 /// The methods `engine_exchangeCapabilities` reports.
 pub const capabilities = [_][]const u8{
+    "engine_newPayloadV2",
+    "engine_newPayloadV3",
     "engine_newPayloadV4",
     "engine_forkchoiceUpdatedV3",
     "engine_getPayloadV4",
@@ -150,6 +158,12 @@ pub const Node = struct {
     build_opts: builder.Options = .{},
     /// Build jobs, oldest first.
     jobs: std.ArrayList(*Job) = .empty,
+    /// Receipts + tx lookup of executed blocks (`chain` points at `chain_mem`).
+    chain_mem: chaindata.Mem,
+    chain: chaindata.ChainData = undefined,
+    /// User RPC (`eth.zig`) options and caches.
+    user_opts: eth.Options = .{},
+    eth_cache: eth.Cache = .{},
     /// Diagnostics.
     stats: struct { new_payload: usize = 0, fcu: usize = 0, valid: usize = 0, invalid: usize = 0, syncing: usize = 0, built: usize = 0, rebuilt: usize = 0, txs_added: usize = 0 } = .{},
 
@@ -160,7 +174,8 @@ pub const Node = struct {
         const n = try gpa.create(Node);
         errdefer gpa.destroy(n);
         if (!st.tracking) try st.enableTracking();
-        n.* = .{ .gpa = gpa, .io = io, .spec = spec, .st = st, .tree = undefined, .pool = .init(gpa, .{}) };
+        n.* = .{ .gpa = gpa, .io = io, .spec = spec, .st = st, .tree = undefined, .pool = .init(gpa, .{}), .chain_mem = .init(gpa) };
+        n.chain = n.chain_mem.chainData();
         n.tree = try tree_mod.Tree.init(gpa, &n.spec, st, genesis, 32);
         return n;
     }
@@ -176,6 +191,8 @@ pub const Node = struct {
         for (n.jobs.items) |j| n.freeJob(j);
         n.jobs.deinit(n.gpa);
         n.pool.deinit();
+        n.chain_mem.deinit();
+        n.eth_cache.deinit(n.gpa);
         n.gpa.destroy(n);
     }
 
@@ -201,6 +218,8 @@ pub const Node = struct {
     }
 
     const Method = enum {
+        engine_newPayloadV2,
+        engine_newPayloadV3,
         engine_newPayloadV4,
         engine_forkchoiceUpdatedV3,
         engine_getPayloadV4,
@@ -209,17 +228,15 @@ pub const Node = struct {
         engine_getBlobsV2,
         engine_exchangeCapabilities,
         engine_getClientVersionV1,
-        eth_chainId,
-        eth_blockNumber,
-        eth_getBlockByNumber,
-        eth_getBlockByHash,
-        eth_sendRawTransaction,
     };
 
     fn dispatch(n: *Node, ar: Allocator, method: []const u8, params: []const json.Value) !Outcome {
-        const m = std.meta.stringToEnum(Method, method) orelse return .fail(rpc.method_not_found);
+        const m = std.meta.stringToEnum(Method, method) orelse
+            return try eth.dispatch(n, ar, method, params) orelse .fail(rpc.method_not_found);
         return switch (m) {
-            .engine_newPayloadV4 => n.newPayloadV4(ar, params),
+            .engine_newPayloadV2 => n.newPayload(ar, params, 2),
+            .engine_newPayloadV3 => n.newPayload(ar, params, 3),
+            .engine_newPayloadV4 => n.newPayload(ar, params, 4),
             .engine_forkchoiceUpdatedV3 => n.forkchoiceUpdatedV3(ar, params),
             .engine_getPayloadV4 => n.getPayload(ar, params, 4),
             .engine_getPayloadV5 => n.getPayload(ar, params, 5),
@@ -227,17 +244,12 @@ pub const Node = struct {
             .engine_getBlobsV2 => n.getBlobs(ar, params, 2),
             .engine_exchangeCapabilities => exchangeCapabilities(ar, params),
             .engine_getClientVersionV1 => n.getClientVersion(ar, params),
-            .eth_chainId => if (params.len != 0) .fail(rpc.invalid_params) else .{ .result = try std.fmt.allocPrint(ar, "\"0x{x}\"", .{n.spec.chain_id}) },
-            .eth_blockNumber => if (params.len != 0) .fail(rpc.invalid_params) else .{ .result = try std.fmt.allocPrint(ar, "\"0x{x}\"", .{n.tree.header(n.tree.head).?.number}) },
-            .eth_getBlockByNumber => n.getBlockByNumber(ar, params),
-            .eth_getBlockByHash => n.getBlockByHash(ar, params),
-            .eth_sendRawTransaction => n.sendRawTransaction(ar, params),
         };
     }
 
-    // --- engine_newPayloadV4 ------------------------------------------------
+    // --- engine_newPayloadV2 / V3 / V4 ------------------------------------------
 
-    fn newPayloadV4(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
+    fn newPayload(n: *Node, ar: Allocator, params: []const json.Value, version: u8) !Outcome {
         n.stats.new_payload += 1;
         // The block's own arena: kept with the block if it is imported.
         const bar = try n.gpa.create(std.heap.ArenaAllocator);
@@ -249,13 +261,15 @@ pub const Node = struct {
         };
         const ba = bar.allocator();
 
-        const np = pl.fromJson(ba, 4, params) catch |e| switch (e) {
+        const np = pl.fromJson(ba, version, params) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .fail(rpc.invalid_params),
         };
         pl.checkParams(&np) catch return .fail(rpc.invalid_params);
         const cfg = n.spec.configAt(np.payload.timestamp) orelse return .fail(rpc.unsupported_fork);
-        if (!cfg.fork.atLeast(.prague)) return .fail(rpc.unsupported_fork);
+        // V2 ⇔ Shanghai, V3 ⇔ Cancun, V4 ⇔ Prague / Osaka (and the BPO forks).
+        const want: u8 = if (cfg.fork.atLeast(.prague)) 4 else if (cfg.fork.atLeast(.cancun)) 3 else 2;
+        if (version != want) return .fail(rpc.unsupported_fork);
 
         const hash = np.payload.block_hash;
         const parent_hash = np.payload.parent_hash;
@@ -282,12 +296,16 @@ pub const Node = struct {
         const r = try pl.newPayloadIn(n.gpa, ba, ar, &cfg, n.st, &parent, &np, anc.hashes, anc.base);
         switch (r.status) {
             .valid => {
+                // The receipts live in `ar` (execution scratch): keep a copy with the block.
+                const rs = try ba.alloc([]const u8, n.st.last_receipts.len);
+                for (rs, n.st.last_receipts) |*d, s| d.* = try ba.dupe(u8, s);
                 try n.st.finalizeBlock();
                 const b = try ba.create(blk.Block);
                 b.* = r.block.?;
                 try n.block_arenas.append(n.gpa, bar);
                 keep = true;
                 try n.tree.add(b, r.rlp_len);
+                try n.chain.putBlock(b, rs);
                 n.pool.removeIncluded(b);
                 return n.status(ar, .valid, hash, null);
             },
@@ -533,7 +551,7 @@ pub const Node = struct {
 
     // --- eth_sendRawTransaction --------------------------------------------------
 
-    fn sendRawTransaction(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
+    pub fn sendRawTransaction(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
         if (params.len != 1) return .fail(rpc.invalid_params);
         const raw = pl.data(ar, params[0]) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -599,82 +617,6 @@ pub const Node = struct {
         w.print(",\"commit\":\"0x{x}\"}}]", .{&c.commit}) catch return error.OutOfMemory;
         return .{ .result = out.written() };
     }
-
-    // --- eth_ ------------------------------------------------------------------
-
-    fn fullTxFlag(params: []const json.Value) ?bool {
-        if (params.len != 2) return null;
-        return switch (params[1]) {
-            .bool => |b| b,
-            else => null,
-        };
-    }
-
-    fn getBlockByNumber(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
-        const full = fullTxFlag(params) orelse return .fail(rpc.invalid_params);
-        const tag = switch (params[0]) {
-            .string => |s| s,
-            else => return .fail(rpc.invalid_params),
-        };
-        const hash: ?Hash = if (std.mem.eql(u8, tag, "latest") or std.mem.eql(u8, tag, "pending"))
-            n.tree.head
-        else if (std.mem.eql(u8, tag, "earliest"))
-            n.tree.base
-        else if (std.mem.eql(u8, tag, "safe"))
-            (if (std.mem.eql(u8, &n.safe, &zero_hash)) null else n.safe)
-        else if (std.mem.eql(u8, tag, "finalized"))
-            (if (std.mem.eql(u8, &n.finalized, &zero_hash)) null else n.finalized)
-        else h: {
-            const num = pl.quantity(u64, params[0]) catch return .fail(rpc.invalid_params);
-            // Walk the canonical chain back from the head.
-            var cur = n.tree.head;
-            while (true) {
-                const node = n.tree.get(cur).?;
-                if (node.header.number == num) break :h cur;
-                if (node.header.number < num or node.block == null) break :h null;
-                cur = node.header.parent_hash;
-            }
-        };
-        return n.blockObject(ar, hash, full);
-    }
-
-    fn getBlockByHash(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
-        const full = fullTxFlag(params) orelse return .fail(rpc.invalid_params);
-        const hash = pl.fixedData(32, params[0]) catch return .fail(rpc.invalid_params);
-        return n.blockObject(ar, hash, full);
-    }
-
-    fn blockObject(n: *Node, ar: Allocator, hash: ?Hash, full: bool) !Outcome {
-        const node = n.tree.get(hash orelse return .{ .result = "null" }) orelse return .{ .result = "null" };
-        var out: std.Io.Writer.Allocating = .init(ar);
-        writeBlock(&out.writer, node, full) catch return error.OutOfMemory;
-        return .{ .result = out.written() };
-    }
-
-    fn writeBlock(w: *std.Io.Writer, node: *const tree_mod.Node, full: bool) std.Io.Writer.Error!void {
-        const h = &node.header;
-        try w.print("{{\"hash\":\"0x{x}\",\"parentHash\":\"0x{x}\",\"sha3Uncles\":\"0x{x}\",\"miner\":\"0x{x}\",\"stateRoot\":\"0x{x}\",", .{ &h.hash, &h.parent_hash, &h.ommers_hash, &h.coinbase, &h.state_root });
-        try w.print("\"transactionsRoot\":\"0x{x}\",\"receiptsRoot\":\"0x{x}\",\"logsBloom\":\"0x{x}\",\"difficulty\":\"0x{x}\",", .{ &h.transactions_root, &h.receipts_root, &h.logs_bloom, h.difficulty });
-        try w.print("\"number\":\"0x{x}\",\"gasLimit\":\"0x{x}\",\"gasUsed\":\"0x{x}\",\"timestamp\":\"0x{x}\",\"extraData\":\"0x{x}\",", .{ h.number, h.gas_limit, h.gas_used, h.timestamp, h.extra_data });
-        try w.print("\"mixHash\":\"0x{x}\",\"nonce\":\"0x{x}\",\"baseFeePerGas\":\"0x{x}\",\"withdrawalsRoot\":\"0x{x}\",", .{ &h.prev_randao, &h.nonce, h.base_fee, &h.withdrawals_root });
-        try w.print("\"blobGasUsed\":\"0x{x}\",\"excessBlobGas\":\"0x{x}\",\"parentBeaconBlockRoot\":\"0x{x}\",\"requestsHash\":\"0x{x}\",", .{ h.blob_gas_used, h.excess_blob_gas, &h.parent_beacon_block_root, &h.requests_hash });
-        try w.print("\"size\":\"0x{x}\",\"uncles\":[],\"transactions\":[", .{node.raw_len});
-        if (node.block) |b| for (b.txs, 0..) |*t, i| {
-            if (i > 0) try w.writeByte(',');
-            if (!full) {
-                try w.print("\"0x{x}\"", .{&t.hash});
-                continue;
-            }
-            try w.print("{{\"hash\":\"0x{x}\",\"blockHash\":\"0x{x}\",\"blockNumber\":\"0x{x}\",\"transactionIndex\":\"0x{x}\",\"type\":\"0x{x}\",", .{ &t.hash, &h.hash, h.number, i, t.tx_type });
-            try w.print("\"from\":\"0x{x}\",\"nonce\":\"0x{x}\",\"gas\":\"0x{x}\",\"value\":\"0x{x}\",\"input\":\"0x{x}\",\"to\":", .{ &t.tx.sender, t.tx.nonce, t.tx.gas_limit, t.tx.value, t.tx.data });
-            if (t.tx.to) |to| try w.print("\"0x{x}\"}}", .{&to}) else try w.writeAll("null}");
-        };
-        try w.writeAll("],\"withdrawals\":[");
-        if (node.block) |b| for (b.withdrawals, 0..) |wd, i| {
-            try w.print("{s}{{\"index\":\"0x{x}\",\"validatorIndex\":\"0x{x}\",\"address\":\"0x{x}\",\"amount\":\"0x{x}\"}}", .{ if (i == 0) "" else ",", wd.index, wd.validator_index, &wd.address, wd.amount_gwei });
-        };
-        try w.writeAll("]}");
-    }
 };
 
 // ---------------------------------------------------------------------------
@@ -717,9 +659,11 @@ test "engine: routing and forkchoice edge cases on a genesis-only chain" {
         .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}", .want = "\"result\":\"0x7\"" },
         .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_blockNumber\",\"params\":[]}", .want = "\"result\":\"0x0\"" },
         .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[1]}", .want = "-32602" },
-        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV3\",\"params\":[]}", .want = "-32601" },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV1\",\"params\":[]}", .want = "-32601" },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV2\",\"params\":[]}", .want = "-32602" },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV3\",\"params\":[]}", .want = "-32602" },
         .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV4\",\"params\":[]}", .want = "-32602" },
-        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_exchangeCapabilities\",\"params\":[[]]}", .want = "\"result\":[\"engine_newPayloadV4\"," },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_exchangeCapabilities\",\"params\":[[]]}", .want = "\"result\":[\"engine_newPayloadV2\",\"engine_newPayloadV3\",\"engine_newPayloadV4\"," },
         .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_exchangeCapabilities\",\"params\":[[1]]}", .want = "-32602" },
         .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_getClientVersionV1\",\"params\":[{\"code\":\"LH\",\"name\":\"l\",\"version\":\"1\",\"commit\":\"0x00000000\"}]}", .want = "\"result\":[{\"code\":\"ZS\",\"name\":\"zest\"" },
         .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_getBlobsV1\",\"params\":[[\"" ++ z ++ "\"]]}", .want = "-38005" }, // Osaka active
@@ -733,7 +677,7 @@ test "engine: routing and forkchoice edge cases on a genesis-only chain" {
         .{ .body = try std.fmt.allocPrint(ar, fcu_f ++ "[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"" ++ z ++ "\",\"finalizedBlockHash\":\"" ++ z ++ "\"}}," ++ attrs ++ "]}}", .{ gh, 100 }), .want = "-38003" },
         .{ .body = try std.fmt.allocPrint(ar, fcu_f ++ "[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"" ++ z ++ "\",\"finalizedBlockHash\":\"" ++ z ++ "\"}},{{\"timestamp\":\"0x65\"}}]}}", .{gh}), .want = "-38003" },
         .{ .body = try std.fmt.allocPrint(ar, fcu_f ++ "[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"" ++ z ++ "\",\"finalizedBlockHash\":\"" ++ z ++ "\"}}," ++ attrs ++ "]}}", .{ gh, 112 }), .want = "\"error\":{\"code\":-32000,\"message\":\"Server error\",\"data\":{\"err\":\"SystemContractEmpty\"}}" }, // no 7002 code: unbuildable
-        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"latest\",false]}", .want = try std.fmt.allocPrint(ar, "\"result\":{{\"hash\":\"{s}\"", .{gh}) },
+        .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"latest\",false]}", .want = try std.fmt.allocPrint(ar, "\"hash\":\"{s}\"", .{gh}) },
         .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"0x1\",false]}", .want = "\"result\":null" },
         .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"finalized\",false]}", .want = "\"result\":null" },
         .{ .body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByHash\",\"params\":[\"" ++ u ++ "\",false]}", .want = "\"result\":null" },
@@ -821,7 +765,9 @@ test "engine: sendRawTransaction → forkchoiceUpdated(attributes) → getPayloa
     try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "0x{x}", .{21000 * 5 * gwei}), gp2.object.get("blockValue").?.string);
     try testing.expectEqual(@as(usize, 1), n.stats.rebuilt);
 
-    // The CL sends it back.
+    // The CL sends it back. As V3 (Cancun's version) it is the wrong version for Osaka.
+    const np3 = try std.fmt.allocPrint(ar, "[{f},[],\"0x{x}\"]", .{ std.json.fmt(ep2, .{}), &@as(P.Hash, @splat(0xbb)) });
+    try testing.expectEqual(@as(i64, -38005), try S.code(ar, h, "engine_newPayloadV3", np3));
     const np = try std.fmt.allocPrint(ar, "[{f},[],\"0x{x}\",{f}]", .{ std.json.fmt(ep2, .{}), &@as(P.Hash, @splat(0xbb)), std.json.fmt(gp2.object.get("executionRequests").?, .{}) });
     const st1 = try S.call(ar, h, "engine_newPayloadV4", np);
     try testing.expectEqualStrings("VALID", st1.object.get("status").?.string);
