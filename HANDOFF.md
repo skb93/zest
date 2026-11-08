@@ -1,6 +1,6 @@
 # zest — handoff notes
 
-State as of 2026-11-07 (commit after this file lands). Read `README.md` first.
+State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 
 ## Where things are
 | path | what |
@@ -10,12 +10,13 @@ State as of 2026-11-07 (commit after this file lands). Read `README.md` first.
 | `src/crypto/` | BN254 (generic tower; `reference` oracle + `fast`), BLS12-381 (blst), KZG (c-kzg shim), P-256 |
 | `src/chain/` | tx decoding + sender recovery (`tx.zig`), header/body decode, validation, block execution (`block.zig`) |
 | `src/db/` | LMDB binding (`lmdb.zig`), stream trie builder with opaque subtrees (`builder.zig`), disk state store (`statedb.zig`) |
-| `src/chain/payload.zig` | Engine API `engine_newPayloadV4`: JSON params → payload, payload → block (blockHash + blob versioned hashes), VALID / INVALID / -32602 / -38005 |
-| `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet`, `fromFixture` (EEST networks) |
+| `src/chain/payload.zig` | Engine API `engine_newPayloadV3` (Cancun) / `V4` (Prague, Osaka): JSON params → payload, payload → block (blockHash + blob versioned hashes), VALID / INVALID / -32602 / -38005 |
+| `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet` and `hoodi`, `fromFixture` (EEST networks), `fromGenesis` (geth `config`) |
+| `src/chain/genesis.zig` | geth `genesis.json` → spec + alloc state + genesis header (go-ethereum `toBlock` rules; Cancun must be active at genesis) |
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution) |
 | `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn` (see known gaps 7). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`) |
-| `tools/` | `zest-p2p-probe`, `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP); `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
+| `tools/` | `zest-p2p-probe`, `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -34,9 +35,13 @@ zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --verify-root .  # exer
 zest-blocktest --fork Osaka --db /tmp/zbt --record-min 2 --unwind .       # + undo every block from its changeset
 zest-blocktest --fork Osaka --witness .                                   # every block again on partial tries
 zest-blocktest --fork Osaka --witness-lazy .                              # same, nothing preloaded (lazy proof reads)
-# engine tests (the same chains fed as engine_newPayloadV4 calls)
+# engine tests (the same chains fed as engine_newPayloadV4 calls; Cancun payloads V3)
 cd ../zest-vectors/eest/fixtures/blockchain_tests_engine         && ../../../../zest/zig-out/bin/zest-enginetest --fork Prague --verify-root --negative .
 cd ../zest-vectors/eest-develop/fixtures/blockchain_tests_engine && ../../../../zest/zig-out/bin/zest-enginetest --fork Osaka --verify-root --negative .
+# Cancun (stable fixtures): state 16,847, blockchain 17,685 (+60 unsupported ShanghaiToCancun), engine 17,685 (+60)
+zest-statetest --fork Cancun . ; zest-blocktest --fork Cancun --verify-root . ; zest-enginetest --fork Cancun --verify-root --negative .
+# Hoodi from genesis (network: ≤ 5 req/s to a public endpoint, blocks cached; --offline = cache only)
+zest-sync-rpc --db /scratch/hoodi-db --to 1000
 ```
 Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`state_tests`, `blockchain_tests`,
 `blockchain_tests_engine` only).
@@ -47,7 +52,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    `--fork` of the fork it ends in. Mutation check: switch at 15,001 instead of 15,000 → 33 Osaka failures.
    ✅ **Chain spec in `src/`** (11-07): `src/chain/spec.zig` — `ChainSpec{chain_id, forks (ordered timestamp
    activations), genesis_hash, block_forks}`, `configAt(ts) ?blk.Config` (null for forks zest does not implement:
-   Shanghai/Cancun/pre-Shanghai), `forkId(number, time)` (EIP-2124, for p2p Status). Built-in `mainnet`: Prague
+   Shanghai/pre-Shanghai; Cancun since 11-08, item 8), `forkId(number, time)` (EIP-2124, for p2p Status). Built-in `mainnet`: Prague
    1746612311, Osaka 1764798551, BPO1 1765290071 (10/15/8346193), BPO2 1767747671 (14/21/11684671); verified against
    reth's `eth_config` (BPO2 time + blobs, forkId 0x07c9462e — a CRC over *every* activation, pinned by the unit test
    "mainnet fork ids") and ethrex v30's embedded mainnet genesis config (all times + blob schedules).
@@ -231,6 +236,58 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    Open: discv4 (and v5), a listener (`Conn.accept` exists, untested on a socket), Ping/Pong handling in a
    long-lived session, eth/68 GetBlockHeaders/GetBlockBodies/Receipts, snap/1, peer management, read
    timeouts via `std.Io` (the probe uses SO_RCVTIMEO).
+
+8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
+   * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
+     checked against execution-specs `forks/cancun` vs `forks/prague` (fork.py, transactions.py, vm/interpreter.py,
+     vm/instructions/system.py, vm/gas.py, precompiled_contracts/mapping.py; `vm/instructions/environment.py` is
+     identical, i.e. EXTCODE* never followed delegations):
+     | rule | where |
+     |---|---|
+     | no EIP-7702: type-4 tx invalid (`type_not_supported`), EIP-3607 rejects *any* sender code, no delegation following in CALL*/the tx call/no delegated-address warming | `evm/transaction.zig`, `evm/interpreter.zig` (`executable`, `opCall`) |
+     | no EIP-7623 calldata floor (neither the validity check nor the post-refund floor) | `evm/transaction.zig` |
+     | precompiles 0x01–0x0a only (EIP-2537 BLS 0x0b–0x11 are Prague) — `index` and the EIP-2929 warm set | `evm/precompiles.zig` |
+     | no EIP-2935 history system call; no EIP-6110 deposit parsing, no EIP-7002/7251 system calls, no requests hash | `chain/block.zig` `execute` |
+     | 20-field header (no `requests_hash`): `Header.no_requests_hash` (false = 21 fields, the zero value on purpose: `std.mem.zeroes(Header)` in other files stays Prague); `decodeHeader` takes 20 or 21 fields, `validateHeader`/`execute` require the layout of the block's fork (`InvalidHeaderFields`) | `chain/block.zig` |
+     | blob schedule 3 / 6 / 3338477 (EIP-4844; EIP-7691 is Prague) | `Config.blobs` from the spec; statetest defaults |
+     | `engine_newPayloadV3` (3 params, no executionRequests; V3 ⇔ Cancun, V4 ⇔ Prague/Osaka, else -38005) | `chain/payload.zig` (additive: V3 header without requests hash) |
+     Opcodes: identical tables (Cancun added TLOAD/TSTORE/MCOPY/BLOBHASH/BLOBBASEFEE; Prague added none);
+     `Fork.cancun` reuses `op_table_prague` (`run` gets a third comptime instance). The 4788 beacon-root call
+     is Cancun. Gates: EEST stable `--fork Cancun` state 16,847 / blockchain 17,685 / engine 17,685 (60
+     `ShanghaiToCancunAtTime15k` unsupported each: no Shanghai rules); develop state 16,847; the 98
+     `CancunToPragueAtTime15k` now pass under `--fork Prague` (blockchain 20,957, engine 20,976, 0 unsupported).
+     Mutation: calldata floor active in Cancun → (see the next commit).
+   * **Genesis loader** (`src/chain/genesis.zig`): `parse` (config → `spec.fromGenesis`; header template per
+     go-ethereum `Genesis.toBlock`: base fee 1 gwei unless given, withdrawals root = empty trie, blob gas fields
+     from the JSON or 0, zero parent beacon root, requests hash = sha256("") only if Prague is at genesis),
+     `loadAlloc` (balance / nonce / code / storage; numbers as JSON numbers, decimal or 0x-hex like geth's
+     HexOrDecimal), `header(state_root)`. `spec.fromGenesis`: `<fork>Time` keys, forks at the same time collapse
+     to the last (Shanghai + Cancun at 0 on Hoodi), a fork without a `blobSchedule` entry inherits the previous one
+     (EIP-7892: Hoodi's Osaka), `<fork>Block` keys → `block_forks` for the fork id. `test/hoodi.zig` (in `zig build
+     test`) embeds `test/hoodi/genesis.json` (50 kB, sha256 f1cb023a…0083) and checks: state root
+     0xda87d7f5…7576 and hash 0xbbe31286…c971b (both = `eth_getBlockByNumber(0)` of the public RPC), schedule =
+     built-in `spec.hoodi`.
+   * **Hoodi fork schedule** (`spec.hoodi`; sources in the comment above it): chain id 560048, Shanghai + Cancun at
+     genesis (1742212800), Prague 1742999832 (epoch 2048), Osaka 1761677592 (epoch 50688), BPO1 1762365720 (10/15/
+     8346193), BPO2 1762955544 (14/21/11684671). From eth-clients/hoodi `metadata/genesis.json`; the CL
+     `config.yaml` epochs × 384 s + 1742213400 give the same four times; EF blog (Pectra at epoch 2048, 2025-03-26
+     14:37:12 UTC) and Lodestar v1.35.0 notes (Fusaka at epoch 50688, 2025-10-28 18:53:12 UTC). Unit test "hoodi fork
+     ids" pins all of it (and the genesis hash, a CRC input) to go-ethereum's `core/forkid/forkid_test.go` Hoodi table
+     (0xbef71d30 → 0x0929e24e → 0xe7e0e7ff → 0x3893353e → 0x23aa1351).
+   * **`zest-sync-rpc`** (`tools/syncrpc.zig`): genesis.json → fresh LMDB store (`--db`, deleted first) → for n =
+     1..N: `eth_getBlockByNumber(n, true)` from `<cache>/<n>.json` or the endpoint (std.http.Client, one keep-alive
+     TLS connection, requests started ≥ 1/rate apart incl. retries, `--rate` ≤ 5), cached only after it parsed as block
+     n; block RLP rebuilt from the JSON (legacy + types 1–4 re-encoded, each keccak = the tx `hash`; header encoded,
+     keccak = block `hash`; withdrawals), then `decodeBlock` (sender recovery) → `validateHeader` against the parent →
+     `execute` (state root, receipts root, bloom, gas used, tx/withdrawals roots) → commit. Stops at the first failure.
+     Endpoint `https://rpc.hoodi.ethpandaops.io` (listed on hoodi.ethpandaops.io, the network's homepage per the
+     eth-clients/hoodi README; no key). It is an erpc proxy over 12 geth/erigon upstreams; it ignores `eth_config`.
+     First milestone (11-08): blocks 1..1,000 from genesis, every state root exact (first txs at block 2; block
+     1,500 already 16 txs / 28.5 Mgas). Longer run: see the next commit.
+   * Not done / next: Shanghai rules (60 ShanghaiToCancun cases); the RPC server (`src/rpc`, other owner) has no
+     `engine_newPayloadV3` route and prints `requestsHash` for Cancun headers too; `zest-sync-rpc` always restarts from
+     genesis (no resume from a store: the store numbers commits itself, see item 2); blocks are fetched one per request
+     (no batching), so a sequential run is latency-bound at ~2–4 blocks/s.
 
 ## Differential fuzzing (`zig build fuzz` → `zig-out/bin/zest-fuzz`, 11-07)
 Zig 0.17.1's built-in `zig build test --fuzz` fails here ("corrupted coverage file: pcs_len was zero"), so

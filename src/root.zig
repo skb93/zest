@@ -13,6 +13,7 @@ pub const chain = struct {
     pub const block = @import("chain/block.zig");
     pub const payload = @import("chain/payload.zig");
     pub const spec = @import("chain/spec.zig");
+    pub const genesis = @import("chain/genesis.zig");
     pub const tree = @import("chain/tree.zig");
 };
 pub const crypto = struct {

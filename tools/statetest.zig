@@ -1,6 +1,6 @@
 //! zest-statetest: run EEST/ethereum-tests GeneralStateTest fixtures.
 //!
-//!   zest-statetest [--fork Prague] [--verbose] <dir-or-file>...
+//!   zest-statetest [--fork Prague|Osaka|Cancun] [--verbose] <dir-or-file>...
 //!
 //! Files are processed in parallel; prints per-directory and total
 //! pass / fail / unsupported counts. "Unsupported" means a precompile that
@@ -191,7 +191,7 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     const src = try std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ar, .limited(512 << 20));
     const root = try json.parseFromSliceLeaky(json.Value, ar, src, .{});
 
-    const fork_id: interp.Fork = if (std.mem.eql(u8, ctx.fork, "Osaka")) .osaka else if (std.mem.eql(u8, ctx.fork, "Prague")) .prague else return error.UnsupportedFork;
+    const fork_id: interp.Fork = if (std.mem.eql(u8, ctx.fork, "Osaka")) .osaka else if (std.mem.eql(u8, ctx.fork, "Prague")) .prague else if (std.mem.eql(u8, ctx.fork, "Cancun")) .cancun else return error.UnsupportedFork;
     var stats: Stats = .{};
     var it = root.object.iterator();
     while (it.next()) |kv| {
@@ -203,8 +203,9 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
 
         const excess = if (env.get("currentExcessBlobGas")) |v| try hexU64(v.string) else 0;
         // Blob parameters come from the fixture's blob schedule for this fork.
-        var fraction: u64 = 5007716;
-        var max_blobs: u64 = 9;
+        // Defaults: EIP-4844 (Cancun) 3338477 / 6, EIP-7691 (Prague, Osaka) 5007716 / 9.
+        var fraction: u64 = if (fork_id == .cancun) 3338477 else 5007716;
+        var max_blobs: u64 = if (fork_id == .cancun) 6 else 9;
         if (t.get("config")) |c| if (c.object.get("blobSchedule")) |bs| if (bs.object.get(ctx.fork)) |sched| {
             fraction = try hexU64(sched.object.get("baseFeeUpdateFraction").?.string);
             max_blobs = try hexU64(sched.object.get("max").?.string);

@@ -25,6 +25,7 @@ pub const Stats = struct {
 pub fn parseFork(name: []const u8) !Fork {
     if (std.mem.eql(u8, name, "Osaka")) return .osaka;
     if (std.mem.eql(u8, name, "Prague")) return .prague;
+    if (std.mem.eql(u8, name, "Cancun")) return .cancun;
     return error.UnsupportedFork;
 }
 
@@ -163,8 +164,10 @@ pub fn genesisHeader(ar: Allocator, g: json.ObjectMap) !blk.Header {
         .blob_gas_used = try hexU64(try s(g, "blobGasUsed")),
         .excess_blob_gas = try hexU64(try s(g, "excessBlobGas")),
         .parent_beacon_block_root = try hexHash(try s(g, "parentBeaconBlockRoot")),
-        .requests_hash = try hexHash(try s(g, "requestsHash")),
+        // Cancun genesis headers have no requestsHash (20 fields).
+        .requests_hash = if (g.get("requestsHash")) |v| try hexHash(v.string) else @splat(0),
         .hash = undefined,
+        .no_requests_hash = g.get("requestsHash") == null,
     };
     h.hash = P.keccak(try blk.encodeHeader(ar, &h));
     if (!std.mem.eql(u8, &h.hash, &(try hexHash(try s(g, "hash"))))) return error.GenesisHashMismatch;
