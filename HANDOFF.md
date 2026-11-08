@@ -15,10 +15,10 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet` and `hoodi`, `fromFixture` (EEST networks), `fromGenesis` (geth `config`) |
 | `src/chain/genesis.zig` | geth `genesis.json` → spec + alloc state + genesis header (go-ethereum `toBlock` rules; Cancun must be active at genesis) |
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
-| `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`) (see known gaps 7, 7b, 7c). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
+| `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`), snap/1 codecs (`snap.zig`) (see known gaps 7, 7b, 7c, 7e). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`); user JSON-RPC: `eth.zig` (eth_/net_/web3_ methods, item 5d), `call.zig` (eth_call execution), `chaindata.zig` (receipts + tx-lookup interface: `Mem`, `ChainDb`) |
-| `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider) — known gaps 7c, 7d |
-| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-kzgtest` (c-kzg / consensus-spec KZG vectors), `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-rpctest` (user JSON-RPC over HTTP, item 5d), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
+| `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider), `rangeproof.zig` (snap range proofs), `snap.zig` (snap/1 state sync driver) — known gaps 7c, 7d, 7e |
+| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-kzgtest` (c-kzg / consensus-spec KZG vectors), `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-rpctest` (user JSON-RPC over HTTP, item 5d), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`, `zest-snap-sync` (snap/1 state sync, item 7e); `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -54,6 +54,8 @@ zest-txtest --fork Prague /home/eth/zest-vectors/ethereum-tests-tx/TransactionTe
 zest-sync-rpc --db /scratch/hoodi-db --to 1000
 # pipelined sync (live Hoodi; resumes at the stored head) / the same pipeline offline from a block store
 zest-p2p-sync --db DBDIR --enrs enrs.txt [--serve 1] ; zest-p2p-sync --db DBDIR --source BLOCKSTORE --check-root 1 --verify-db 1
+# snap/1 state sync of Hoodi (live; resumes from the store's progress keys)
+zest-snap-sync --db DBDIR --enrs enrs.txt [--max-secs 3600]
 ```
 Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`state_tests`, `blockchain_tests`,
 `blockchain_tests_engine` only). Also (item 9, not commit gates): EEST `tests@v21.0.2` in
@@ -868,7 +870,108 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    (`zest-p2p-sync --db /home/eth/zest-vectors/agent26-db` resumes at 102,801).
    Open: header skeleton (not done: the unconfirmed tail is still bounded only by `lookahead` = 4,096), `chaindb.prune`
    from the previous finalized number, faster execution (the pipeline is execution-bound: 2 cores), receipts serving
-   from pruned history, an inbound listener (Sam's call), tx gossip, snap/1.
+   from pruned history, an inbound listener (Sam's call), tx gossip (snap/1: 7e).
+
+   **7e. snap/1 state sync (11-08, agent 30):**
+   | file | what |
+   |---|---|
+   | `p2p/snap.zig` | snap/1 codecs (GetAccountRange/AccountRange, GetStorageRanges/StorageRanges, GetByteCodes/ByteCodes, GetTrieNodes/TrieNodes), `Request` (dupe/free for the manager), slim ↔ full accounts, slot values, compact paths, `emptyAnswer`, `ethLength` (snap offset = 0x10 + 17 for eth/68, + 18 for eth/69) |
+   | `sync/rangeproof.zig` | `verify(root, first, keys, values, proof)` = geth `trie.VerifyRangeProof` semantics; `prove` (proof from a full node map) |
+   | `db/snapshot.zig` | `Writer` (range-replacing writes into `acct` / `stor` / `code`), `buildRecords` (all branch records + every storage root from the flat state, in 4-nibble groups) |
+   | `sync/snap.zig` | `Syncer`: pivot, 16 account tasks, storage tasks (batched / large / 16 chunks), codes, pivot moves, progress in `meta/snap/…`, build + root check, healing (GetTrieNodes diff against `Db.snapSlotRef`), commit as base; tests with an in-process snap server |
+   | `p2p/session.zig`, `peers.zig`, `testpeer.zig` (+) | `Peer.want_snap` / `snap_version`, `snapRel`/`sendSnap`; `Config.snap` / `require_snap` (DialOutcome `no_snap`, banned like `useless_range`), `Request.snap`, snap responses matched by id like eth, snap requests from peers answered empty; `PeerInfo.snap`; `testpeer.Options.snap` (a `SnapHandler` serves snap/1) |
+   | `db/statedb.zig` (+, additive) | `snapRecordKey`, `snapRecordValue`, `snapSlotRef` (reference of the local node in any slot of the account / a storage trie: records + flat scan), `snapCommitBase` |
+   | `tools/snap_sync.zig` | `zest-snap-sync --db DIR --enrs FILE [--max-secs ≤ 7200] [--max-dials ≤ 600] [--max-peers ≤ 10] [--max-dialing ≤ 8]` (resumes from the store); `--build-only 1`: offline record build + local root vs the saved pivot, aborted afterwards |
+
+   **Range proofs** (`rangeproof.zig` header): instead of geth's mutable partial trie (proofToPath → unsetInternal →
+   re-insert), the proof is walked along `first` and along the last key; every subtree strictly left of the first path
+   / right of the last path becomes an opaque item of `db/builder.zig` (a branch slot's reference, or the exact leaf /
+   the extension's child branch where a path ends), the given leaves go in between, and the rebuilt root must equal
+   the root. Equal roots (collision resistance) ⇒ the rebuilt node tree is the trie, so the leaves are exactly its
+   keys in [first, last]; `more` = any right subtree. geth special cases kept: no proof → the leaves are the whole
+   trie; empty range with a proof → nothing at/after `first` (MoreEntries); non-increasing keys, empty values
+   (deletions), keys before `first` → BadRange; malformed/missing nodes, items with prefix relations → BadProof (never a
+   panic); extra proof nodes are fine. Tests (ported from go-ethereum `trie/proof_test.go`, on random tries built with
+   `mpt.Trie`, proofs from `prove`): TestRangeProof (500 random ranges), …WithNonExistentProof (500), …WithInvalid-
+   NonExistentProof (200), OneElement (exact / non-existent edge / 0x00 edge / last element / one-leaf trie incl. empty
+   range after it), AllElements (no proof, existent + 0x00 edges), SingleSide, EmptyRange (after the last key ok; inside
+   → MoreEntries; first key existing → MoreEntries), BloatedProof (all nodes), HasRightElement; TestBadRangeProof (400
+   rounds: modified key, modified value, added key, removed middle key = TestGappedRangeProof, swapped values, empty
+   value — every one rejected), not-increasing / duplicate keys, key before `first`, TestSameSideProofs, whole range
+   without proof minus first/last leaf, every proof node dropped in turn, 8 random bit flips in every proof node; and a
+   differential test over 24 tries (1..1,500 leaves, values 1..120 bytes so embedded nodes occur) × 60 random
+   ranges with random `first` (between keys or on one): verify ⇔ the true slice, `more` ⇔ end < n, a dropped leaf
+   anywhere but the last → rejected.
+
+   **Snapshot write path**: verified ranges go straight into the flat tables (they are keyed by hash = trie order):
+   `putAccounts(lo, hi, keys, accounts)` deletes whatever the store held in [lo, hi] and writes the range (a range
+   re-downloaded from a newer pivot replaces the old one exactly); `putStorage(acct, lo, hi, slots)` the same within
+   one account's DUPSORT list; codes by hash. Accounts are stored with the storage root the peer sent. Commits every
+   64 MB with the progress keys (`meta`: `snap/pivot`, `snap/tasks` = 16 × (lo, hi, done), `snap/st/<acct‖lo>` =
+   pending storage task, `snap/code/<hash>` = pending code), so a SIGKILL loses at most the uncommitted part and a
+   rerun resumes. Then `buildRecords`: one pass over `acct`, each account's slots built into its storage trie (its
+   root replaces the stored one if they differ — the local trie always describes the local data), the account trie in
+   4-nibble groups (each group built alone with `builder.Builder`, branch records written for ≥ `record_min` leaves,
+   the group's top branch joins the top build as an opaque item): memory = largest group + 65,536 top items. Unit
+   test: 3,000 accounts / storage incl. a 5,000-slot trie written in shuffled chunks, stale entries first, storage
+   twice → `buildRecords` root = `apply` on an empty store, all four state tables byte-identical, `checkRecords`
+   equal, `snapSlotRef("")` = root, a later block applies identically. Final check = the built root equals the pivot
+   header's state root; then `Db.snapCommitBase` (or `commitBase` after a heal `apply`) sets head = pivot.
+
+   **Healing** (the choice: moving pivot + trie-node healing, not "fixed pivot, restart on expiry"): peers serve only
+   their last ~128 states (geth), and Hoodi's state takes far longer than 128 blocks to download, so a fixed pivot
+   cannot work. The pivot moves when the best announced head is > 96 blocks above it, or when ≥ max(2, half the snap
+   peers) answered its root with nothing; unfinished tasks continue under the new root. Storage tasks remember the
+   root their account came from: those are requested alone, and no list / a list that fails verification under a newer
+   root is not blamed on the peer (the storage changed: left to healing). After `buildRecords`, if the root differs:
+   walk the pivot's account trie from the root; a node whose reference equals `Db.snapSlotRef` at the same path is
+   skipped, others are fetched with GetTrieNodes (≤ 384 paths per request, every node checked by hash), absent children
+   / divergent extension or leaf paths delete the local keys under them, a leaf sets the account and — when its
+   storage root differs from the local one — heals that storage trie the same way (`[account, path…]` path sets);
+   missing code is fetched; the changes go through `Db.apply` (records maintained, root recomputed) and rounds repeat
+   (with a fresh pivot if it went stale meanwhile) until the root matches (≤ 12 rounds).
+
+   Tests (`zig build test`): `snap:` codec round trips, every truncation of every message rejected, offsets;
+   `snapshot:` above; `snap sync:` three loopback snap peers (testpeer + an in-process server over full `mpt.Trie`
+   node maps answering exactly like geth's handlers: byte limits, first key ≥ limit included, proofs only for
+   origin ≠ 0 or truncation, no list for accounts without storage) — (1) 1,500 accounts, 300 storage tries incl.
+   3,000 slots in one, 6 KB / 4 KB response limits (many ranges, a large trie split into chunks): root exact, no
+   healing, head = pivot, `referenceRoot`, `checkRecords`, every account + code; (2) the server switches to a mutated
+   state after 20 account answers (balances, 40 deleted accounts, 20 new ones with storage + new code, edited /
+   deleted / added slots incl. the big trie): the pivot moves, healing converges to the new root.
+
+   **Mutations** (run on a copy of the tree, `zig build unit -Dtest-filter=…`; all 8 caught): (M1) range proof without
+   the rebuilt-root comparison — i.e. a range with a missing middle leaf or a forged edge proof accepted → all 3
+   rangeproof tests fail; (M2) right-side subtrees dropped → 2 fail; (M3) keys before `first` allowed → TestBadRangeProof
+   fails; (M4) `buildRecords` keeps the stored storage roots → snapshot test; (M5) `putStorage` without deleting the
+   range first → snapshot test (caught only after the test got a stale slot that is not in the state: identical
+   re-writes alone could not see it); (M6) healing: an absent branch child deletes nothing, (M7) storage tries never
+   healed, (M8) a storage list from an older root that fails verification is blamed on the peer instead of dropped →
+   the moving-pivot test fails each time (M8: peers banned, never converges).
+
+   **Live Hoodi (11-08, agent 30; outbound only, no listening port, ≤ 8 dials at once, ≤ 10 sessions, ≤ 600 dials
+   per run, public IPv4 only, EIP-1459 list `all.hoodi.ethdisco.net` = 334 ENRs + discv4; DB
+   `/home/eth/zest-vectors/agent30-db` on NVMe; `taskset -c 2,10`, host shared with other agents' builds):** the full
+   Hoodi state was snap-synced and **verified: the store's state root = the state root of pivot block 3,974,049
+   (`0x7d356f19…2128`, root `0x43f859ad3a48e1a1f06c4b7fed63818d06dc7eb97e7849134abe30a0cbf33ee5`), store head = that
+   block**. 52,533,758 accounts, 4,259,278 storage tries with 282,650,338 slots, ~5.0 M bytecodes written (1.5 GB of
+   code in run 3 alone), 1,807,694 branch records (record_min 64). Three runs, 117 min of live network time in total:
+   | run | live | pivots | what | notes |
+   |---|---|---|---|---|
+   | 1 | ~35 min | 3,973,509 | 0 → 31.6 % of the keyspace: 16.5 M accounts, 133 M slots, 1.59 M codes, 8.4 GB written | stopped by hand (SIGKILL): the first pivot move hung — the header request skipped every peer whose announced eth/69 head was stale, so only one peer was ever asked (fixed; HANDOFF Gotchas) |
+   | 2 | ~32 min | 3,973,684, 3,973,773 | resumed at 31.6 % (from the `snap/…` progress keys) → 66.2 % | stopped by hand to deploy a fix: after each pivot move the older-root storage tasks went one account per request (20k requests); now batched with a solo retry on the first ambiguous list |
+   | 3 | 49.8 min | 3,973,864, 3,973,953, 3,974,049 | resumed at 66.2 % → 100 % in 2,151 s, then `buildRecords` 822 s (52.5 M accounts, 4.26 M storage tries, 283 M slots), local root `0x6b8accf0…` ≠ pivot → **1 heal round, 10.5 s: 83 GetTrieNodes requests, 19,896 trie nodes, 752 accounts, 7,499 slots, 133 deletions → root exact** | 419 account / 12,509 storage / 6,654 code / 9 header requests, 6.0 GB of responses (TCP 3.83 GB in, Snappy), 0 bad answers, 0 timeouts, 8 gone; 532 dials (348 distinct), 21 sessions: Geth 5 (served 18,471 requests), Nethermind 8 (1,189), `enrscout` crawlers 8 (none); 460 `too_many_peers` at dial |
+   Rate: ~20 k accounts/s with 2–3 Geth peers early on, falling to ~0.5 %/min of the keyspace in the last third:
+   there the main thread was **disk-bound** (`rq_qos_wait`: LMDB writeback of range writes spread over a 30 GB B-tree
+   on the shared NVMe, ~21 % CPU), not peer-bound. Healing was small because every pivot move happens ≤ ~100 blocks
+   apart and all later ranges come from the newer roots: only the ranges of older pivots needed it. Disk: 35 GB
+   (`du`; 1.1 TB apparent = the sparse LMDB map) — left in place (< 40 GB): `zest-snap-sync --db
+   /home/eth/zest-vectors/agent30-db` reopens it (base = block 3,974,049). **Not done: hand-off to the full-sync
+   pipeline** at the pivot: the chain DB needs a base at the pivot header plus the 256 headers below it (BLOCKHASH;
+   `Tree.commitBase` + `canon`), then `zest-p2p-sync --db` would link from the pivot — see PRODUCTION P3.
+   Open: hand-off; overlap/no-sync commits or sorted per-task staging for the disk-bound phase; more than one request
+   per peer; serving snap (we answer empty); `buildRecords` multi-threaded (822 s on one core); records for the
+   heal of very large storage tries are fine but untested live beyond 7.5 k slots.
 
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
@@ -1184,6 +1287,12 @@ mismatches all InvalidBlockHash), block 2.40M (2.28M blocks re-encoded identical
 * DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).
 
 ## Gotchas
+- **snap/1** (11-08): message ids follow eth's (0x10 + 17 for eth/68, + 18 for eth/69 — BlockRangeUpdate takes one);
+  geth sends *no* slot list for a requested account without storage in the served state (lists then shift against
+  the request), so only accounts of the root being asked go into one GetStorageRanges batch; an eth/69 peer's
+  announced head (Status / BlockRangeUpdate) can be dozens of blocks stale — never filter pivot-header requests by
+  it (a pivot move once hung for minutes asking the single peer whose head was fresh); devp2p/snap.md on master is
+  snap/2 (GetTrieNodes removed) — snap/1 is what geth serves by default.
 - **No AVX-512 anywhere** (11-07): `build.zig` wraps the target in `noAvx512` (native CPU minus every AVX-512
   feature; the CPU model must be set to native explicitly or Zig serializes "baseline"). Check after build changes:
   `objdump -d --no-show-raw-insn zig-out/bin/* | grep -c zmm` → 0. This host's Xeon 6246 downclocks under AVX-512
