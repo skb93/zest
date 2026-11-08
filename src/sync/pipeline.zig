@@ -63,6 +63,16 @@ pub const Options = struct {
     /// Test hook, called on the executor thread after each committed block.
     on_commit: ?*const fn (ctx: ?*anyopaque, number: u64) void = null,
     on_commit_ctx: ?*anyopaque = null,
+    /// Shared tree (the `zest` node: the Engine API uses it too): taken around each block on
+    /// the executor thread; `leave` must close the store's write transaction (it is bound to
+    /// the thread). Without it the executor owns `tree` / `db` between `start` and `stop`.
+    lock: ?Lock = null,
+};
+
+pub const Lock = struct {
+    ctx: *anyopaque,
+    enter: *const fn (ctx: *anyopaque) void,
+    leave: *const fn (ctx: *anyopaque) void,
 };
 
 pub const Stage = enum { decode, header, execute, commit, forkchoice };
@@ -216,6 +226,27 @@ pub const Pipeline = struct {
         return .{ .stats = self.stats, .queued = self.queue.items.len - self.qhead, .queued_bytes = self.qbytes, .head = self.exec };
     }
 
+    /// Shared tree, called with its lock held: when nothing is queued, restart `put` at the
+    /// tree's head (after blocks were imported or the head moved outside the pipeline).
+    /// Returns false (nothing changed) while blocks are queued.
+    pub fn resync(self: *Pipeline) bool {
+        const h = self.tree.header(self.tree.head).?;
+        self.lock();
+        defer self.unlock();
+        if (self.queue.items.len != self.qhead or self.failed != null) return false;
+        self.put_next = h.number + 1;
+        self.put_hash = h.hash;
+        self.exec = .{ .earliest = self.exec.earliest, .number = h.number, .hash = h.hash, .time = h.timestamp };
+        return true;
+    }
+
+    /// Queued blocks not yet taken by the executor.
+    pub fn queued(self: *Pipeline) usize {
+        self.lock();
+        defer self.unlock();
+        return self.queue.items.len - self.qhead;
+    }
+
     /// Block until the executor has taken everything queued (or failed / stopped) or `ms`.
     pub fn waitDrained(self: *Pipeline, ms: i64) void {
         self.lock();
@@ -292,7 +323,8 @@ pub const Pipeline = struct {
             }
             self.stats.idle_ns += nsSince(self.io, t0);
             if (self.stopping or self.queue.items.len == self.qhead) {
-                self.db.abort(); // leave no transaction bound to this thread
+                // Leave no transaction bound to this thread (with `lock`, `leave` closed it).
+                if (self.opts.lock == null) self.db.abort();
                 self.cond.broadcast(self.io);
                 self.unlock();
                 return;
@@ -312,8 +344,11 @@ pub const Pipeline = struct {
             self.cond.broadcast(self.io);
             self.unlock();
             defer self.gpa.free(it.raw);
-            self.execOne(it) catch |e| {
-                self.db.abort(); // the failed block's writes (state was rolled back already)
+            if (self.opts.lock) |l| l.enter(l.ctx);
+            const res = self.execOne(it);
+            if (res) |_| {} else |_| self.db.abort(); // the failed block's writes (state was rolled back already)
+            if (self.opts.lock) |l| l.leave(l.ctx);
+            res catch |e| {
                 self.lock();
                 if (self.failed == null) self.failed = .{ .number = it.number, .hash = it.hash, .stage = self.stage, .err = e };
                 self.cond.broadcast(self.io);
@@ -351,8 +386,20 @@ pub const Pipeline = struct {
         if (!std.mem.eql(u8, &block.header.hash, &it.hash)) return error.HashMismatch;
         if (block.header.number != it.number) return error.WrongNumber;
         self.stage = .header;
+        if (t.get(block.header.hash) != null) {
+            // Imported meanwhile through the shared tree (the Engine API): make it the head.
+            if (!std.mem.eql(u8, &t.head, &block.header.hash)) try t.setHead(block.header.hash);
+            self.lock();
+            self.exec = .{ .earliest = self.exec.earliest, .number = block.header.number, .hash = block.header.hash, .time = block.header.timestamp };
+            self.unlock();
+            return;
+        }
         const parent = (t.header(block.header.parent_hash) orelse return error.UnknownParent).*;
-        if (!std.mem.eql(u8, &parent.hash, &t.at)) return error.NotOnHead;
+        // Shared tree: the state may have been moved (e.g. a side payload); bring it back.
+        if (!std.mem.eql(u8, &parent.hash, &t.at)) {
+            if (self.opts.lock == null) return error.NotOnHead;
+            try t.checkout(parent.hash);
+        }
         const cfg = self.spec.configAt(block.header.timestamp) orelse return error.UnsupportedFork;
         try blk.validateHeader(&cfg, &block.header, &parent);
         const anc = try t.ancestry(ar, parent.hash);

@@ -1,0 +1,658 @@
+//! The `zest` node: one process with the persistent chain (`--datadir`: LMDB state + chain DB),
+//! the Engine API (HTTP + JWT), the user JSON-RPC, devp2p (discovery, peer manager, serving),
+//! the sync pipeline + driver (`sync.zig`) and a Prometheus endpoint, all sharing ONE tree /
+//! state under `engine.Node`'s mutex (`enter` / `leave`; the pipeline's executor takes it per
+//! block). Every listener binds loopback unless explicitly allowed; the p2p side only dials out
+//! (no TCP listener; discovery replies from an ephemeral UDP port).
+//!
+//! Lifecycle (`run`):
+//!   open the datadir (fresh: base state + header committed as the chain base) → `Node.openDisk`
+//!   (`Tree.open`: same head / safe / finalized as before) → pipeline (executor thread) → Engine
+//!   API + user RPC servers → peer manager + discovery → sync driver → metrics → wait for
+//!   SIGINT / SIGTERM. Shutdown, in this order: stop the RPC servers (no new calls; a call in
+//!   flight — e.g. a newPayload executing — completes, its connection threads are joined), the
+//!   sync driver, discovery and the peer manager (Disconnect sent), the pipeline (the block being
+//!   executed is finished and committed, queued ones dropped: re-downloaded next time), metrics;
+//!   then the tree and the store are closed (`Db.close`: with `--db.sync overlap` it waits for
+//!   the background fsync and removes the unsynced marker, so the next start needs no repair).
+//!   A second signal during shutdown exits at once (the store then recovers like after a crash).
+
+const std = @import("std");
+const zest = @import("../root.zig");
+const blk = zest.chain.block;
+const spec_mod = zest.chain.spec;
+const genesis_mod = zest.chain.genesis;
+const statedb = zest.db.statedb;
+const chaindb = zest.db.chaindb;
+const lmdb = zest.db.lmdb;
+const State = zest.evm.State;
+const engine = zest.rpc.engine;
+const server = zest.rpc.server;
+const p2p = zest.p2p;
+const peers = p2p.peers;
+const serve = p2p.serve;
+const pipeline = zest.sync.pipeline;
+const logm = @import("log.zig");
+const metrics = @import("metrics.zig");
+const discovery = @import("discovery.zig");
+const sync = @import("sync.zig");
+const log = logm.scoped("node");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Hash = [32]u8;
+const zero32: Hash = @splat(0);
+
+pub const hoodi_genesis_json = @embedFile("hoodi-genesis.json");
+
+/// How a fresh datadir gets its base (genesis) state.
+pub const Base = struct {
+    ctx: ?*anyopaque = null,
+    /// Load the base state into `st` (accounts only; the caller computes the root) and return
+    /// the base header for that root.
+    load: *const fn (ctx: ?*anyopaque, gpa: Allocator, ar: Allocator, st: *State) anyerror!blk.Header,
+};
+
+pub const Chain = struct {
+    name: []const u8,
+    spec: spec_mod.ChainSpec,
+    /// Expected block 0 / base hash (null: whatever `base` builds).
+    genesis_hash: ?Hash = null,
+    base: ?Base,
+    /// devp2p parameters (null: this chain has no p2p network zest knows).
+    net: ?p2p.session.Network = null,
+    bootnodes: []const discovery.Bootnode = &.{},
+};
+
+pub const DbSync = enum { overlap, full, none };
+
+pub const Config = struct {
+    datadir: []const u8,
+    chain: Chain,
+    authrpc: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(8551) },
+    /// JWT secret file (hex); null: `<datadir>/jwt.hex`, created if missing.
+    jwt_path: ?[]const u8 = null,
+    http: ?Io.net.IpAddress = null,
+    metrics: ?Io.net.IpAddress = null,
+    allow_non_loopback: bool = false,
+    p2p: bool = true,
+    max_peers: u32 = 10,
+    max_dialing: u32 = 8,
+    max_dials: u32 = 600,
+    enrs_path: ?[]const u8 = null,
+    extra_bootnodes: []const p2p.discv4.Node = &.{},
+    serve: bool = true,
+    sync_mode: sync.Mode = .cl,
+    /// latest mode: stop following at this block.
+    max_block: ?u64 = null,
+    db_sync: DbSync = .overlap,
+    /// History expiry policy (`--history`).
+    history: chaindb.Options = .{},
+    map_size: usize = 1 << 36,
+    build: zest.chain.builder.Options = .{},
+    client_commit: [4]u8 = .{ 0, 0, 0, 0 },
+    /// Status line every this many seconds (0: off).
+    status_secs: u64 = 30,
+    /// Testing: exit after this many seconds as if SIGTERM arrived.
+    exit_after_s: ?u64 = null,
+};
+
+// --- signals -------------------------------------------------------------------------------
+
+var stop_signal: std.atomic.Value(u32) = .init(0);
+
+fn onSignal(sig: std.posix.SIG) callconv(.c) void {
+    const n = stop_signal.fetchAdd(1, .acq_rel);
+    if (n >= 1) std.os.linux.exit_group(130); // second signal: give up on the clean shutdown
+    _ = sig;
+}
+
+pub fn installSignals() void {
+    const act: std.posix.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.INT, &act, null);
+    std.posix.sigaction(.TERM, &act, null);
+    const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.PIPE, &ign, null);
+}
+
+pub fn stopRequested() bool {
+    return stop_signal.load(.acquire) > 0;
+}
+
+pub fn requestStop() void {
+    _ = stop_signal.fetchAdd(1, .acq_rel);
+}
+
+/// Pin the whole process (every thread created afterwards) to the CPUs in `list` ("18,22",
+/// "0-3,8").
+pub fn setCores(list: []const u8) !void {
+    var set: std.os.linux.cpu_set_t = @splat(0);
+    var it = std.mem.tokenizeScalar(u8, list, ',');
+    var any = false;
+    while (it.next()) |part| {
+        const dash = std.mem.indexOfScalar(u8, part, '-');
+        const lo = try std.fmt.parseInt(usize, if (dash) |d| part[0..d] else part, 10);
+        const hi = if (dash) |d| try std.fmt.parseInt(usize, part[d + 1 ..], 10) else lo;
+        if (hi < lo or hi >= set.len * @bitSizeOf(usize)) return error.BadCpuList;
+        for (lo..hi + 1) |c| set[c / @bitSizeOf(usize)] |= @as(usize, 1) << @intCast(c % @bitSizeOf(usize));
+        any = true;
+    }
+    if (!any) return error.BadCpuList;
+    try std.os.linux.sched_setaffinity(0, &set);
+}
+
+// --- serving provider: the node's head, read-only chain DB snapshots ----------------------
+
+const Published = struct {
+    mu: Io.Mutex = .init,
+    io: Io,
+    gpa: Allocator,
+    db: *statedb.Db,
+    head: ?serve.Head = null,
+    finalized: u64 = 0,
+    safe: u64 = 0,
+    tree_blocks: usize = 0,
+    pending: usize = 0,
+    pool: usize = 0,
+    pruned: usize = 0,
+
+    fn provider(self: *Published) serve.Provider {
+        return .{ .ptr = self, .vt = &.{ .head = pHead, .begin = pBegin } };
+    }
+    fn pHead(p: *anyopaque) ?serve.Head {
+        const self: *Published = @ptrCast(@alignCast(p));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.head;
+    }
+    fn pBegin(p: *anyopaque) anyerror!serve.View {
+        const self: *Published = @ptrCast(@alignCast(p));
+        return pipeline.ChainView.begin(self.gpa, self.db);
+    }
+    fn get(self: *Published) Published {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.*;
+    }
+
+    /// `engine.Node.on_leave`: lock held, the tree is consistent.
+    fn onLeave(ctx: *anyopaque, n: *engine.Node) void {
+        const self: *Published = @ptrCast(@alignCast(ctx));
+        if (n.tree.pruned != self.pruned) n.freePrunedArenas();
+        const h = n.tree.header(n.tree.head).?;
+        const earliest = self.headEarliest(n);
+        // The CL's values, else the tree's (the sync pipeline finalizes head − 64 as it goes).
+        const fin_h = if (std.mem.eql(u8, &n.finalized, &zero32)) n.tree.finalized else n.finalized;
+        const safe_h = if (std.mem.eql(u8, &n.safe, &zero32)) n.tree.safe else n.safe;
+        const fin = if (n.headerOf(fin_h)) |x| x.number else 0;
+        const safe = if (n.headerOf(safe_h)) |x| x.number else 0;
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.head = .{ .earliest = earliest, .number = h.number, .hash = h.hash, .time = h.timestamp };
+        self.finalized = fin;
+        self.safe = safe;
+        self.tree_blocks = n.tree.nodes.count();
+        self.pending = n.pending.items.len;
+        self.pool = n.pool.count;
+        self.pruned = n.tree.pruned;
+    }
+
+    /// eth/69 `earliestBlock`: the history tail (history expiry), else the base.
+    fn headEarliest(self: *Published, n: *engine.Node) u64 {
+        _ = self;
+        if (n.st.backend) |db| {
+            const r = chaindb.Reader.of(db) catch return 0;
+            if (r.historyRange() catch null) |hr| return hr.earliest;
+        }
+        return if (n.headerOf(n.earliestHash())) |x| x.number else 0;
+    }
+};
+
+fn nodeEnter(ctx: *anyopaque) void {
+    const n: *engine.Node = @ptrCast(@alignCast(ctx));
+    n.enter();
+}
+fn nodeLeave(ctx: *anyopaque) void {
+    const n: *engine.Node = @ptrCast(@alignCast(ctx));
+    n.leave();
+}
+
+pub fn pipelineLock(n: *engine.Node) pipeline.Lock {
+    return .{ .ctx = n, .enter = nodeEnter, .leave = nodeLeave };
+}
+
+// --- the node ----------------------------------------------------------------------------
+
+pub const Opened = struct {
+    db: statedb.Db,
+    st: State,
+    node: *engine.Node,
+    fresh: bool,
+    clean: bool,
+    /// The base state's memory (fresh datadir): the State keeps slices into it (code).
+    base_arena: std.heap.ArenaAllocator,
+};
+
+/// Open (or create) the datadir's store and the persistent Engine API node. `o` must stay
+/// where it is (the state points at the db, the node at the state).
+pub fn open(gpa: Allocator, io: Io, cfg: *const Config, o: *Opened) !void {
+    const L = logm.scoped("db");
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, cfg.datadir);
+    const path = try std.fmt.allocPrintSentinel(gpa, "{s}", .{cfg.datadir}, 0);
+    defer gpa.free(path);
+    // A store left without a clean close: the unsynced marker (overlap mode) is still there.
+    const unclean = lmdb.fileExists(path, statedb.unsynced_marker);
+    const t0 = Io.Clock.awake.now(io);
+    o.db = try statedb.Db.open(gpa, path, .{
+        .overlap_sync = cfg.db_sync == .overlap,
+        .lmdb = .{ .no_sync = cfg.db_sync == .none, .map_size = cfg.map_size },
+    });
+    errdefer o.db.close();
+    o.clean = !unclean;
+    o.base_arena = .init(gpa);
+    errdefer o.base_arena.deinit();
+    o.st = State.init(gpa);
+    errdefer o.st.deinit();
+    o.st.attach(&o.db);
+    try o.st.enableTracking();
+    o.fresh = (try o.db.getHead()) == null;
+    if (o.fresh) {
+        const base = cfg.chain.base orelse {
+            L.err("empty datadir and no way to create the chain base (snap sync is not implemented)", .{ .chain = cfg.chain.name });
+            return error.NoBaseState;
+        };
+        const h0 = try base.load(base.ctx, gpa, o.base_arena.allocator(), &o.st);
+        var g = h0;
+        _ = &g;
+        if (cfg.chain.genesis_hash) |want| if (!std.mem.eql(u8, &want, &g.hash)) {
+            L.err("base header hash differs from the chain's genesis", .{ .got = g.hash, .want = want });
+            return error.GenesisMismatch;
+        };
+        try zest.chain.tree.Tree.commitBase(&o.st, &g);
+        L.info("new datadir: base committed", .{ .path = cfg.datadir, .number = g.number, .hash = g.hash, .state_root = g.state_root });
+    }
+    o.node = try engine.Node.openDisk(gpa, io, cfg.chain.spec, &o.st, cfg.history);
+    errdefer o.node.destroy();
+    // The datadir must belong to this chain.
+    {
+        o.node.enter();
+        defer o.node.leave();
+        const base_hash = o.node.earliestHash();
+        const bh = o.node.headerOf(base_hash).?;
+        if (cfg.chain.genesis_hash) |want| if (bh.number == 0 and !std.mem.eql(u8, &want, &base_hash)) {
+            L.err("datadir holds another chain", .{ .genesis = base_hash, .want = want });
+            return error.WrongChain;
+        };
+        const h = o.node.tree.header(o.node.tree.head).?;
+        const ms = @divFloor(t0.durationTo(Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+        L.info("opened", .{ .path = cfg.datadir, .head = h.number, .hash = h.hash, .state_root = h.state_root, .finalized = if (o.node.headerOf(o.node.finalized)) |x| x.number else 0, .restored = o.node.tree.restored, .repaired = o.node.tree.repaired, .clean = o.clean, .ms = ms });
+    }
+}
+
+pub fn closeOpened(o: *Opened) void {
+    o.node.destroy();
+    o.st.deinit();
+    o.db.close();
+    o.base_arena.deinit();
+}
+
+fn readOrCreateJwt(gpa: Allocator, io: Io, cfg: *const Config) !zest.rpc.jwt.Secret {
+    const cwd = Io.Dir.cwd();
+    const path = if (cfg.jwt_path) |p| try gpa.dupe(u8, p) else try std.fs.path.join(gpa, &.{ cfg.datadir, "jwt.hex" });
+    defer gpa.free(path);
+    const text = cwd.readFileAlloc(io, path, gpa, .limited(4096)) catch |e| switch (e) {
+        error.FileNotFound => blk: {
+            if (cfg.jwt_path != null) return e;
+            var raw: [32]u8 = undefined;
+            io.random(&raw);
+            var hex: [66]u8 = undefined;
+            _ = std.fmt.bufPrint(&hex, "0x{x}", .{&raw}) catch unreachable;
+            const f = try cwd.createFile(io, path, .{ .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, &hex);
+            log.info("JWT secret created", .{ .path = path });
+            break :blk try gpa.dupe(u8, &hex);
+        },
+        else => return e,
+    };
+    defer gpa.free(text);
+    return zest.rpc.jwt.parseSecret(text) catch error.BadJwtSecret;
+}
+
+/// Shared counters the status line and `/metrics` read.
+const Live = struct {
+    t0_ms: i64,
+    rate_bits: std.atomic.Value(u64) = .init(0), // f64 blocks/s over the last status interval
+};
+
+const MetricsCtx = struct {
+    gpa: Allocator,
+    pub_: *Published,
+    o: *Opened,
+    pl: *pipeline.Pipeline,
+    mgr: ?*peers.Manager,
+    drv: *sync.Driver,
+    disc: ?*discovery.Discovery,
+    engine_srv: *server.Server,
+    user_srv: ?*server.Server,
+    live: *Live,
+    io: Io,
+
+    fn write(ctx: *anyopaque, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const m: *MetricsCtx = @ptrCast(@alignCast(ctx));
+        const p = m.pub_.get();
+        const head = p.head orelse serve.Head{ .earliest = 0, .number = 0, .hash = @splat(0), .time = 0 };
+        try metrics.gauge(w, "zest_head_number", "Canonical head block number.", head.number);
+        try metrics.gauge(w, "zest_head_timestamp_seconds", "Timestamp of the head block.", head.time);
+        try metrics.gauge(w, "zest_safe_number", "Safe block number (0: unset).", p.safe);
+        try metrics.gauge(w, "zest_finalized_number", "Finalized block number (0: unset).", p.finalized);
+        try metrics.gauge(w, "zest_tree_blocks", "Blocks held in the in-memory block tree.", p.tree_blocks);
+        try metrics.gauge(w, "zest_engine_pending_payloads", "Payloads with an unknown parent kept for import.", p.pending);
+        try metrics.gauge(w, "zest_txpool_transactions", "Transactions in the pool.", p.pool);
+        const ps = m.pl.snapshot();
+        try metrics.counter(w, "zest_sync_blocks_total", "Blocks executed and committed by the sync pipeline.", ps.stats.blocks);
+        try metrics.counter(w, "zest_sync_txs_total", "Transactions in blocks executed by the sync pipeline.", ps.stats.txs);
+        try metrics.counter(w, "zest_sync_gas_total", "Gas of blocks executed by the sync pipeline.", ps.stats.gas);
+        try metrics.counter(w, "zest_sync_exec_seconds_total", "Pipeline time in block execution.", @as(f64, @floatFromInt(ps.stats.exec_ns)) / 1e9);
+        try metrics.counter(w, "zest_sync_commit_seconds_total", "Pipeline time in commits.", @as(f64, @floatFromInt(ps.stats.commit_ns)) / 1e9);
+        try metrics.gauge(w, "zest_sync_queue_blocks", "Blocks queued for the executor.", ps.queued);
+        try metrics.gauge(w, "zest_sync_rate_blocks_per_second", "Head advance over the last status interval.", @as(f64, @bitCast(m.live.rate_bits.load(.monotonic))));
+        try metrics.gauge(w, "zest_sync_highest_block", "Sync target block number (0: none).", m.o.node.sync_highest.load(.monotonic));
+        try w.writeAll("# HELP zest_sync_state Sync driver state (1 = current).\n# TYPE zest_sync_state gauge\n");
+        const cur = m.drv.getState();
+        inline for (@typeInfo(sync.State).@"enum".field_names, 0..) |nm, i| try w.print("zest_sync_state{{state=\"{s}\"}} {d}\n", .{ nm, @intFromBool(@intFromEnum(cur) == i) });
+        const ds = m.drv.stats;
+        try metrics.counter(w, "zest_sync_jobs_total", "CL sync targets started.", ds.jobs);
+        try metrics.counter(w, "zest_sync_jobs_failed_total", "CL sync targets abandoned.", ds.jobs_failed);
+        if (m.mgr) |mg| {
+            const c = mg.counts();
+            try metrics.gauge(w, "zest_p2p_peers", "Established devp2p sessions.", c.established);
+            try metrics.gauge(w, "zest_p2p_dialing", "Dials in progress.", c.dialing);
+            try metrics.gauge(w, "zest_p2p_candidates", "Known dial candidates.", c.candidates);
+            const st = mg.stats;
+            try metrics.counter(w, "zest_p2p_dials_total", "TCP dials made.", st.attempts);
+            try metrics.counter(w, "zest_p2p_sessions_total", "Sessions established.", st.established_total);
+            try metrics.counter(w, "zest_p2p_tcp_in_bytes_total", "devp2p bytes received.", st.bytes_in);
+            try metrics.counter(w, "zest_p2p_tcp_out_bytes_total", "devp2p bytes sent.", st.bytes_out);
+            try metrics.counter(w, "zest_p2p_served_requests_total", "GetBlockHeaders/Bodies/Receipts answered.", st.served[0] + st.served[1] + st.served[2]);
+        } else try metrics.gauge(w, "zest_p2p_peers", "Established devp2p sessions.", 0);
+        const n = m.o.node;
+        try metrics.counter(w, "zest_engine_new_payload_total", "engine_newPayload calls.", n.stats.new_payload);
+        try metrics.counter(w, "zest_engine_forkchoice_updated_total", "engine_forkchoiceUpdated calls.", n.stats.fcu);
+        try w.writeAll("# HELP zest_engine_payload_status_total PayloadStatus answers.\n# TYPE zest_engine_payload_status_total counter\n");
+        try w.print("zest_engine_payload_status_total{{status=\"VALID\"}} {d}\nzest_engine_payload_status_total{{status=\"INVALID\"}} {d}\nzest_engine_payload_status_total{{status=\"SYNCING\"}} {d}\nzest_engine_payload_status_total{{status=\"ACCEPTED\"}} {d}\n", .{ n.stats.valid, n.stats.invalid, n.stats.syncing, n.stats.accepted });
+        try w.writeAll("# HELP zest_rpc_requests_total JSON-RPC calls by method (Engine API + user port).\n# TYPE zest_rpc_requests_total counter\n");
+        for (engine.stat_names, &n.rpc_stats) |nm, *s| {
+            const c = s.count.load(.monotonic);
+            if (c > 0) try w.print("zest_rpc_requests_total{{method=\"{s}\"}} {d}\n", .{ nm, c });
+        }
+        try w.writeAll("# HELP zest_rpc_errors_total JSON-RPC calls answered with an error, by method.\n# TYPE zest_rpc_errors_total counter\n");
+        for (engine.stat_names, &n.rpc_stats) |nm, *s| {
+            const c = s.errors.load(.monotonic);
+            if (c > 0) try w.print("zest_rpc_errors_total{{method=\"{s}\"}} {d}\n", .{ nm, c });
+        }
+        try w.writeAll("# HELP zest_rpc_duration_seconds Time in JSON-RPC methods (incl. waiting for the node lock).\n# TYPE zest_rpc_duration_seconds summary\n");
+        for (engine.stat_names, &n.rpc_stats) |nm, *s| {
+            const c = s.count.load(.monotonic);
+            if (c == 0) continue;
+            try w.print("zest_rpc_duration_seconds_sum{{method=\"{s}\"}} {d}\nzest_rpc_duration_seconds_count{{method=\"{s}\"}} {d}\n", .{ nm, @as(f64, @floatFromInt(s.ns.load(.monotonic))) / 1e9, nm, c });
+        }
+        try metrics.counter(w, "zest_rpc_http_requests_total", "HTTP requests on the Engine API port.", m.engine_srv.stats.requests.load(.monotonic));
+        try metrics.counter(w, "zest_rpc_unauthorized_total", "Engine API requests refused (JWT).", m.engine_srv.stats.unauthorized.load(.monotonic));
+        if (m.user_srv) |us| try metrics.counter(w, "zest_rpc_user_http_requests_total", "HTTP requests on the user RPC port.", us.stats.requests.load(.monotonic));
+        const info = m.o.db.env.info();
+        try metrics.gauge(w, "zest_db_size_bytes", "LMDB pages in use × page size.", (info.last_pgno + 1) * 4096);
+        try metrics.gauge(w, "zest_db_map_size_bytes", "LMDB map size.", info.mapsize);
+        try w.writeAll("# HELP zest_log_lines_total Log lines written, by level.\n# TYPE zest_log_lines_total counter\n");
+        inline for (@typeInfo(logm.Level).@"enum".field_names, 0..) |nm, i| try w.print("zest_log_lines_total{{level=\"{s}\"}} {d}\n", .{ nm, logm.counts[i].load(.monotonic) });
+        try metrics.gauge(w, "zest_uptime_seconds", "Seconds since start.", @divFloor(nowMs(m.io) - m.live.t0_ms, 1000));
+    }
+};
+
+fn nowMs(io: Io) i64 {
+    return @intCast(@divFloor(Io.Clock.awake.now(io).nanoseconds, std.time.ns_per_ms));
+}
+
+/// Run the node until SIGINT / SIGTERM. Returns the process exit code.
+pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
+    var o: Opened = undefined;
+    open(gpa, io, cfg, &o) catch |e| {
+        log.err("cannot open the datadir", .{ .path = cfg.datadir, .err = e });
+        return 1;
+    };
+    defer {
+        closeOpened(&o);
+        log.info("store closed", .{});
+    }
+    const node = o.node;
+    node.build_opts = cfg.build;
+    node.client.commit = cfg.client_commit;
+
+    var publ: Published = .{ .io = io, .gpa = gpa, .db = &o.db };
+    node.enter();
+    node.on_leave = .{ .ctx = &publ, .f = Published.onLeave };
+    node.leave(); // publishes the head
+
+    // Pipeline (executor thread) on the shared tree.
+    const pl = try pipeline.Pipeline.init(gpa, io, &node.spec, &node.tree, .{ .lock = pipelineLock(node) });
+    defer pl.deinit();
+    try pl.start();
+
+    // Engine API + user RPC.
+    const secret = readOrCreateJwt(gpa, io, cfg) catch |e| {
+        log.err("JWT secret", .{ .err = e });
+        return 1;
+    };
+    const engine_srv = server.Server.start(gpa, io, .{ .address = cfg.authrpc, .allow_non_loopback = cfg.allow_non_loopback, .secret = secret, .limits = zest.rpc.jsonrpc.engine_limits }, node.handler()) catch |e| {
+        log.err("cannot listen (engine API)", .{ .addr = cfg.authrpc, .err = e });
+        return 1;
+    };
+    var engine_up = true;
+    defer if (engine_up) engine_srv.stop();
+    log.info("engine API listening", .{ .addr = cfg.authrpc, .port = engine_srv.port });
+    var user_srv: ?*server.Server = null;
+    defer if (user_srv) |us| us.stop();
+    if (cfg.http) |a| {
+        user_srv = server.Server.start(gpa, io, .{ .address = a, .allow_non_loopback = cfg.allow_non_loopback, .secret = null, .max_body = zest.rpc.eth.user_max_body, .limits = zest.rpc.eth.user_limits }, zest.rpc.eth.handler(node)) catch |e| {
+            log.err("cannot listen (user RPC)", .{ .addr = a, .err = e });
+            return 1;
+        };
+        log.info("user RPC listening", .{ .addr = a, .port = user_srv.?.port });
+    }
+
+    // devp2p: outbound only.
+    var mgr: ?*peers.Manager = null;
+    var disc_state: ?discovery.Discovery = null;
+    const p2p_on = cfg.p2p and cfg.chain.net != null;
+    if (cfg.p2p and cfg.chain.net == null) log.warn("p2p off: no devp2p network known for this chain", .{ .chain = cfg.chain.name });
+    if (p2p_on) {
+        const sk = try p2p.secp.generateSecretKey(io);
+        const head_n = (publ.get().head orelse unreachable).number;
+        mgr = try peers.Manager.init(gpa, io, .{
+            .net = cfg.chain.net.?,
+            .sk = sk,
+            .client_id = "zest/v0.5.0",
+            .max_dialing = cfg.max_dialing,
+            .max_peers = cfg.max_peers,
+            .max_dial_attempts = cfg.max_dials,
+            .need_from = head_n + 1,
+            .need_to = head_n + 1,
+            .provider = if (cfg.serve) publ.provider() else null,
+        });
+        for (cfg.extra_bootnodes) |b| _ = mgr.?.addCandidate(b, 0);
+        if (cfg.enrs_path) |path| {
+            const text = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20)) catch |e| blk: {
+                log.warn("cannot read --enrs", .{ .path = path, .err = e });
+                break :blk null;
+            };
+            if (text) |t| {
+                defer gpa.free(t);
+                log.info("ENR list", .{ .path = path, .added = discovery.addEnrs(mgr.?, cfg.chain.net.?.schedule, t) });
+            }
+        }
+        disc_state = .{ .gpa = gpa, .io = io, .sk = sk, .mgr = mgr.?, .schedule = cfg.chain.net.?.schedule, .bootnodes = cfg.chain.bootnodes };
+        try disc_state.?.start();
+        log.info("p2p started", .{ .max_peers = cfg.max_peers, .max_dials = cfg.max_dials, .serve = cfg.serve, .listen = "none (outbound only)" });
+    } else {
+        // The driver still needs a manager to wait on: one with no candidates never dials.
+        mgr = try peers.Manager.init(gpa, io, .{ .net = cfg.chain.net orelse .{ .network_id = 0, .schedule = &p2p.hoodi.schedule, .genesis_td = 0 }, .sk = @splat(1), .max_dial_attempts = 0 });
+    }
+    defer {
+        mgr.?.stop();
+        mgr.?.deinit();
+    }
+    defer if (disc_state) |*d| d.stop();
+
+    var drv = sync.Driver.init(gpa, io, node, mgr.?, pl, .{ .mode = if (p2p_on) cfg.sync_mode else .cl, .genesis_hash = cfg.chain.genesis_hash orelse @splat(0), .max_block = cfg.max_block });
+    drv.attach();
+    try drv.start();
+    var drv_up = true;
+    defer if (drv_up) drv.deinit();
+    log.info("sync driver started", .{ .mode = drv.opts.mode });
+
+    var live: Live = .{ .t0_ms = nowMs(io) };
+    var mctx: MetricsCtx = .{ .gpa = gpa, .pub_ = &publ, .o = &o, .pl = pl, .mgr = if (p2p_on) mgr else null, .drv = &drv, .disc = if (disc_state) |*d| d else null, .engine_srv = engine_srv, .user_srv = user_srv, .live = &live, .io = io };
+    var msrv: ?*metrics.Server = null;
+    defer if (msrv) |s| s.stop();
+    if (cfg.metrics) |a| {
+        msrv = metrics.Server.start(gpa, io, a, .{ .ctx = &mctx, .write = MetricsCtx.write }) catch |e| {
+            log.err("cannot listen (metrics)", .{ .addr = a, .err = e });
+            return 1;
+        };
+        log.info("metrics listening", .{ .addr = a, .port = msrv.?.port, .path = "/metrics" });
+    }
+
+    // Main loop: signals, status.
+    var last_ms = live.t0_ms;
+    var last_head = (publ.get().head orelse unreachable).number;
+    var next_status = live.t0_ms + @as(i64, @intCast(cfg.status_secs * 1000));
+    // History expiry catch-up (e.g. a policy switched on for an existing store): one bounded
+    // batch per tick while idle, until the tail reaches the policy's target.
+    var expire_done = cfg.history.history == .full;
+    var expired_total: u64 = 0;
+    while (!stopRequested()) {
+        io.sleep(.fromMilliseconds(100), .awake) catch {};
+        const now = nowMs(io);
+        if (cfg.exit_after_s) |s| if (now - live.t0_ms >= @as(i64, @intCast(s * 1000))) requestStop();
+        if (p2p_on) node.peer_count.store(mgr.?.counts().established, .monotonic);
+        if (!expire_done and pl.queued() == 0) {
+            node.enter();
+            const es = node.tree.expireHistory(64, 16384);
+            node.leave();
+            if (es) |x| {
+                expired_total += x.blocks;
+                if (x.done() or x.waiting or x.blocks == 0) {
+                    expire_done = true;
+                    log.info("history expiry caught up", .{ .tail = x.tail, .target = x.target, .expired = expired_total, .waiting = x.waiting });
+                }
+            } else |e| {
+                expire_done = true;
+                log.warn("history expiry", .{ .err = e });
+            }
+        }
+        if (cfg.status_secs > 0 and now >= next_status) {
+            next_status += @intCast(cfg.status_secs * 1000);
+            const p = publ.get();
+            const h = p.head.?;
+            const rate = @as(f64, @floatFromInt(h.number -| last_head)) * 1000.0 / @as(f64, @floatFromInt(@max(1, now - last_ms)));
+            live.rate_bits.store(@bitCast(rate), .monotonic);
+            last_head = h.number;
+            last_ms = now;
+            const c = mgr.?.counts();
+            const ps = pl.snapshot();
+            log.info("status", .{ .head = h.number, .hash = h.hash, .finalized = p.finalized, .rate = rate, .peers = c.established, .dialing = c.dialing, .dials = mgr.?.stats.attempts, .sync = drv.getState(), .target = node.sync_highest.load(.monotonic), .queue = ps.queued, .pending = p.pending, .pool = p.pool });
+        }
+    }
+
+    // --- graceful shutdown ---
+    log.info("shutdown requested", .{});
+    engine_srv.stop();
+    engine_up = false;
+    if (user_srv) |us| us.stop();
+    user_srv = null;
+    log.info("RPC servers stopped", .{});
+    drv.deinit();
+    drv_up = false;
+    if (disc_state) |*d| d.stop();
+    mgr.?.stop();
+    log.info("p2p stopped", .{ .dials = mgr.?.stats.attempts, .sessions = mgr.?.stats.established_total });
+    pl.stop(); // the block in execution is committed; queued ones are dropped
+    if (msrv) |s| s.stop();
+    msrv = null;
+    const ps = pl.snapshot();
+    node.enter();
+    const h = node.tree.header(node.tree.head).?.*;
+    const at_head = std.mem.eql(u8, &node.tree.at, &node.tree.head);
+    node.leave();
+    log.info("stopped cleanly", .{ .head = h.number, .hash = h.hash, .state_root = h.state_root, .at_head = at_head, .synced_blocks = ps.stats.blocks, .uptime_s = @divFloor(nowMs(io) - live.t0_ms, 1000) });
+    if (pl.failure()) |f| log.warn("pipeline had stopped", .{ .number = f.number, .stage = f.stage, .err = f.err });
+    return 0;
+}
+
+// --- chains ------------------------------------------------------------------------------
+
+fn loadGenesisJson(ctx: ?*anyopaque, gpa: Allocator, ar: Allocator, st: *State) anyerror!blk.Header {
+    const text: [*:0]const u8 = @ptrCast(ctx.?);
+    const g = try genesis_mod.parse(ar, std.mem.span(text));
+    try genesis_mod.loadAlloc(gpa, ar, st, g.alloc);
+    const root = try st.commitRoot();
+    return genesis_mod.header(ar, &g, root);
+}
+
+/// Built-in Hoodi: spec, embedded genesis.json, devp2p network + bootnodes.
+pub fn hoodiChain() Chain {
+    return .{
+        .name = "hoodi",
+        .spec = spec_mod.hoodi,
+        .genesis_hash = p2p.hoodi.genesis_hash,
+        .base = .{ .ctx = @constCast(@ptrCast(hoodi_genesis_json.ptr)), .load = loadGenesisJson },
+        .net = .{ .network_id = p2p.hoodi.network_id, .schedule = &p2p.hoodi.schedule, .genesis_td = p2p.hoodi.genesis_td },
+        .bootnodes = &p2p.hoodi.bootnodes,
+    };
+}
+
+/// Mainnet: the spec and devp2p network; no base state (zest cannot execute pre-Shanghai
+/// blocks, and snap sync is not implemented): only an existing datadir can be opened.
+pub fn mainnetChain() Chain {
+    return .{
+        .name = "mainnet",
+        .spec = spec_mod.mainnet,
+        .genesis_hash = spec_mod.mainnet_genesis_hash,
+        .base = null,
+        .net = .{ .network_id = p2p.forkid.mainnet_network_id, .schedule = &p2p.forkid.mainnet, .genesis_td = p2p.forkid.mainnet_genesis_td },
+    };
+}
+
+/// A geth-style genesis.json (`text` must stay alive, NUL-terminated). No devp2p network
+/// unless its chain id is Hoodi's.
+pub fn genesisChain(ar: Allocator, text: [:0]const u8) !Chain {
+    const g = try genesis_mod.parse(ar, text);
+    var c: Chain = .{ .name = "genesis", .spec = g.spec, .base = .{ .ctx = @constCast(@ptrCast(text.ptr)), .load = loadGenesisJson } };
+    if (g.spec.chain_id == p2p.hoodi.chain_id) {
+        const h = hoodiChain();
+        c.net = h.net;
+        c.bootnodes = h.bootnodes;
+        c.genesis_hash = h.genesis_hash;
+        c.name = "hoodi (genesis file)";
+    }
+    return c;
+}
+
+test "node: built-in Hoodi genesis hashes to the Hoodi genesis" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var st = State.init(gpa);
+    defer st.deinit();
+    const c = hoodiChain();
+    try st.enableTracking();
+    const h = try c.base.?.load(c.base.?.ctx, gpa, arena.allocator(), &st);
+    try std.testing.expectEqualSlices(u8, &p2p.hoodi.genesis_hash, &h.hash);
+    try std.testing.expectEqual(p2p.hoodi.chain_id, c.spec.chain_id);
+    try std.testing.expect(c.spec.configAt(h.timestamp) != null);
+}
+
+test "node: cpu list parsing" {
+    try std.testing.expectError(error.BadCpuList, setCores(""));
+    try std.testing.expectError(error.BadCpuList, setCores("5-2"));
+}

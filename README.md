@@ -311,10 +311,43 @@ Still open: cyclotomic squaring in the final exponentiation (~470 µs), endomorp
 subgroup check (~235 µs/pair). ecrecover: libsecp256k1 is ~3.8× faster than the old pure-Zig path
 (58 vs 220 µs/op in the same loaded-host session, where the README's 134 µs figure measured ~220).
 
+## Running a node
+
+`zig build -Doptimize=ReleaseFast` (or `zig build node` for just `zest` + `zest-nodetest`) → `zig-out/bin/zest`,
+one process: persistent chain (`--datadir`: LMDB state + chain DB), Engine API (HTTP + JWT), user JSON-RPC,
+devp2p (discovery, peer manager, serving headers/bodies/receipts), the sync pipeline and a Prometheus endpoint.
+
+```sh
+# Hoodi, driven by a consensus client (its --execution-endpoint = http://127.0.0.1:8551, same JWT file)
+zest --network hoodi --datadir /data/zest-hoodi --authrpc.jwtsecret /data/jwt.hex
+# Hoodi without a CL: follow the peers' best block
+zest --network hoodi --datadir /data/zest-hoodi --sync-target latest --enrs enrs.txt --http --metrics
+# a geth-style genesis.json, or (tests) an EEST engine fixture's genesis + pre-state
+zest --genesis genesis.json --datadir DIR …        zest --fixture case.json [--case NAME] --datadir DIR --p2p off
+```
+
+| flag | default | |
+|---|---|---|
+| `--network hoodi\|mainnet`, `--genesis FILE`, `--fixture FILE [--case N]` | (one required) | Hoodi's genesis.json is built in; mainnet opens only an existing datadir (no snap sync yet) |
+| `--datadir DIR` | (required) | created if missing; restart = same head, safe, finalized |
+| `--authrpc.addr / .port / .jwtsecret` | 127.0.0.1:8551, `DIR/jwt.hex` (created 0600) | Engine API |
+| `--http`, `--http.addr / .port` | off; 127.0.0.1:8545 | user JSON-RPC (`eth_`/`net_`/`web3_`, no JWT) |
+| `--metrics`, `--metrics.addr / .port` | off; 127.0.0.1:6060 | `GET /metrics`, loopback only |
+| `--p2p on\|off`, `--maxpeers`, `--maxdialing`, `--maxdials` | on, 10, 8, 600 | outbound only (no TCP listener); discv4 + `--enrs FILE` (EIP-1459 list from `tools/enrtree-fetch.py`), `--bootnodes enode://…` |
+| `--sync-target cl\|latest`, `--sync-max-block N` | cl | `cl`: the CL's forkchoiceUpdated / newPayload set the target (SYNCING + backfill from peers); `latest`: the peers' best |
+| `--db.sync overlap\|full\|none`, `--db.map-gb` | overlap, 64 | overlap = fsync in the background (a crash may lose the last commit, never more) |
+| `--log.level`, `--cores 18,22`, `--status-secs` | info, all, 30 | `key=value` lines on stderr; `--cores` pins every thread |
+
+Every listener is loopback-only unless `--allow-non-loopback`. SIGINT / SIGTERM: graceful shutdown (RPC servers stop,
+the block in execution is committed, p2p disconnects, the store is closed so the next start needs no repair; a second
+signal exits at once). Sync state machine: `src/node/sync.zig`; wiring and shutdown order: `src/node/node.zig`; tests:
+`zest-nodetest` (the binary over HTTP + JWT with SIGTERM / SIGKILL restarts) and the unit test "sync: CL targets …"
+(scripted peers). HANDOFF item 5e has the details and measurements.
+
 ## Build / test
 
 ```sh
-zig build                 # → zig-out/bin/zest   (Zig 0.17.1)
+zig build                 # → zig-out/bin/zest (the node) + the tools   (Zig 0.17.1)
 zig build test            # unit + official vectors + fuzz-target regression inputs
 zig build test -Dvectors=/path/to/ethereum-tests
 zig build fuzz            # → zig-out/bin/zest-fuzz (ReleaseSafe differential fuzzer, see HANDOFF.md)

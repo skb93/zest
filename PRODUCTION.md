@@ -35,7 +35,7 @@ mainnet last, and mainnet only as a non-validating follower.
       `chaindb.Options.history = .full | .since_block(N) | .keep_last(N)`, mainnet/Sepolia pre-merge presets
       (geth's prune points), bounded batches at finalization + `Tree.expireHistory` catch-up, `HistoryExpired`
       reads; receipts stored without blooms (format v4, eth/69 form). Open: the RPC/p2p mapping (HANDOFF 2b hooks)
-- [ ] `zest-engine --db` (`src/rpc/engine.zig` `Node` on the persisted tree: see HANDOFF item 2b)
+- [x] Engine API `Node` on the persisted tree (`Node.openDisk`, the `zest` binary's `--datadir`; 11-08, agent 32, HANDOFF 5e)
 
 ## P3 — Sync
 - [x] RLPx, Hello, eth/68+69 Status, ForkID
@@ -48,7 +48,9 @@ mainnet last, and mainnet only as a non-validating follower.
 ## P4 — Engine API
 - [x] HTTP + JWT, newPayloadV4, forkchoiceUpdatedV3, getBlobs (no pool), capabilities, client version
 - [x] Block building + tx pool + getPayloadV4/V5 (11-08; 22,889/22,889 built blocks VALID, 22,586 byte-identical to fixtures; blob txs rejected until sidecars)
-- [ ] `zest-engine --db` (persistent node), SYNCING with backfill from p2p (✅ newPayloadV2/V3 routes for Shanghai/Cancun, agent 22)
+- [x] Persistent node (`zest --datadir`), SYNCING with backfill from p2p: unknown-parent payloads kept + imported later,
+      fcU to an unknown head → hash walk back to our chain (+ forward download for long gaps) → execute → VALID;
+      -38006 / ACCEPTED for reorgs beyond the changeset history (11-08, agent 32, HANDOFF 5e; ✅ newPayloadV2/V3 routes, agent 22)
 - [ ] Blob pool (EIP-4844 sidecars, Osaka cell proofs) → real getBlobsV1/V2
 
 ## P5 — User JSON-RPC
@@ -63,8 +65,10 @@ mainnet last, and mainnet only as a non-validating follower.
       cannot import it (Cancun–Osaka only); 27 / 30 chain-independent golden cases match (the 3 others expect Amsterdam gas; HANDOFF 5d)
 
 ## P6 — Operations
-- [ ] One `zest` binary with a real CLI/config (network, datadir, ports, JWT, peers)
-- [ ] Prometheus metrics, structured logs, graceful shutdown, bounded memory under load
+- [x] One `zest` binary with a real CLI/config (network, datadir, ports, JWT, peers, sync target, cores) — 11-08, agent 32
+      (README "Running a node"; no config file yet, flags only)
+- [~] ✅ Prometheus `/metrics` (loopback), structured `key=value` logs, graceful SIGINT/SIGTERM shutdown (restart needs no
+      repair; `zest-nodetest`), 11-08 agent 32; open: bounded memory under load (measured only for the sync pipeline)
 - [ ] Resource limits / DoS: request size, peer limits, tx pool caps, RPC timeouts
 
 ## P7 — Conformance + live trials (need Sam's OK: they run Docker / extra services on this host)

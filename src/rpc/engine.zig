@@ -53,6 +53,32 @@
 //!    `eth_blockNumber`, `eth_getBlockByNumber`, `eth_call`, `eth_getLogs`, ...)
 //!    is answered by `eth.zig`, the same code as the user RPC port.
 //!
+//! Disk mode (`Node.openDisk`, the `zest` node binary): the tree is the
+//! persisted one (`Tree.open` on a `statedb.Db` + chain DB). A VALID payload
+//! is committed with `Tree.commitBlock` (state + header + body + receipts in
+//! one LMDB transaction); forkchoiceUpdated moves the working state to the
+//! head (`Tree.checkout`: -38006 "too deep reorg" when the fork point is
+//! older than the changeset history, before anything changes), then
+//! `Tree.setForkChoice` (canonical index + pointers + pruning in one
+//! transaction; a safe / finalized block that is canonical but already below
+//! the tree's root — e.g. older than the node's own finalization during a
+//! sync — is taken as the root: finalization never moves back). A side
+//! payload whose fork point is out of reach → ACCEPTED (well-formed, not
+//! executable here). Receipts and the tx index come from the chain DB
+//! (`chaindata.ChainDb`), blocks below the tree's root from `chaindb.Reader`
+//! (`blockNode` / `headerOf`). Every call leaves no LMDB write transaction
+//! open (`leave`): the transaction is bound to the thread that began it, and
+//! calls (and the sync executor, see `src/node`) run on different threads.
+//!
+//! SYNCING (the CL is ahead of us): a payload whose parent is unknown is kept
+//! (`pending`, ≤ `max_pending`, oldest dropped) and `sync_hook.target` is told
+//! its parent (number − 1, which peers already have); forkchoiceUpdated to an
+//! unknown head tells the hook that hash (or, for a kept payload, its parent).
+//! Kept payloads are imported as soon as their parent is known (`drainPending`:
+//! after every VALID import, at every forkchoiceUpdated, and by the sync
+//! driver after it executed blocks) — a later newPayload / forkchoiceUpdated
+//! for them then answers VALID.
+//!
 //! Receipts: every VALID payload's receipts (the consensus encodings
 //! `blk.execute` leaves in `State.last_receipts`, copied into the block's
 //! arena) are handed to `chain` (`chaindata.ChainData`, in memory today)
@@ -74,6 +100,7 @@ const State = @import("../evm/state.zig").State;
 const rpc = @import("jsonrpc.zig");
 const eth = @import("eth.zig");
 const chaindata = @import("chaindata.zig");
+const chaindb = @import("../db/chaindb.zig");
 const Hash = P.Hash;
 const Outcome = rpc.Outcome;
 
@@ -102,6 +129,45 @@ pub const capabilities = [_][]const u8{
 };
 
 pub const max_blob_request = 128;
+/// Payloads with an unknown parent kept for later import (SYNCING).
+pub const max_pending = 64;
+/// Disk mode: blocks below the tree's root decoded for the user RPC, kept per call.
+const max_cold = 64;
+
+/// The node's sync driver (`src/node`): called with `Node.mutex` held.
+pub const SyncHook = struct {
+    ctx: *anyopaque,
+    /// The CL's chain reaches a block we do not have: `hash` (number if known).
+    target: *const fn (ctx: *anyopaque, hash: Hash, number: ?u64) void,
+};
+
+/// A payload whose parent was unknown when it arrived.
+pub const Pending = struct {
+    arena: *std.heap.ArenaAllocator,
+    np: pl.NewPayload,
+    hash: Hash,
+    parent: Hash,
+    number: u64,
+};
+
+/// Per-method request count and time (for `/metrics`).
+pub const MethodStat = struct {
+    count: std.atomic.Value(u64) = .init(0),
+    errors: std.atomic.Value(u64) = .init(0),
+    ns: std.atomic.Value(u64) = .init(0),
+};
+const engine_method_names = @typeInfo(Node.Method).@"enum".field_names;
+const eth_method_names = @typeInfo(eth.Method).@"enum".field_names;
+/// Names of `Node.rpc_stats` entries: engine methods, then eth methods, then "other".
+pub const stat_names = engine_method_names ++ eth_method_names ++ [_][]const u8{"other"};
+
+pub fn statIndex(method: []const u8) usize {
+    if (std.meta.stringToEnum(Node.Method, method)) |m| return @intFromEnum(m);
+    if (std.meta.stringToEnum(eth.Method, method)) |m| return engine_method_names.len + @intFromEnum(m);
+    return stat_names.len - 1;
+}
+
+const DiskArena = struct { arena: *std.heap.ArenaAllocator, hash: Hash };
 /// Build jobs kept for getPayload (oldest dropped first).
 pub const max_payloads = 16;
 
@@ -165,7 +231,31 @@ pub const Node = struct {
     user_opts: eth.Options = .{},
     eth_cache: eth.Cache = .{},
     /// Diagnostics.
-    stats: struct { new_payload: usize = 0, fcu: usize = 0, valid: usize = 0, invalid: usize = 0, syncing: usize = 0, built: usize = 0, rebuilt: usize = 0, txs_added: usize = 0 } = .{},
+    stats: struct { new_payload: usize = 0, fcu: usize = 0, valid: usize = 0, invalid: usize = 0, syncing: usize = 0, accepted: usize = 0, built: usize = 0, rebuilt: usize = 0, txs_added: usize = 0, pending_imported: usize = 0, too_deep: usize = 0 } = .{},
+    /// Disk mode (`openDisk`).
+    disk: bool = false,
+    chain_db: chaindata.ChainDb = undefined,
+    /// Disk mode: imported blocks' arenas, freed once the block left the tree (pruned).
+    disk_arenas: std.ArrayList(DiskArena) = .empty,
+    /// Disk mode: blocks below the tree's root decoded for the user RPC (`blockNode`).
+    cold: std.AutoHashMapUnmanaged(Hash, *tree_mod.Node) = .empty,
+    cold_hdr: std.AutoHashMapUnmanaged(Hash, *blk.Header) = .empty,
+    cold_arena: std.heap.ArenaAllocator = undefined,
+    /// SYNCING: payloads with an unknown parent, oldest first.
+    pending: std.ArrayList(Pending) = .empty,
+    sync_hook: ?SyncHook = null,
+    /// Set when a read hit expired history (`chaindb` `HistoryExpired`): the user RPC answers 4444.
+    expired_hit: bool = false,
+    draining: bool = false,
+    /// Called by `leave` with the lock still held (e.g. publish the head to the p2p side).
+    on_leave: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, n: *Node) void } = null,
+    /// Set by the node binary: established devp2p sessions; sync progress
+    /// (`sync_highest` 0 = no target) for `eth_syncing`.
+    peer_count: std.atomic.Value(u32) = .init(0),
+    sync_start: std.atomic.Value(u64) = .init(0),
+    sync_highest: std.atomic.Value(u64) = .init(0),
+    /// Requests per method (both ports).
+    rpc_stats: [stat_names.len]MethodStat = @splat(.{}),
 
     /// `st` holds the post-state of `genesis` (it is switched to tracking
     /// mode here) and must outlive the node; `spec` is copied. Heap-allocated:
@@ -180,7 +270,65 @@ pub const Node = struct {
         return n;
     }
 
+    /// Disk mode: `st` is attached to a store that holds a chain (a base
+    /// committed with `Tree.commitBase`, e.g. genesis, and whatever was
+    /// imported since): the tree is rebuilt from it (`Tree.open`: the same
+    /// head, safe and finalized blocks as before the restart or crash).
+    pub fn openDisk(gpa: Allocator, io: std.Io, spec: spec_mod.ChainSpec, st: *State, chain_opts: chaindb.Options) !*Node {
+        const db = st.backend orelse return error.NeedsDiskStore;
+        const n = try gpa.create(Node);
+        errdefer gpa.destroy(n);
+        if (!st.tracking) try st.enableTracking();
+        n.* = .{ .gpa = gpa, .io = io, .spec = spec, .st = st, .tree = undefined, .pool = .init(gpa, .{}), .chain_mem = .init(gpa), .disk = true, .chain_db = .{ .db = db }, .cold_arena = .init(gpa) };
+        n.chain = n.chain_db.chainData();
+        n.tree = try tree_mod.Tree.open(gpa, &n.spec, st, .{ .chain = chain_opts });
+        n.safe = n.tree.safe;
+        n.finalized = n.tree.finalized;
+        n.closeTxn();
+        return n;
+    }
+
+    /// Take the node lock (every method call, the user RPC, the sync executor).
+    pub fn enter(n: *Node) void {
+        n.mutex.lockUncancelable(n.io);
+    }
+
+    /// Release the lock: no LMDB write transaction may stay open (it is bound
+    /// to this thread); `on_leave` runs first.
+    pub fn leave(n: *Node) void {
+        // `on_leave` may read the store (e.g. headers below the root): before closing.
+        if (n.on_leave) |h| h.f(h.ctx, n);
+        n.closeTxn();
+        if (n.cold.count() + n.cold_hdr.count() > max_cold) {
+            n.cold.clearRetainingCapacity();
+            n.cold_hdr.clearRetainingCapacity();
+            _ = n.cold_arena.reset(.retain_capacity);
+        }
+        n.mutex.unlock(n.io);
+    }
+
+    /// Disk mode: end the open write transaction (a clean one is aborted; one
+    /// holding writes can only be a rejected block's leftovers: rolled back).
+    pub fn closeTxn(n: *Node) void {
+        const db = n.st.backend orelse return;
+        if (db.txn == null) return;
+        if (db.dirty) n.st.rollbackBlock() catch db.abort() else db.abort();
+    }
+
     pub fn destroy(n: *Node) void {
+        for (n.pending.items) |p| {
+            p.arena.deinit();
+            n.gpa.destroy(p.arena);
+        }
+        n.pending.deinit(n.gpa);
+        for (n.disk_arenas.items) |d| {
+            d.arena.deinit();
+            n.gpa.destroy(d.arena);
+        }
+        n.disk_arenas.deinit(n.gpa);
+        n.cold.deinit(n.gpa);
+        n.cold_hdr.deinit(n.gpa);
+        if (n.disk) n.cold_arena.deinit();
         n.tree.deinit();
         n.invalid.deinit(n.gpa);
         for (n.block_arenas.items) |a| {
@@ -202,22 +350,33 @@ pub const Node = struct {
 
     /// Move the working state to the head (e.g. to inspect it after a replay).
     pub fn checkoutHead(n: *Node) !void {
-        n.mutex.lockUncancelable(n.io);
-        defer n.mutex.unlock(n.io);
+        n.enter();
+        defer n.leave();
         try n.tree.checkout(n.tree.head);
+    }
+
+    /// Count a finished call (`t0` = `nowNs` when it started).
+    pub fn recordCall(n: *Node, method: []const u8, t0: i96, failed: bool) void {
+        const s = &n.rpc_stats[statIndex(method)];
+        _ = s.count.fetchAdd(1, .monotonic);
+        if (failed) _ = s.errors.fetchAdd(1, .monotonic);
+        _ = s.ns.fetchAdd(@intCast(@max(0, std.Io.Clock.awake.now(n.io).nanoseconds - t0)), .monotonic);
     }
 
     fn call(ctx: *anyopaque, ar: Allocator, method: []const u8, params: []const json.Value) Outcome {
         const n: *Node = @ptrCast(@alignCast(ctx));
-        n.mutex.lockUncancelable(n.io);
-        defer n.mutex.unlock(n.io);
-        return n.dispatch(ar, method, params) catch |e| switch (e) {
+        const t0 = std.Io.Clock.awake.now(n.io).nanoseconds;
+        n.enter();
+        defer n.leave();
+        const o: Outcome = n.dispatch(ar, method, params) catch |e| switch (e) {
             error.OutOfMemory => .fail(rpc.internal_error),
             else => .{ .err = .{ .code = rpc.internal_error, .detail = @errorName(e) } },
         };
+        n.recordCall(method, t0, o == .err);
+        return o;
     }
 
-    const Method = enum {
+    pub const Method = enum {
         engine_newPayloadV2,
         engine_newPayloadV3,
         engine_newPayloadV4,
@@ -251,7 +410,7 @@ pub const Node = struct {
 
     fn newPayload(n: *Node, ar: Allocator, params: []const json.Value, version: u8) !Outcome {
         n.stats.new_payload += 1;
-        // The block's own arena: kept with the block if it is imported.
+        // The block's own arena: kept with the block if it is imported (or the payload kept).
         const bar = try n.gpa.create(std.heap.ArenaAllocator);
         bar.* = .init(n.gpa);
         var keep = false;
@@ -286,27 +445,75 @@ pub const Node = struct {
                 try n.invalid.put(n.gpa, hash, lvh);
                 return n.status(ar, .invalid, lvh, error.InvalidAncestor);
             }
+            // Unknown parent: keep the payload, ask the sync driver for its parent.
+            if (n.disk and np.payload.block_number > 0) {
+                if (n.pendingIndex(hash) == null) {
+                    try n.pending.ensureUnusedCapacity(n.gpa, 1);
+                    if (n.pending.items.len >= max_pending) {
+                        const old = n.pending.orderedRemove(0);
+                        old.arena.deinit();
+                        n.gpa.destroy(old.arena);
+                    }
+                    n.pending.appendAssumeCapacity(.{ .arena = bar, .np = np, .hash = hash, .parent = parent_hash, .number = np.payload.block_number });
+                    keep = true;
+                }
+                if (n.sync_hook) |hk| hk.target(hk.ctx, parent_hash, np.payload.block_number - 1);
+            }
             return n.status(ar, .syncing, null, null);
         }
+        keep = true; // `importPayload` owns `bar` from here
+        return n.importPayload(ar, bar, &np, &cfg);
+    }
 
+    /// Execute a payload whose parent is known and answer its PayloadStatus.
+    /// Takes `bar` (kept with the block if VALID, freed otherwise).
+    fn importPayload(n: *Node, ar: Allocator, bar: *std.heap.ArenaAllocator, np: *const pl.NewPayload, cfg: *const blk.Config) anyerror!Outcome {
+        var keep = false;
+        defer if (!keep) {
+            bar.deinit();
+            n.gpa.destroy(bar);
+        };
+        const ba = bar.allocator();
+        const hash = np.payload.block_hash;
+        const parent_hash = np.payload.parent_hash;
         // Known parent: move the state there (side chain or not) and import.
-        try n.tree.checkout(parent_hash);
+        n.tree.checkout(parent_hash) catch |e| switch (e) {
+            // A side chain forking below the changeset history: well-formed, not executable here.
+            error.ReorgTooDeep => {
+                _ = pl.toBlock(ar, np, cfg.chain_id) catch |e2| switch (e2) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return n.status(ar, .invalid, null, e2),
+                };
+                n.stats.too_deep += 1;
+                return n.status(ar, .accepted, null, null);
+            },
+            else => return e,
+        };
         const parent = n.tree.header(parent_hash).?.*;
         const anc = try n.tree.ancestry(ar, parent_hash);
-        const r = try pl.newPayloadIn(n.gpa, ba, ar, &cfg, n.st, &parent, &np, anc.hashes, anc.base);
+        const r = try pl.newPayloadIn(n.gpa, ba, ar, cfg, n.st, &parent, np, anc.hashes, anc.base);
         switch (r.status) {
             .valid => {
-                // The receipts live in `ar` (execution scratch): keep a copy with the block.
-                const rs = try ba.alloc([]const u8, n.st.last_receipts.len);
-                for (rs, n.st.last_receipts) |*d, s| d.* = try ba.dupe(u8, s);
-                try n.st.finalizeBlock();
                 const b = try ba.create(blk.Block);
                 b.* = r.block.?;
-                try n.block_arenas.append(n.gpa, bar);
-                keep = true;
-                try n.tree.add(b, r.rlp_len);
-                try n.chain.putBlock(b, rs);
+                if (n.disk) {
+                    // State + header + body + receipts in one transaction.
+                    try n.disk_arenas.ensureUnusedCapacity(n.gpa, 1);
+                    try n.tree.commitBlock(b, r.rlp_len, n.st.last_receipts, .{});
+                    n.disk_arenas.appendAssumeCapacity(.{ .arena = bar, .hash = hash });
+                    keep = true;
+                } else {
+                    // The receipts live in `ar` (execution scratch): keep a copy with the block.
+                    const rs = try ba.alloc([]const u8, n.st.last_receipts.len);
+                    for (rs, n.st.last_receipts) |*d, s| d.* = try ba.dupe(u8, s);
+                    try n.st.finalizeBlock();
+                    try n.block_arenas.append(n.gpa, bar);
+                    keep = true;
+                    try n.tree.add(b, r.rlp_len);
+                    try n.chain.putBlock(b, rs);
+                }
                 n.pool.removeIncluded(b);
+                try n.drainPending(ar);
                 return n.status(ar, .valid, hash, null);
             },
             .invalid => {
@@ -320,13 +527,62 @@ pub const Node = struct {
         }
     }
 
-    const PStatus = enum { valid, invalid, syncing };
+    fn pendingIndex(n: *const Node, hash: Hash) ?usize {
+        for (n.pending.items, 0..) |p, i| if (std.mem.eql(u8, &p.hash, &hash)) return i;
+        return null;
+    }
+
+    /// Import every kept payload whose parent is now known (repeatedly: a kept
+    /// chain is imported in order). Lock held.
+    pub fn drainPending(n: *Node, ar: Allocator) anyerror!void {
+        if (n.draining) return; // an import inside the loop below
+        n.draining = true;
+        defer n.draining = false;
+        var progress = true;
+        while (progress) {
+            progress = false;
+            var i: usize = 0;
+            while (i < n.pending.items.len) {
+                const p = n.pending.items[i];
+                if (n.tree.get(p.hash) != null or n.invalid.contains(p.hash)) {
+                    _ = n.pending.orderedRemove(i);
+                    p.arena.deinit();
+                    n.gpa.destroy(p.arena);
+                    continue;
+                }
+                if (n.tree.get(p.parent) == null) {
+                    i += 1;
+                    continue;
+                }
+                _ = n.pending.orderedRemove(i);
+                const cfg = n.spec.configAt(p.np.payload.timestamp) orelse {
+                    p.arena.deinit();
+                    n.gpa.destroy(p.arena);
+                    continue;
+                };
+                _ = try n.importPayload(ar, p.arena, &p.np, &cfg);
+                n.stats.pending_imported += 1;
+                progress = true;
+            }
+        }
+    }
+
+    /// Lock held: import kept payloads (the sync driver, after it executed blocks).
+    pub fn drainPendingLocked(n: *Node) void {
+        if (n.pending.items.len == 0) return;
+        var arena = std.heap.ArenaAllocator.init(n.gpa);
+        defer arena.deinit();
+        n.drainPending(arena.allocator()) catch |e| std.log.err("importing kept payloads: {t}", .{e});
+    }
+
+    const PStatus = enum { valid, invalid, syncing, accepted };
 
     fn writeStatus(w: *std.Io.Writer, s: PStatus, lvh: ?Hash, err: ?anyerror) std.Io.Writer.Error!void {
         try w.print("{{\"status\":\"{s}\",\"latestValidHash\":", .{switch (s) {
             .valid => "VALID",
             .invalid => "INVALID",
             .syncing => "SYNCING",
+            .accepted => "ACCEPTED",
         }});
         if (lvh) |h| try w.print("\"0x{x}\"", .{&h}) else try w.writeAll("null");
         if (err) |e| try w.print(",\"validationError\":\"{s}\"}}", .{@errorName(e)}) else try w.writeAll(",\"validationError\":null}");
@@ -337,6 +593,7 @@ pub const Node = struct {
             .valid => n.stats.valid += 1,
             .invalid => n.stats.invalid += 1,
             .syncing => n.stats.syncing += 1,
+            .accepted => n.stats.accepted += 1,
         }
         var out: std.Io.Writer.Allocating = .init(ar);
         writeStatus(&out.writer, s, lvh, err) catch return error.OutOfMemory;
@@ -374,6 +631,88 @@ pub const Node = struct {
         }
     }
 
+    /// Disk mode: `h` is a canonical block at or below the tree's root (chain DB).
+    fn canonicalBelowRoot(n: *Node, h: Hash) !bool {
+        const db = n.st.backend orelse return false;
+        const r = chaindb.Reader.of(db) catch return error.StateStore;
+        const hdr = (r.header(n.cold_arena.allocator(), &h) catch return error.StateStore) orelse return false;
+        if (hdr.number > n.tree.header(n.tree.base).?.number) return false;
+        const c = (r.canonicalHash(hdr.number) catch return error.StateStore) orelse return false;
+        return std.mem.eql(u8, &c, &h);
+    }
+
+    /// Disk mode: free the arenas of blocks the tree dropped (pruned below
+    /// finalized, or side blocks that can no longer be canonical).
+    pub fn freePrunedArenas(n: *Node) void {
+        var keep: usize = 0;
+        for (n.disk_arenas.items) |d| {
+            if (n.tree.get(d.hash) == null) {
+                d.arena.deinit();
+                n.gpa.destroy(d.arena);
+            } else {
+                n.disk_arenas.items[keep] = d;
+                keep += 1;
+            }
+        }
+        n.disk_arenas.shrinkRetainingCapacity(keep);
+    }
+
+    /// Disk mode: a block by hash — the tree's node, or (below the tree's
+    /// root) decoded from the chain DB into a per-call cache. Lock held.
+    pub fn blockNode(n: *Node, hash: Hash) ?*const tree_mod.Node {
+        if (n.tree.get(hash)) |x| return x;
+        if (!n.disk) return null;
+        if (n.cold.get(hash)) |x| return x;
+        const db = n.st.backend.?;
+        const ca = n.cold_arena.allocator();
+        const r = chaindb.Reader.of(db) catch return null;
+        const sb = (r.block(ca, &hash, n.spec.chain_id) catch |e| {
+            if (e == error.HistoryExpired) n.expired_hit = true;
+            return null;
+        }) orelse {
+            // The base has no body: its header alone.
+            const h = (r.header(ca, &hash) catch return null) orelse return null;
+            const node = ca.create(tree_mod.Node) catch return null;
+            node.* = .{ .header = h, .block = .{ .header = h, .txs = &.{}, .withdrawals = &.{}, .withdrawals_raw = &.{} }, .raw_len = 0 };
+            n.cold.put(n.gpa, hash, node) catch return null;
+            return node;
+        };
+        const node = ca.create(tree_mod.Node) catch return null;
+        node.* = .{ .header = sb.block.header, .block = sb.block, .raw_len = @intCast(sb.raw_len) };
+        n.cold.put(n.gpa, hash, node) catch return null;
+        return node;
+    }
+
+    /// Like `blockNode`, the header only (below the root: not the body).
+    pub fn headerOf(n: *Node, hash: Hash) ?*const blk.Header {
+        if (n.tree.header(hash)) |x| return x;
+        if (!n.disk) return null;
+        if (n.cold.get(hash)) |x| return &x.header;
+        if (n.cold_hdr.get(hash)) |x| return x;
+        const ca = n.cold_arena.allocator();
+        const r = chaindb.Reader.of(n.st.backend.?) catch return null;
+        const h = ca.create(blk.Header) catch return null;
+        h.* = (r.header(ca, &hash) catch return null) orelse return null;
+        n.cold_hdr.put(n.gpa, hash, h) catch return null;
+        return h;
+    }
+
+    /// `earliest`: the chain DB's base (disk mode), else the tree's root.
+    pub fn earliestHash(n: *Node) Hash {
+        if (n.st.backend) |db| {
+            const r = chaindb.Reader.of(db) catch return n.tree.base;
+            if (r.base() catch null) |b| return b.hash;
+        }
+        return n.tree.base;
+    }
+
+    /// Disk mode: the canonical hash of a number below the tree's root.
+    pub fn canonicalBelow(n: *Node, number: u64) ?Hash {
+        const db = n.st.backend orelse return null;
+        const r = chaindb.Reader.of(db) catch return null;
+        return r.canonicalHash(number) catch null;
+    }
+
     fn forkchoiceUpdatedV3(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
         n.stats.fcu += 1;
         if (params.len < 1 or params.len > 2) return .fail(rpc.invalid_params);
@@ -402,18 +741,51 @@ pub const Node = struct {
             attrs = a;
         }
 
+        if (n.disk) try n.drainPending(ar); // a kept payload may be the head
         const head_node = n.tree.get(head) orelse {
             if (n.invalid.get(head)) |lvh| return fcuResult(ar, .invalid, lvh);
+            if (n.sync_hook) |hk| {
+                if (n.pendingIndex(head)) |i| {
+                    const p = n.pending.items[i];
+                    hk.target(hk.ctx, p.parent, p.number - 1);
+                } else hk.target(hk.ctx, head, null);
+            }
             return fcuResult(ar, .syncing, null);
         };
-        for ([_]Hash{ safe, fin }) |h| {
-            if (std.mem.eql(u8, &h, &zero_hash)) continue;
-            if (!n.isAncestor(h, head)) return .fail(rpc.invalid_forkchoice_state);
+        if (n.disk) {
+            // Safe / finalized: on the head's chain in the tree, or canonical below its root
+            // (then the root: finalization does not move back).
+            var fc = [2]Hash{ safe, fin };
+            for (&fc) |*h| {
+                if (std.mem.eql(u8, h, &zero_hash) or n.isAncestor(h.*, head)) continue;
+                if (!try n.canonicalBelowRoot(h.*)) return .fail(rpc.invalid_forkchoice_state);
+                h.* = n.tree.base;
+            }
+            // Move the state first: a reorg out of reach changes nothing.
+            n.tree.checkout(head) catch |e| switch (e) {
+                error.ReorgTooDeep => {
+                    n.stats.too_deep += 1;
+                    return .fail(rpc.too_deep_reorg);
+                },
+                else => return e,
+            };
+            n.tree.setForkChoice(head, fc[0], fc[1]) catch |e| switch (e) {
+                error.InvalidForkChoice => return .fail(rpc.invalid_forkchoice_state),
+                else => return e,
+            };
+            n.safe = safe;
+            n.finalized = fin;
+            n.freePrunedArenas();
+        } else {
+            for ([_]Hash{ safe, fin }) |h| {
+                if (std.mem.eql(u8, &h, &zero_hash)) continue;
+                if (!n.isAncestor(h, head)) return .fail(rpc.invalid_forkchoice_state);
+            }
+            // Apply atomically (nothing below can fail).
+            n.tree.setHead(head) catch unreachable;
+            n.safe = safe;
+            n.finalized = fin;
         }
-        // Apply atomically (nothing below can fail).
-        n.tree.setHead(head) catch unreachable;
-        n.safe = safe;
-        n.finalized = fin;
 
         if (attrs) |*a| {
             if (a.timestamp <= head_node.header.timestamp) return .fail(rpc.invalid_payload_attributes);
