@@ -287,8 +287,15 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      `execute` (state root, receipts root, bloom, gas used, tx/withdrawals roots) → commit. Stops at the first failure.
      Endpoint `https://rpc.hoodi.ethpandaops.io` (listed on hoodi.ethpandaops.io, the network's homepage per the
      eth-clients/hoodi README; no key). It is an erpc proxy over 12 geth/erigon upstreams; it ignores `eth_config`.
-     First milestone (11-08): blocks 1..1,000 from genesis, every state root exact (first txs at block 2; block
-     1,500 already 16 txs / 28.5 Mgas). Longer run: see the next commit.
+     **Result (11-08): Hoodi blocks 1..20,000 from genesis, all accepted, every state root / receipts root / gas
+     used exact** (the fetch budget was 20,000 blocks; no failure seen). All Cancun (Prague begins at slot 65,536, timestamp 1742999832).
+     144,070 txs (types 0 and 2 only: no blob or access-list txs this early), 344.1 Ggas, exec + roots + commit on
+     the LMDB store 670 s = **513 Mgas/s** (`taskset -c 12,14`, host shared with other agents' builds; the Hoodi
+     load here is repetitive 2.5 M-gas spam txs, 14 per block, so do not compare with mainnet-50's 318 Mgas/s);
+     store 81 MB at block 20,000; wall 5,399 s (fetch-bound, ~3.7 blocks/s at `--rate 4.5`). Requests to the
+     endpoint in total: 20,006 (20,000 block fetches incl. 1 by curl, 1 retry, 5 curl probes: genesis block,
+     `eth_config`, 2 × `eth_blockNumber`); cache `/home/eth/zest-vectors/hoodi/blocks/` = 286 MB, 20,000 files, so
+     `--offline --to 20000` replays it without the network.
    * Not done / next: Shanghai rules (60 ShanghaiToCancun cases); the RPC server (`src/rpc`, other owner) has no
      `engine_newPayloadV3` route and prints `requestsHash` for Cancun headers too; `zest-sync-rpc` always restarts from
      genesis (no resume from a store: the store numbers commits itself, see item 2); blocks are fetched one per request

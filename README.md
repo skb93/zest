@@ -16,8 +16,8 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 > transitions `OsakaToBPO1` … `BPO3ToBPO4`, Prague the 98 `CancunToPragueAtTime15k` cases (fork picked per block
 > by timestamp). Only transitions from forks zest does not implement (60 `ShanghaiToCancunAtTime15k` cases) are
 > reported as unsupported. **Hoodi from genesis**: zest builds the Hoodi genesis state + header from
-> `genesis.json` (hash `0xbbe31286…c971b`, exact) and executes Hoodi blocks fetched from a public RPC
-> with every state root exact (`zest-sync-rpc`, roadmap 5). Not a networked node yet (devp2p groundwork only:
+> `genesis.json` (hash `0xbbe31286…c971b`, exact) and executes Hoodi blocks 1–20,000 (144k txs, 344 Ggas, on the
+> disk store) fetched from a public RPC with every state root exact (`zest-sync-rpc`, roadmap 5). Not a networked node yet (devp2p groundwork only:
 > RLPx + Hello + eth Status, see roadmap 6).
 
 ## Why Zig / why combined
