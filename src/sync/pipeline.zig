@@ -4,11 +4,11 @@
 //! in ONE LMDB transaction, `.make_head`). The chain DB is the downloader's `Store` and the
 //! serving side's `serve.Provider`.
 //!
-//!   downloader (main thread)                        executor thread
-//!   headers/bodies, two-peer confirmation  ──put──▶ queue ──▶ decode → validateHeader →
-//!   commit point = last block queued        ◀room──  (≤ queue_blocks, ≤ queue_bytes)
-//!                                                   execute → Tree.commitBlock(.make_head)
-//!                                                   every finalize_every: setForkChoice
+//!   downloader (main thread)                        decoder thread   executor thread
+//!   headers/bodies, two-peer confirmation  ──put──▶ queue ──▶ decode ──▶ validateHeader →
+//!   commit point = last block queued        ◀room──  (≤ queue_blocks,  execute →
+//!                                                    ≤ queue_bytes)   Tree.commitBlock(.make_head)
+//!                                                                     every finalize_every: setForkChoice
 //!   session threads ──serve.Provider──▶ chaindb.Reader.begin (read-only LMDB snapshot)
 //!
 //! Bounded memory: the downloader creates header tasks only `lookahead` blocks above its
@@ -22,7 +22,11 @@
 //! Threads: the store's write transaction is bound to the thread that began it, so between
 //! `start` and `stop`/`finish` only the executor uses `tree` / `db` (the caller's thread must
 //! not, e.g. no `tree.header` of a moving head, no `Db` calls); session threads read through
-//! their own read-only snapshots.
+//! their own read-only snapshots. The decoder thread decodes queued blocks in order ahead of
+//! the executor (RLP + every transaction's sender recovery: work the executor would otherwise
+//! do between blocks) into the per-chunk arenas; it touches neither `tree` nor `db`. The
+//! executor takes a block only once it is decoded; a decode error is reported by the
+//! executor at that block (stage `decode`), in order, like any other failure.
 //!
 //! Resumable: everything executed is committed (state + chain data, same transaction); after
 //! a crash or restart `Tree.open` restores the tree at the stored head and the downloader
@@ -73,11 +77,14 @@ pub const Stats = struct {
     blocks: u64 = 0,
     txs: u64 = 0,
     gas: u64 = 0,
+    /// Decoder thread (overlaps the executor).
     decode_ns: u64 = 0,
+    /// Executor: header rules + ancestry.
+    header_ns: u64 = 0,
     exec_ns: u64 = 0,
     commit_ns: u64 = 0,
     fc_ns: u64 = 0,
-    /// Executor waiting for blocks (queue empty).
+    /// Executor waiting for blocks (queue empty or the next block not decoded yet).
     idle_ns: u64 = 0,
     fc_updates: u64 = 0,
     queue_max: usize = 0,
@@ -86,7 +93,18 @@ pub const Stats = struct {
     chunks_freed: u64 = 0,
 };
 
-const Item = struct { number: u64, hash: Hash, raw: []u8 };
+const Item = struct {
+    number: u64,
+    hash: Hash,
+    raw: []u8,
+    /// Set by the decoder thread (the block lives in a chunk arena), or `err`.
+    block: ?*const blk.Block = null,
+    err: ?anyerror = null,
+
+    fn ready(it: *const Item) bool {
+        return it.block != null or it.err != null;
+    }
+};
 const Chunk = struct { first: u64, last: u64, arena: *std.heap.ArenaAllocator };
 
 pub const Pipeline = struct {
@@ -110,9 +128,15 @@ pub const Pipeline = struct {
     closing: bool = false,
     stopping: bool = false,
     thread: ?std.Thread = null,
+    decoder: ?std.Thread = null,
+    /// Next block number the decoder takes.
+    dec_next: u64,
     stats: Stats = .{},
-    // Executor-thread only:
+    /// Decoded block memory: arenas are created by the decoder (`chunkFor`) and freed by the
+    /// executor (`finalize`); the list is guarded by `chunk_mu`.
+    chunk_mu: Io.Mutex = .init,
     chunks: std.ArrayList(Chunk) = .empty,
+    // Executor-thread only:
     scratch: std.heap.ArenaAllocator,
     since_fc: u64 = 0,
     stage: Stage = .decode,
@@ -139,6 +163,7 @@ pub const Pipeline = struct {
             .opts = opts,
             .put_next = h.number + 1,
             .put_hash = h.hash,
+            .dec_next = h.number + 1,
             .exec = .{ .earliest = base.number, .number = h.number, .hash = h.hash, .time = h.timestamp },
             .scratch = .init(gpa),
         };
@@ -154,7 +179,11 @@ pub const Pipeline = struct {
         if (self.db.txn != null) {
             if (self.db.dirty) try self.tree.st.rollbackBlock() else self.db.abort();
         }
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.decoder = try std.Thread.spawn(.{}, decodeLoop, .{self});
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch |e| {
+            self.stop();
+            return e;
+        };
     }
 
     /// Stop now (queued blocks are dropped), join the executor. Idempotent.
@@ -165,6 +194,8 @@ pub const Pipeline = struct {
         self.unlock();
         if (self.thread) |t| t.join();
         self.thread = null;
+        if (self.decoder) |t| t.join();
+        self.decoder = null;
     }
 
     /// Execute everything queued, then stop. Returns the failure, if any.
@@ -175,6 +206,13 @@ pub const Pipeline = struct {
         self.unlock();
         if (self.thread) |t| t.join();
         self.thread = null;
+        // The executor is gone (drained, failed or stopped): release the decoder.
+        self.lock();
+        self.stopping = true;
+        self.cond.broadcast(self.io);
+        self.unlock();
+        if (self.decoder) |t| t.join();
+        self.decoder = null;
         return self.failure();
     }
 
@@ -286,7 +324,7 @@ pub const Pipeline = struct {
         while (true) {
             self.lock();
             const t0 = Io.Clock.awake.now(self.io);
-            while (self.queue.items.len == self.qhead and !self.closing and !self.stopping) {
+            while (!self.stopping and (if (self.queue.items.len == self.qhead) !self.closing else !self.queue.items[self.qhead].ready())) {
                 const to: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
                 self.cond.waitTimeout(self.io, &self.mu, to) catch {};
             }
@@ -323,7 +361,56 @@ pub const Pipeline = struct {
         }
     }
 
+    /// Decoder thread: decode the queued blocks in order, ahead of the executor.
+    fn decodeLoop(self: *Pipeline) void {
+        self.lock();
+        defer self.unlock();
+        while (true) {
+            while (!self.stopping and self.failed == null and self.decodable() == null) {
+                if (self.closing and self.queue.items.len == self.qhead) return;
+                const to: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
+                self.cond.waitTimeout(self.io, &self.mu, to) catch {};
+            }
+            if (self.stopping or self.failed != null) return;
+            // `it.raw` stays valid while unlocked: the executor frees it only after taking
+            // the item, which waits until the item is decoded.
+            const it = self.queue.items[self.decodable().?];
+            self.unlock();
+            const t0 = Io.Clock.awake.now(self.io);
+            const res = self.decodeOne(it);
+            const dt = nsSince(self.io, t0);
+            self.lock();
+            const slot = &self.queue.items[self.decodable().?]; // the queue may have moved: same number
+            if (res) |b| slot.block = b else |e| slot.err = e;
+            self.dec_next += 1;
+            self.stats.decode_ns += dt;
+            self.cond.broadcast(self.io);
+            if (slot.err != null) return; // the executor reports it at this block
+        }
+    }
+
+    /// Queue index of block `dec_next`, if it is queued (under `mu`).
+    fn decodable(self: *Pipeline) ?usize {
+        if (self.queue.items.len == self.qhead) return null;
+        const first = self.queue.items[self.qhead].number;
+        if (self.dec_next < first) return null;
+        const i = self.qhead + (self.dec_next - first);
+        return if (i < self.queue.items.len) i else null;
+    }
+
+    fn decodeOne(self: *Pipeline, it: Item) !*const blk.Block {
+        const ba = try self.chunkFor(it.number);
+        const raw = try ba.dupe(u8, it.raw);
+        const b = try ba.create(blk.Block);
+        b.* = try blk.decodeBlock(ba, raw, self.spec.chain_id);
+        if (!std.mem.eql(u8, &b.header.hash, &it.hash)) return error.HashMismatch;
+        if (b.header.number != it.number) return error.WrongNumber;
+        return b;
+    }
+
     fn chunkFor(self: *Pipeline, n: u64) !Allocator {
+        self.chunk_mu.lockUncancelable(self.io);
+        defer self.chunk_mu.unlock(self.io);
         if (self.chunks.items.len > 0) {
             const c = &self.chunks.items[self.chunks.items.len - 1];
             if (n < c.first + self.opts.chunk_blocks) {
@@ -345,11 +432,9 @@ pub const Pipeline = struct {
         const ar = self.scratch.allocator();
         self.stage = .decode;
         const t0 = Io.Clock.awake.now(self.io);
-        const ba = try self.chunkFor(it.number);
-        const raw = try ba.dupe(u8, it.raw);
-        const block = try blk.decodeBlock(ba, raw, self.spec.chain_id);
-        if (!std.mem.eql(u8, &block.header.hash, &it.hash)) return error.HashMismatch;
-        if (block.header.number != it.number) return error.WrongNumber;
+        if (it.err) |e| return e;
+        const block = it.block.?;
+        const raw_len = it.raw.len;
         self.stage = .header;
         const parent = (t.header(block.header.parent_hash) orelse return error.UnknownParent).*;
         if (!std.mem.eql(u8, &parent.hash, &t.at)) return error.NotOnHead;
@@ -358,13 +443,13 @@ pub const Pipeline = struct {
         const anc = try t.ancestry(ar, parent.hash);
         const t1 = Io.Clock.awake.now(self.io);
         self.stage = .execute;
-        blk.execute(self.gpa, ar, &cfg, st, &block, anc.hashes, anc.base, raw.len) catch |e| {
+        blk.execute(self.gpa, ar, &cfg, st, block, anc.hashes, anc.base, raw_len) catch |e| {
             st.rollbackBlock() catch {};
             return e;
         };
         const t2 = Io.Clock.awake.now(self.io);
         self.stage = .commit;
-        try t.commitBlock(&block, raw.len, st.last_receipts, .{ .make_head = true });
+        try t.commitBlock(block, raw_len, st.last_receipts, .{ .make_head = true });
         const t3 = Io.Clock.awake.now(self.io);
         self.since_fc += 1;
         var fc_ns: u64 = 0;
@@ -379,7 +464,7 @@ pub const Pipeline = struct {
         self.stats.blocks += 1;
         self.stats.txs += block.txs.len;
         self.stats.gas += block.header.gas_used;
-        self.stats.decode_ns += @intCast(t0.durationTo(t1).nanoseconds);
+        self.stats.header_ns += @intCast(t0.durationTo(t1).nanoseconds);
         self.stats.exec_ns += @intCast(t1.durationTo(t2).nanoseconds);
         self.stats.commit_ns += @intCast(t2.durationTo(t3).nanoseconds);
         self.stats.fc_ns += fc_ns;
@@ -396,6 +481,8 @@ pub const Pipeline = struct {
         const fin = h.hash;
         try t.setForkChoice(t.head, fin, fin);
         const root_n = t.header(t.base).?.number;
+        self.chunk_mu.lockUncancelable(self.io);
+        defer self.chunk_mu.unlock(self.io);
         var keep: usize = 0;
         for (self.chunks.items) |c| {
             if (c.last < root_n) {
@@ -466,11 +553,13 @@ fn baseBody(hraw: []const u8) !?[]const u8 {
 pub const ChainView = struct {
     gpa: Allocator,
     r: chaindb.Reader,
+    /// Re-encoded receipt entries (format-v4 values are stored compact), freed at `end`.
+    arena: std.heap.ArenaAllocator,
 
     pub fn begin(gpa: Allocator, db: *statedb.Db) !serve.View {
         const v = try gpa.create(ChainView);
         errdefer gpa.destroy(v);
-        v.* = .{ .gpa = gpa, .r = try chaindb.Reader.begin(db) };
+        v.* = .{ .gpa = gpa, .r = try chaindb.Reader.begin(db), .arena = .init(gpa) };
         return .{ .ptr = v, .vt = &.{ .canonicalHash = vCanon, .header = vHeader, .body = vBody, .receipts = vRcpt, .end = vEnd } };
     }
 
@@ -491,7 +580,12 @@ pub const ChainView = struct {
     }
     fn vRcpt(p: *anyopaque, h: *const Hash) anyerror!?[]const u8 {
         const v = of(p);
-        if (try v.r.t.get(v.r.d.rcpt, h)) |x| return x;
+        // serve.View wants the eth/68 Receipts entry (consensus encodings); a format-v4
+        // value is stored compact (no blooms), so rebuild it (blooms recomputed).
+        if (try v.r.t.get(v.r.d.rcpt, h)) |x| {
+            const ar = v.arena.allocator();
+            return try chaindb.encodeReceipts(ar, try chaindb.decodeStoredReceipts(ar, x));
+        }
         const hraw = try v.r.headerRaw(h) orelse return null;
         // The base: no receipts stored; its header must commit to none.
         const full = try blk.decodeHeader(try rlp.decode(hraw));
@@ -500,6 +594,7 @@ pub const ChainView = struct {
     fn vEnd(p: *anyopaque) void {
         const v = of(p);
         v.r.end();
+        v.arena.deinit();
         v.gpa.destroy(v);
     }
 };
@@ -800,6 +895,39 @@ test "pipeline: a block that fails execution stops the pipeline at its parent" {
     try testing.expectEqual(error.InvalidStateRoot, f.err);
     try testing.expectError(error.PipelineFailed, n.pl.store().put(26, @splat(0), "\xc0"));
     try expectAt(&n, &c, 24);
+}
+
+test "pipeline: decode failures (decoder thread) stop the pipeline at the parent, in order" {
+    var c = try TestChain.init(30);
+    defer c.deinit();
+    for ([_]bool{ false, true }) |garbage| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pbuf: [128]u8 = undefined;
+        var n: Node = .{ .path = try std.fmt.bufPrintSentinel(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0) };
+        try n.open(&c, .{});
+        defer n.closeIfOpen();
+        try n.pl.start();
+        const s = n.pl.store();
+        for (1..20) |i| try s.put(i, c.headers[i].hash, c.rlps[i]);
+        // Block 20: announced under a wrong hash, or bytes that are no block; blocks behind it
+        // are queued (the decoder must not run past the failure, the executor must stop at 19).
+        var h20 = c.headers[20].hash;
+        if (!garbage) h20[0] ^= 1;
+        try s.put(20, h20, if (garbage) "\xc2\xc0\xc0" else c.rlps[20]);
+        for (21..26) |i| s.put(i, c.headers[i].hash, c.rlps[i]) catch |e| {
+            try testing.expectEqual(error.PipelineFailed, e); // the failure may already be known
+            break;
+        };
+        const f = n.pl.finish().?;
+        try testing.expectEqual(@as(u64, 20), f.number);
+        try testing.expectEqualSlices(u8, &h20, &f.hash);
+        try testing.expectEqual(Stage.decode, f.stage);
+        if (!garbage) try testing.expectEqual(error.HashMismatch, f.err);
+        try testing.expectError(error.PipelineFailed, s.put(26, c.headers[26].hash, c.rlps[26]));
+        try expectAt(&n, &c, 19);
+        n.close();
+    }
 }
 
 test "serving: Status announces the executed head; headers/bodies/receipts from the chain DB; BlockRangeUpdate" {
