@@ -58,6 +58,20 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(blocktest);
 
+    const crashtest = b.addExecutable(.{
+        .name = "zest-crashtest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/crashtest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(crashtest);
+    // Single-tool steps (each tool compiles the whole library: ~3 min in ReleaseFast on 2 cores).
+    b.step("crashtest", "Build only zig-out/bin/zest-crashtest").dependOn(&b.addInstallArtifact(crashtest, .{}).step);
+    b.step("blocktest", "Build only zig-out/bin/zest-blocktest").dependOn(&b.addInstallArtifact(blocktest, .{}).step);
+
     const enginetest = b.addExecutable(.{
         .name = "zest-enginetest",
         .root_module = b.createModule(.{
@@ -112,9 +126,20 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(p2p_crawl);
-    const p2p_step = b.step("p2p", "Build only zest-p2p-probe and zest-p2p-crawl");
+    const p2p_sync = b.addExecutable(.{
+        .name = "zest-p2p-sync",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/p2p_sync.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(p2p_sync);
+    const p2p_step = b.step("p2p", "Build only zest-p2p-probe, zest-p2p-crawl and zest-p2p-sync");
     p2p_step.dependOn(&b.addInstallArtifact(p2p_probe, .{}).step);
     p2p_step.dependOn(&b.addInstallArtifact(p2p_crawl, .{}).step);
+    p2p_step.dependOn(&b.addInstallArtifact(p2p_sync, .{}).step);
 
     // Engine API server + its HTTP replay driver.
     const commit = b.option([]const u8, "commit", "8 hex digits reported by engine_getClientVersionV1") orelse "00000000";
@@ -146,6 +171,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(rpcreplay);
 
+    // Execute a chain from genesis with blocks from a public JSON-RPC endpoint (Hoodi).
+    const sync_rpc = b.addExecutable(.{
+        .name = "zest-sync-rpc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/syncrpc.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(sync_rpc);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
@@ -170,6 +207,16 @@ pub fn build(b: *std.Build) void {
         }),
     }));
 
+    // Hoodi genesis (test/hoodi/genesis.json, eth-clients/hoodi): state root + genesis hash.
+    const hoodi_test = b.addRunArtifact(b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/hoodi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    }));
+
     // Differential fuzz targets (test/fuzz/): regression inputs + a short smoke run in
     // `zig build test`; the zest-fuzz driver via `zig build fuzz`: ReleaseSafe (safety checks on) unless
     // -Dfuzz-optimize=Debug (full stack traces for a crash repro).
@@ -190,6 +237,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit + conformance tests");
     test_step.dependOn(&unit.step);
     test_step.dependOn(&conf.step);
+    test_step.dependOn(&hoodi_test.step);
     test_step.dependOn(&fuzz_regress.step);
 }
 

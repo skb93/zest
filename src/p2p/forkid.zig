@@ -104,6 +104,17 @@ pub fn forkId(s: *const Schedule, block: u64, time: u64) ForkId {
     return .{ .hash = toBytes(hash), .next = 0 };
 }
 
+/// Is `hash` the fork hash of this chain at some point (genesis or after any fork)? Used to
+/// accept nodes of the same network that run an older fork schedule (their early history is
+/// the same chain).
+pub fn isChainHash(s: *const Schedule, hash: [4]u8) bool {
+    const f = forks(s);
+    var sums: [max_forks + 1]u32 = undefined;
+    checksums(s, &f, &sums);
+    const h = std.mem.readInt(u32, &hash, .big);
+    return std.mem.indexOfScalar(u32, sums[0 .. f.len + 1], h) != null;
+}
+
 pub const Verdict = enum {
     ok,
     /// Remote announced an older fork state and no (or the wrong) next fork: needs an update.

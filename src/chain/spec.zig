@@ -1,14 +1,15 @@
 //! Chain specification: chain id and the fork schedule, i.e. which rules
 //! (`block.Config`) apply to a block with a given timestamp.
 //!
-//! Post-merge forks activate by timestamp. zest implements the Prague and
-//! Osaka rules only; a blob-parameter-only fork (EIP-7892: BPO1, BPO2, ...)
+//! Post-merge forks activate by timestamp. zest implements the Cancun, Prague
+//! and Osaka rules; a blob-parameter-only fork (EIP-7892: BPO1, BPO2, ...)
 //! runs the Osaka rules with its own blob schedule. Earlier forks are listed
 //! (so the schedule is complete for the EIP-2124 fork id) but have no rules:
 //! `configAt` returns null for timestamps they govern.
 //!
-//! Built-in: `mainnet`. Every number in it is cross-checked by the fork-id
-//! unit test below against reth's `eth_config` (EIP-7910) on this host.
+//! Built-in: `mainnet` (every number cross-checked by the fork-id unit test
+//! below against reth's `eth_config`, EIP-7910, on this host) and `hoodi`
+//! (sources next to it). `fromGenesis` reads a geth-format genesis config.
 //! `fromFixture` builds the spec of an EEST fixture network (`Osaka`,
 //! `PragueToOsakaAtTime15k`, ...), so the test runners take the same path.
 
@@ -108,6 +109,7 @@ fn hashBytes(v: u32) [4]u8 {
 
 /// Rules for a fork name as EEST and eth_config spell it; BPO forks change only the blob schedule.
 pub fn rulesOf(name: []const u8) ?Fork {
+    if (std.ascii.eqlIgnoreCase(name, "Cancun")) return .cancun;
     if (std.ascii.eqlIgnoreCase(name, "Prague")) return .prague;
     if (std.ascii.eqlIgnoreCase(name, "Osaka")) return .osaka;
     if (name.len >= 4 and std.ascii.eqlIgnoreCase(name[0..3], "BPO")) {
@@ -137,7 +139,7 @@ const mainnet_block_forks = [_]u64{ 1_150_000, 1_920_000, 2_463_000, 2_675_000, 
 
 const mainnet_forks = [_]Activation{
     .{ .name = "Shanghai", .time = 1_681_338_455, .rules = null },
-    .{ .name = "Cancun", .time = 1_710_338_135, .rules = null, .blobs = .{ .target = 3, .max = 6, .update_fraction = 3_338_477 } },
+    .{ .name = "Cancun", .time = 1_710_338_135, .rules = .cancun, .blobs = .{ .target = 3, .max = 6, .update_fraction = 3_338_477 } },
     .{ .name = "Prague", .time = 1_746_612_311, .rules = .prague, .blobs = .{ .target = 6, .max = 9, .update_fraction = 5_007_716 } },
     .{ .name = "Osaka", .time = 1_764_798_551, .rules = .osaka, .blobs = .{ .target = 6, .max = 9, .update_fraction = 5_007_716 } },
     .{ .name = "BPO1", .time = 1_765_290_071, .rules = .osaka, .blobs = .{ .target = 10, .max = 15, .update_fraction = 8_346_193 } },
@@ -150,6 +152,123 @@ pub const mainnet: ChainSpec = .{
     .genesis_hash = mainnet_genesis_hash,
     .block_forks = &mainnet_block_forks,
 };
+
+// --- Hoodi ---------------------------------------------------------------------
+//
+// Sources (checked 2026-11-08):
+//  * eth-clients/hoodi `metadata/genesis.json` (the EL genesis every client ships;
+//    copy in /home/eth/zest-vectors/hoodi/genesis.json, fetched by tools/fetch-hoodi-genesis.sh):
+//    chainId 560048, shanghaiTime 0, cancunTime 0, pragueTime 1742999832, osakaTime 1761677592,
+//    bpo1Time 1762365720, bpo2Time 1762955544; blobSchedule cancun 3/6/3338477,
+//    prague 6/9/5007716 (Osaka has no entry: it inherits Prague's, EIP-7892),
+//    bpo1 10/15/8346193, bpo2 14/21/11684671.
+//  * eth-clients/hoodi `metadata/config.yaml` (CL): genesis 1742212800 + GENESIS_DELAY 600 =
+//    1742213400; ELECTRA_FORK_EPOCH 2048, FULU_FORK_EPOCH 50688, BLOB_SCHEDULE epochs 52480
+//    (max 15) and 54016 (max 21): × 384 s per epoch + 1742213400 = the four times above.
+//  * Announcements: EF blog "Hoodi" (2025-03-18): Pectra at epoch 2048, 2025-03-26 14:37:12 UTC
+//    (= 1742999832); Lodestar v1.35.0 release notes: Hoodi Fusaka at epoch 50688,
+//    2025-10-28 18:53:12 UTC (= 1761677592).
+//  * Genesis hash: eth-clients/hoodi `metadata/deposit_contract_block_hash.txt` (deposit contract
+//    block 0), `eth_getBlockByNumber(0)` of rpc.hoodi.ethpandaops.io, and zest's own header
+//    computed from genesis.json (`chain.genesis`, test in tools/syncrpc.zig) all agree.
+
+pub const hoodi_genesis_hash: Hash = P.hexBytes(32, "bbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b");
+
+const hoodi_forks = [_]Activation{
+    // Shanghai is also at genesis (time 0): the later fork at the same time governs.
+    .{ .name = "Cancun", .time = 0, .rules = .cancun, .blobs = .{ .target = 3, .max = 6, .update_fraction = 3_338_477 } },
+    .{ .name = "Prague", .time = 1_742_999_832, .rules = .prague, .blobs = .{ .target = 6, .max = 9, .update_fraction = 5_007_716 } },
+    .{ .name = "Osaka", .time = 1_761_677_592, .rules = .osaka, .blobs = .{ .target = 6, .max = 9, .update_fraction = 5_007_716 } },
+    .{ .name = "BPO1", .time = 1_762_365_720, .rules = .osaka, .blobs = .{ .target = 10, .max = 15, .update_fraction = 8_346_193 } },
+    .{ .name = "BPO2", .time = 1_762_955_544, .rules = .osaka, .blobs = .{ .target = 14, .max = 21, .update_fraction = 11_684_671 } },
+};
+
+pub const hoodi: ChainSpec = .{
+    .chain_id = 560_048,
+    .forks = &hoodi_forks,
+    .genesis_hash = hoodi_genesis_hash,
+};
+
+// --- geth-format genesis config ------------------------------------------------
+
+/// Timestamp forks a geth `config` object can name, in activation order, and the
+/// key of each one's `blobSchedule` entry.
+const genesis_time_forks = [_]struct { key: []const u8, name: []const u8, blob_key: ?[]const u8 }{
+    .{ .key = "shanghaiTime", .name = "Shanghai", .blob_key = null },
+    .{ .key = "cancunTime", .name = "Cancun", .blob_key = "cancun" },
+    .{ .key = "pragueTime", .name = "Prague", .blob_key = "prague" },
+    .{ .key = "osakaTime", .name = "Osaka", .blob_key = "osaka" },
+    .{ .key = "bpo1Time", .name = "BPO1", .blob_key = "bpo1" },
+    .{ .key = "bpo2Time", .name = "BPO2", .blob_key = "bpo2" },
+    .{ .key = "bpo3Time", .name = "BPO3", .blob_key = "bpo3" },
+    .{ .key = "bpo4Time", .name = "BPO4", .blob_key = "bpo4" },
+    .{ .key = "bpo5Time", .name = "BPO5", .blob_key = "bpo5" },
+};
+
+/// Pre-merge block forks a geth `config` object can name (for the fork id).
+const genesis_block_forks = [_][]const u8{
+    "homesteadBlock",      "daoForkBlock",   "eip150Block",    "eip155Block", "eip158Block",
+    "byzantiumBlock",      "constantinopleBlock", "petersburgBlock", "istanbulBlock", "muirGlacierBlock",
+    "berlinBlock",         "londonBlock",    "arrowGlacierBlock", "grayGlacierBlock", "mergeNetsplitBlock",
+};
+
+/// Spec from a geth-format genesis `config` object (chainId, `<fork>Time`,
+/// `blobSchedule`). Forks at the same timestamp collapse to the last one (it
+/// governs); a fork without its own blob schedule inherits the previous one
+/// (EIP-7892). Every implemented fork must end up with a blob schedule.
+/// `genesis_hash` is left null (the caller computes it). Memory from `ar`.
+pub fn fromGenesis(ar: Allocator, config: std.json.ObjectMap) !ChainSpec {
+    const chain_id = try jsonU256(config.get("chainId") orelse return error.MissingChainId);
+    const sched = if (config.get("blobSchedule")) |v| switch (v) {
+        .object => |o| o,
+        else => return error.InvalidBlobSchedule,
+    } else null;
+    var forks: std.ArrayList(Activation) = .empty;
+    var blobs: BlobSchedule = .{ .target = 0, .max = 0, .update_fraction = 0 };
+    for (genesis_time_forks) |f| {
+        const tv = config.get(f.key) orelse continue;
+        const time = std.math.cast(u64, try jsonU256(tv)) orelse return error.Overflow;
+        if (f.blob_key) |k| if (sched) |sc| if (sc.get(k)) |b| {
+            const o = switch (b) {
+                .object => |o| o,
+                else => return error.InvalidBlobSchedule,
+            };
+            blobs = .{
+                .target = try hexU64(o.get("target") orelse return error.InvalidBlobSchedule),
+                .max = try hexU64(o.get("max") orelse return error.InvalidBlobSchedule),
+                .update_fraction = try hexU64(o.get("baseFeeUpdateFraction") orelse return error.InvalidBlobSchedule),
+            };
+        };
+        const a: Activation = .{ .name = f.name, .time = time, .rules = rulesOf(f.name), .blobs = blobs };
+        if (forks.items.len > 0) {
+            const last = &forks.items[forks.items.len - 1];
+            if (time < last.time) return error.InvalidChainSpec;
+            if (time == last.time) {
+                last.* = a;
+                continue;
+            }
+        }
+        try forks.append(ar, a);
+    }
+    var block_forks: std.ArrayList(u64) = .empty;
+    for (genesis_block_forks) |k| if (config.get(k)) |v| {
+        if (v == .null) continue;
+        try block_forks.append(ar, std.math.cast(u64, try jsonU256(v)) orelse return error.Overflow);
+    };
+    const spec: ChainSpec = .{ .chain_id = chain_id, .forks = forks.items, .block_forks = block_forks.items };
+    try spec.check();
+    return spec;
+}
+
+/// A JSON number or a decimal / 0x-hex string.
+fn jsonU256(v: std.json.Value) !u256 {
+    return switch (v) {
+        .integer => |i| std.math.cast(u256, i) orelse error.Overflow,
+        .string => |s| if (std.mem.startsWith(u8, s, "0x")) hexU256(s) else std.fmt.parseInt(u256, s, 10),
+        .number_string => |s| std.fmt.parseInt(u256, s, 10),
+        else => error.InvalidNumber,
+    };
+}
 
 // --- EEST fixtures -----------------------------------------------------------
 
@@ -225,7 +344,10 @@ test "mainnet: valid schedule, boundaries exactly at activation and one second b
         if (before != null and at != null) try testing.expect(!std.meta.eql(before.?, at.?));
     }
     try testing.expect(mainnet.activationAt(1_681_338_454) == null); // pre-Shanghai: not covered
-    try testing.expect(mainnet.configAt(1_746_612_310) == null); // last Cancun second
+    try testing.expect(mainnet.configAt(1_710_338_134) == null); // last Shanghai second
+    try testing.expectEqual(Fork.cancun, mainnet.configAt(1_710_338_135).?.fork);
+    try testing.expectEqual(Fork.cancun, mainnet.configAt(1_746_612_310).?.fork); // last Cancun second
+    try testing.expectEqual(@as(u64, 3_338_477), mainnet.configAt(1_746_612_310).?.blobs.update_fraction);
     try testing.expectEqual(Fork.prague, mainnet.configAt(1_746_612_311).?.fork);
     try testing.expectEqual(Fork.prague, mainnet.configAt(1_764_798_550).?.fork);
     try testing.expectEqual(Fork.osaka, mainnet.configAt(1_764_798_551).?.fork);
@@ -285,9 +407,81 @@ test "fromFixture: single fork, transition and unsupported networks" {
     try testing.expectEqual(Fork.osaka, pt.configAt(15_000).?.fork);
 
     const cp = try fromFixture(ar, "CancunToPragueAtTime15k", cfg);
-    try testing.expect(!cp.supportsAll());
-    try testing.expect(cp.configAt(14_999) == null);
+    try testing.expect(cp.supportsAll());
+    try testing.expectEqual(Fork.cancun, cp.configAt(14_999).?.fork);
+    try testing.expectEqual(@as(u64, 6), cp.configAt(14_999).?.blobs.max);
+    try testing.expectEqual(Fork.prague, cp.configAt(15_000).?.fork);
+    try testing.expectEqual(@as(u64, 9), cp.configAt(15_000).?.blobs.max);
     try testing.expectEqual(Fork.prague, cp.finalRules().?);
-    try testing.expect(!(try fromFixture(ar, "Cancun", cfg)).supportsAll());
+    try testing.expect((try fromFixture(ar, "Cancun", cfg)).supportsAll());
+    try testing.expect(!(try fromFixture(ar, "ShanghaiToCancunAtTime15k", cfg)).supportsAll());
     try testing.expectError(error.MissingBlobSchedule, fromFixture(ar, "BPO2", cfg));
+}
+
+test "hoodi fork ids (EIP-2124) match go-ethereum's table" {
+    try hoodi.check();
+    try testing.expect(hoodi.supportsAll());
+    // go-ethereum core/forkid/forkid_test.go, "Hoodi test cases" (master, fetched 2026-11-08).
+    const cases = [_]struct { number: u64, time: u64, hash: u32, next: u64 }{
+        .{ .number = 0, .time = 0, .hash = 0xbef71d30, .next = 1_742_999_832 },
+        .{ .number = 123, .time = 1_742_999_831, .hash = 0xbef71d30, .next = 1_742_999_832 },
+        .{ .number = 123, .time = 1_742_999_832, .hash = 0x0929e24e, .next = 1_761_677_592 },
+        .{ .number = 123, .time = 1_761_677_591, .hash = 0x0929e24e, .next = 1_761_677_592 },
+        .{ .number = 123, .time = 1_761_677_592, .hash = 0xe7e0e7ff, .next = 1_762_365_720 },
+        .{ .number = 123, .time = 1_762_365_719, .hash = 0xe7e0e7ff, .next = 1_762_365_720 },
+        .{ .number = 123, .time = 1_762_365_720, .hash = 0x3893353e, .next = 1_762_955_544 },
+        .{ .number = 123, .time = 1_762_955_543, .hash = 0x3893353e, .next = 1_762_955_544 },
+        .{ .number = 123, .time = 1_762_955_544, .hash = 0x23aa1351, .next = 0 },
+        .{ .number = 123, .time = 2_000_000_000, .hash = 0x23aa1351, .next = 0 },
+    };
+    for (cases) |c| {
+        const id = try hoodi.forkId(c.number, c.time);
+        try testing.expectEqual(c.hash, std.mem.readInt(u32, &id.hash, .big));
+        try testing.expectEqual(c.next, id.next);
+    }
+    try testing.expectEqual(Fork.cancun, hoodi.configAt(0).?.fork);
+    try testing.expectEqual(@as(u256, 560_048), hoodi.configAt(0).?.chain_id);
+    try testing.expectEqual(Fork.cancun, hoodi.configAt(1_742_999_831).?.fork);
+    try testing.expectEqual(Fork.prague, hoodi.configAt(1_742_999_832).?.fork);
+    try testing.expectEqual(Fork.osaka, hoodi.configAt(1_761_677_592).?.fork);
+}
+
+test "fromGenesis: geth config (Hoodi's) gives the built-in Hoodi schedule" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    // eth-clients/hoodi metadata/genesis.json `config`.
+    const src =
+        \\{"chainId":560048,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,
+        \\ "byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"berlinBlock":0,
+        \\ "londonBlock":0,"mergeNetsplitBlock":0,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,
+        \\ "shanghaiTime":0,"cancunTime":0,"pragueTime":1742999832,"osakaTime":1761677592,"bpo1Time":1762365720,
+        \\ "bpo2Time":1762955544,"blobSchedule":{"cancun":{"target":3,"max":6,"baseFeeUpdateFraction":3338477},
+        \\ "prague":{"target":6,"max":9,"baseFeeUpdateFraction":5007716},
+        \\ "bpo1":{"target":10,"max":15,"baseFeeUpdateFraction":8346193},
+        \\ "bpo2":{"target":14,"max":21,"baseFeeUpdateFraction":11684671}},
+        \\ "depositContractAddress":"0x00000000219ab540356cBB839Cbe05303d7705Fa"}
+    ;
+    const cfg = (try std.json.parseFromSliceLeaky(std.json.Value, ar, src, .{})).object;
+    var spec = try fromGenesis(ar, cfg);
+    try testing.expectEqual(hoodi.chain_id, spec.chain_id);
+    try testing.expectEqual(hoodi.forks.len, spec.forks.len);
+    for (hoodi.forks, spec.forks) |a, b| {
+        try testing.expectEqualStrings(a.name, b.name);
+        try testing.expectEqual(a.time, b.time);
+        try testing.expectEqual(a.rules, b.rules);
+        try testing.expectEqual(a.blobs, b.blobs);
+    }
+    spec.genesis_hash = hoodi_genesis_hash;
+    try testing.expectEqual(try hoodi.forkId(0, 1_762_955_544), try spec.forkId(0, 1_762_955_544));
+    // Fork times out of order are refused.
+    const bad = (try std.json.parseFromSliceLeaky(std.json.Value, ar,
+        \\{"chainId":1,"cancunTime":10,"pragueTime":5,"blobSchedule":{"cancun":{"target":3,"max":6,"baseFeeUpdateFraction":3338477},"prague":{"target":6,"max":9,"baseFeeUpdateFraction":5007716}}}
+    , .{})).object;
+    try testing.expectError(error.InvalidChainSpec, fromGenesis(ar, bad));
+    // An implemented fork without any blob schedule is refused.
+    const noblobs = (try std.json.parseFromSliceLeaky(std.json.Value, ar,
+        \\{"chainId":1,"cancunTime":0}
+    , .{})).object;
+    try testing.expectError(error.InvalidChainSpec, fromGenesis(ar, noblobs));
 }

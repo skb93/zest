@@ -1,6 +1,12 @@
-//! Blocks (Prague/Osaka): header and body decoding, header validation and
-//! block execution (system calls, transactions, receipts, withdrawals,
-//! EIP-7685 requests) with every header commitment checked.
+//! Blocks (Cancun/Prague/Osaka): header and body decoding, header validation
+//! and block execution (system calls, transactions, receipts, withdrawals,
+//! EIP-7685 requests from Prague) with every header commitment checked.
+//!
+//! Cancun differs from Prague here by: a 20-field header (no `requests_hash`,
+//! EIP-7685), no EIP-2935 history system call, no EIP-6110 deposit requests
+//! and no EIP-7002/7251 system calls. The rest of the Cancun/Prague
+//! differences are fork gates in `src/evm` (EIP-7702, 7623, 2537) and the
+//! blob schedule (EIP-7691) in `Config.blobs`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -58,6 +64,9 @@ pub const Header = struct {
     requests_hash: Hash,
     /// keccak256(rlp(header))
     hash: Hash,
+    /// Cancun header (20 fields): there is no `requests_hash` (left zero, not
+    /// encoded). False (= 21 fields, Prague+) is the zero value on purpose.
+    no_requests_hash: bool = false,
 };
 
 pub const Withdrawal = struct { index: u64, validator_index: u64, address: Address, amount_gwei: u64 };
@@ -83,8 +92,10 @@ fn nextItem(it: *rlp.Iterator) DecodeError!rlp.Item {
 
 pub fn decodeHeader(item: rlp.Item) DecodeError!Header {
     var it = try item.list();
-    if (try it.count() != 21) return error.InvalidHeader;
+    const n = try it.count();
+    if (n != 20 and n != 21) return error.InvalidHeader;
     var h: Header = undefined;
+    h.no_requests_hash = n == 20;
     h.parent_hash = try fixed(32, try nextItem(&it));
     h.ommers_hash = try fixed(32, try nextItem(&it));
     h.coinbase = try fixed(20, try nextItem(&it));
@@ -105,12 +116,12 @@ pub fn decodeHeader(item: rlp.Item) DecodeError!Header {
     h.blob_gas_used = try (try nextItem(&it)).uint(u64);
     h.excess_blob_gas = try (try nextItem(&it)).uint(u64);
     h.parent_beacon_block_root = try fixed(32, try nextItem(&it));
-    h.requests_hash = try fixed(32, try nextItem(&it));
+    h.requests_hash = if (n == 21) try fixed(32, try nextItem(&it)) else @splat(0);
     h.hash = P.keccak(item.raw);
     return h;
 }
 
-/// RLP-encode a Prague/Osaka header (all 21 fields; inverse of `decodeHeader`).
+/// RLP-encode a header (21 fields; 20 for a Cancun header: inverse of `decodeHeader`).
 /// `keccak` of the result is the block hash. `h.hash` is not read.
 pub fn encodeHeader(ar: Allocator, h: *const Header) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -135,7 +146,7 @@ pub fn encodeHeader(ar: Allocator, h: *const Header) Allocator.Error![]const u8 
     try rlp.appendUint(&out, ar, h.blob_gas_used);
     try rlp.appendUint(&out, ar, h.excess_blob_gas);
     try rlp.appendBytes(&out, ar, &h.parent_beacon_block_root);
-    try rlp.appendBytes(&out, ar, &h.requests_hash);
+    if (!h.no_requests_hash) try rlp.appendBytes(&out, ar, &h.requests_hash);
     rlp.endList(&out, m);
     return out.items;
 }
@@ -224,6 +235,8 @@ pub const Invalid = error{
     InvalidNonce,
     InvalidOmmersHash,
     BlockTooLarge,
+    /// Header field set does not match the fork (requests_hash present iff Prague+).
+    InvalidHeaderFields,
 };
 
 pub fn validateHeader(cfg: *const Config, h: *const Header, parent: *const Header) Invalid!void {
@@ -241,6 +254,7 @@ pub fn validateHeader(cfg: *const Config, h: *const Header, parent: *const Heade
     if (h.difficulty != 0) return error.InvalidDifficulty;
     if (!std.mem.allEqual(u8, &h.nonce, 0)) return error.InvalidNonce;
     if (!std.mem.eql(u8, &h.ommers_hash, &empty_ommers_hash)) return error.InvalidOmmersHash;
+    if (h.no_requests_hash == cfg.fork.atLeast(.prague)) return error.InvalidHeaderFields;
 }
 
 // ---------------------------------------------------------------------------
@@ -359,6 +373,7 @@ pub fn depositData(out: *std.ArrayList(u8), ar: Allocator, data: []const u8) !vo
 /// result is `error.StateStore` whatever the block did with the placeholder
 /// value: a verdict drawn from unproven state is no verdict.
 pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, block: *const Block, hashes: []const Hash, hashes_base: u64, raw_len: usize) ExecError!void {
+    st.last_receipts = &.{};
     executeUnchecked(gpa, ar, cfg, st, block, hashes, hashes_base, raw_len) catch |e| {
         if (st.read_error != null) return error.StateStore;
         return e;
@@ -371,9 +386,12 @@ fn executeUnchecked(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *Stat
     if (cfg.fork.atLeast(.osaka) and raw_len > max_block_size) return error.BlockTooLarge;
     const env = blockEnv(cfg, h, hashes, hashes_base);
 
-    // System calls at block start (EIP-4788, EIP-2935); absence of code is not an error.
+    const prague = cfg.fork.atLeast(.prague);
+    // A header of the wrong layout for the fork (also checked by `validateHeader`).
+    if (h.no_requests_hash == prague) return error.InvalidHeaderFields;
+    // System calls at block start (EIP-4788 Cancun, EIP-2935 Prague); absence of code is not an error.
     _ = try systemCall(gpa, ar, st, env, beacon_roots_address, &h.parent_beacon_block_root);
-    _ = try systemCall(gpa, ar, st, env, history_storage_address, &h.parent_hash);
+    if (prague) _ = try systemCall(gpa, ar, st, env, history_storage_address, &h.parent_hash);
 
     var gas_used: u64 = 0;
     var blob_gas_used: u64 = 0;
@@ -402,7 +420,7 @@ fn executeUnchecked(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *Stat
         for (logs_copy.items) |l| {
             addToBloom(&bloom, &l.address);
             for (l.topics) |t| addToBloom(&bloom, &t);
-            if (std.mem.eql(u8, &l.address, &deposit_contract_address) and l.topics.len > 0 and
+            if (prague and std.mem.eql(u8, &l.address, &deposit_contract_address) and l.topics.len > 0 and
                 std.mem.eql(u8, &l.topics[0], &deposit_event_topic))
                 try depositData(&deposits, ar, l.data);
         }
@@ -416,30 +434,32 @@ fn executeUnchecked(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *Stat
     }
     st.endTx();
 
-    // Requests (EIP-7685): deposits, then the 7002 and 7251 system contracts.
-    const wr = try systemCall(gpa, ar, st, env, withdrawal_request_address, "") orelse return error.SystemContractEmpty;
-    if (!wr.ok) return error.SystemContractCallFailed;
-    const cr = try systemCall(gpa, ar, st, env, consolidation_request_address, "") orelse return error.SystemContractEmpty;
-    if (!cr.ok) return error.SystemContractCallFailed;
+    // Requests (EIP-7685, Prague): deposits, then the 7002 and 7251 system contracts.
+    if (prague) {
+        const wr = try systemCall(gpa, ar, st, env, withdrawal_request_address, "") orelse return error.SystemContractEmpty;
+        if (!wr.ok) return error.SystemContractCallFailed;
+        const cr = try systemCall(gpa, ar, st, env, consolidation_request_address, "") orelse return error.SystemContractEmpty;
+        if (!cr.ok) return error.SystemContractCallFailed;
 
-    var req_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    for ([_]struct { t: u8, d: []const u8 }{ .{ .t = 0, .d = deposits.items }, .{ .t = 1, .d = wr.output }, .{ .t = 2, .d = cr.output } }) |req| {
-        if (req.d.len == 0) continue;
-        var one = std.crypto.hash.sha2.Sha256.init(.{});
-        one.update(&.{req.t});
-        one.update(req.d);
-        req_hasher.update(&one.finalResult());
+        var req_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        for ([_]struct { t: u8, d: []const u8 }{ .{ .t = 0, .d = deposits.items }, .{ .t = 1, .d = wr.output }, .{ .t = 2, .d = cr.output } }) |req| {
+            if (req.d.len == 0) continue;
+            var one = std.crypto.hash.sha2.Sha256.init(.{});
+            one.update(&.{req.t});
+            one.update(req.d);
+            req_hasher.update(&one.finalResult());
+        }
+        if (!std.mem.eql(u8, &req_hasher.finalResult(), &h.requests_hash)) return error.InvalidRequestsHash;
     }
-    const requests_hash = req_hasher.finalResult();
 
     // Commitments.
     if (gas_used != h.gas_used) return error.InvalidGasUsed;
     if (blob_gas_used != h.blob_gas_used) return error.InvalidBlobGasUsed;
     if (!std.mem.eql(u8, &(try trie.orderedRoot(ar, tx_encodings)), &h.transactions_root)) return error.InvalidTransactionsRoot;
     if (!std.mem.eql(u8, &(try trie.orderedRoot(ar, block.withdrawals_raw)), &h.withdrawals_root)) return error.InvalidWithdrawalsRoot;
-    if (!std.mem.eql(u8, &requests_hash, &h.requests_hash)) return error.InvalidRequestsHash;
     if (!std.mem.eql(u8, &block_bloom, &h.logs_bloom)) return error.InvalidLogsBloom;
     if (!std.mem.eql(u8, &(try trie.orderedRoot(ar, receipts)), &h.receipts_root)) return error.InvalidReceiptsRoot;
+    st.last_receipts = receipts; // for the chain store (`chain.tree.Tree.commitBlock`)
     const root = (if (st.tracking) st.commitRoot() else st.stateRoot(gpa)) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -477,11 +497,28 @@ test "encodeHeader is the inverse of decodeHeader" {
     h.excess_blob_gas = 0x80; // smallest two-byte integer
     h.parent_beacon_block_root = @splat(0x55);
     h.requests_hash = @splat(0x66);
+    h.no_requests_hash = false;
     const enc = try encodeHeader(ar, &h);
     const d = try decodeHeader(try rlp.validate(enc));
     try std.testing.expectEqualSlices(u8, &P.keccak(enc), &d.hash);
     h.hash = d.hash;
     try std.testing.expectEqualDeep(h, d);
+
+    // Cancun layout: 20 fields, requests_hash absent (decoded as zero).
+    h.no_requests_hash = true;
+    h.requests_hash = @splat(0);
+    const enc20 = try encodeHeader(ar, &h);
+    try std.testing.expectEqual(enc.len - 33, enc20.len);
+    const d20 = try decodeHeader(try rlp.validate(enc20));
+    h.hash = d20.hash;
+    try std.testing.expectEqualDeep(h, d20);
+    // 19 fields (Shanghai) is not a header zest accepts.
+    var it = try (try rlp.validate(enc20)).list();
+    var short: std.ArrayList(u8) = .empty;
+    const m = try rlp.beginList(&short, ar);
+    for (0..19) |_| try short.appendSlice(ar, (try it.next()).?.raw);
+    rlp.endList(&short, m);
+    try std.testing.expectError(error.InvalidHeader, decodeHeader(try rlp.validate(short.items)));
 }
 
 test "logs bloom bit placement" {

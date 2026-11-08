@@ -11,22 +11,26 @@ mainnet last, and mainnet only as a non-validating follower.
 ## P1 — Consensus correctness
 - [x] Prague + Osaka (+ BPO1–4) — all EEST state/blockchain/engine suites
 - [x] Fork schedule in `src/chain/spec.zig` (mainnet ForkID verified vs reth)
-- [ ] Cancun rules (Hoodi genesis fork; the 98 CancunToPrague fixtures) — agent 17
+- [x] Cancun rules (11-08: state 16,847, blockchain + engine 17,685; the 98 CancunToPrague fixtures pass)
 - [x] Differential fuzzing harness (`zest-fuzz`) — keep extending (EVM programs vs a reference, RLP of blocks)
 - [ ] ethereum/tests legacy suites that still apply (GeneralStateTests ≥ Cancun), EEST develop refresh
 
 ## P2 — Persistence
 - [x] Disk state store (LMDB, flat state + branch records), per-block changesets + `unwind`
 - [x] Reorgs on disk (tree ↔ `State.unwind`), real block numbers/hashes in commits (11-08; 9,250 forked EEST pairs pass on disk)
-- [ ] Chain DB: headers, bodies, receipts, canonical index, tx-hash lookup, block tree persisted
-- [ ] Restart recovery: reopen at the last committed block, fork choice restored, crash test (SIGKILL loop)
-- [ ] Pruning: changesets below finalized, receipts/history policy (EIP-4444 style)
+- [x] Chain DB: headers, bodies, receipts, canonical index, tx-hash lookup, block tree persisted — agent 20
+      (`src/db/chaindb.zig`, same LMDB env + txn as the state; format v3)
+- [x] Restart recovery: reopen at the last committed block, fork choice restored, crash test (SIGKILL loop) — agent 20
+      (`Tree.open`, `zest-crashtest`; incl. `overlap_sync`)
+- [ ] Pruning: ✅ changesets ≤ finalized + side blocks that can no longer be canonical (agent 20);
+      receipts/history expiry (EIP-4444 style) still open (`chaindb.Options.receipts` has only `.keep`)
+- [ ] `zest-engine --db` (`src/rpc/engine.zig` `Node` on the persisted tree: see HANDOFF item 2b)
 
 ## P3 — Sync
 - [x] RLPx, Hello, eth/68+69 Status, ForkID
-- [~] discv4 + eth header/body download (11-08: built + vectors; Hoodi ForkID matches peers; no live download yet — all peers too_many_peers; peer manager = agent 21)
-- [ ] Genesis loader + execute Hoodi from genesis (RPC-fed first) — agent 17
-- [ ] Full sync pipeline over p2p: headers → bodies → execute → commit, peer scoring, timeouts, retries
+- [x] discv4 + eth header/body download + peer manager (11-08: Hoodi blocks 0..20,000 downloaded live from Geth peers and verified from genesis, two-peer confirmation; HANDOFF 7c)
+- [x] Genesis loader + execute Hoodi from genesis (11-08: blocks 1–20,000 from a public RPC, every root exact)
+- [~] Full sync pipeline over p2p: headers → bodies → execute → commit, peer scoring, timeouts, retries (11-08: download with scoring/timeouts/retries live on Hoodi, then executed offline from genesis — 20,000 blocks, all roots exact; missing: one pipelined loop committing via the chain DB)
 - [ ] snap/1 state sync (account/storage ranges + proofs, healing) — required for mainnet
 - [ ] Serving peers: answer GetBlockHeaders/Bodies/Receipts, tx gossip (eth/68 announcements)
 

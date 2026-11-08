@@ -306,6 +306,58 @@ pub const Peer = struct {
         }
     }
 
+    // --- primitives for a long-lived session loop (`peers.zig`) ---------------------------
+
+    /// Is a message (or EOF/error) ready within `ms`? Bytes already buffered count as ready.
+    /// Waiting happens here, never inside `Conn.read`, so a quiet peer cannot leave a frame
+    /// half-read (the frame MAC state would be lost).
+    pub fn waitReadable(self: *Peer, ms: i32) !bool {
+        if (self.tr.interface.bufferedLen() > 0) return true;
+        const linux = std.os.linux;
+        var pfd = [1]linux.pollfd{.{ .fd = self.stream.socket.handle, .events = linux.POLL.IN, .revents = 0 }};
+        const rc = linux.poll(&pfd, 1, ms);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return rc > 0,
+            .INTR => return false,
+            else => return error.PollFailed,
+        }
+    }
+
+    /// Read one message; the whole frame must arrive within `ms`.
+    pub fn readMsg(self: *Peer, ms: i64) !@import("conn.zig").Msg {
+        self.tr.setTimeout(ms);
+        return self.conn.read();
+    }
+
+    /// Send an eth message (`code` relative to the eth offset).
+    pub fn sendEth(self: *Peer, code: u64, payload: []const u8) !void {
+        try self.conn.write(ethCode(code), payload);
+    }
+
+    pub fn sendPing(self: *Peer) !void {
+        try self.conn.write(proto.MsgId.ping, &proto.empty_list);
+    }
+
+    /// Answer a request zest cannot serve (empty list, same id). Returns false if `code` is
+    /// not such a request.
+    pub fn answerUnservable(self: *Peer, code: u64, payload: []const u8) !bool {
+        switch (code) {
+            eth.Code.get_block_headers => try self.answerEmpty(eth.Code.block_headers, payload),
+            eth.Code.get_block_bodies => try self.answerEmpty(eth.Code.block_bodies, payload),
+            eth.Code.get_receipts => try self.answerEmpty(eth.Code.receipts, payload),
+            eth.Code.get_pooled_transactions => try self.answerEmpty(eth.Code.pooled_transactions, payload),
+            else => return false,
+        }
+        return true;
+    }
+
+    /// Request id for the next request.
+    pub fn nextId(self: *Peer) u64 {
+        const id = self.next_id;
+        self.next_id +%= 1;
+        return id;
+    }
+
     fn answerEmpty(self: *Peer, code: u64, req: []const u8) !void {
         const rid = eth.requestId(req) catch return;
         const e = try eth.encodeResponse(self.gpa, rid, &.{});

@@ -13,6 +13,7 @@ pub const chain = struct {
     pub const block = @import("chain/block.zig");
     pub const payload = @import("chain/payload.zig");
     pub const spec = @import("chain/spec.zig");
+    pub const genesis = @import("chain/genesis.zig");
     pub const tree = @import("chain/tree.zig");
     pub const pool = @import("chain/pool.zig");
     pub const builder = @import("chain/builder.zig");
@@ -27,8 +28,13 @@ pub const db = struct {
     pub const lmdb = @import("db/lmdb.zig");
     pub const builder = @import("db/builder.zig");
     pub const statedb = @import("db/statedb.zig");
+    pub const chaindb = @import("db/chaindb.zig");
 };
 pub const p2p = @import("p2p/p2p.zig");
+pub const sync = struct {
+    pub const store = @import("sync/store.zig");
+    pub const download = @import("sync/download.zig");
+};
 pub const rpc = struct {
     pub const jwt = @import("rpc/jwt.zig");
     pub const jsonrpc = @import("rpc/jsonrpc.zig");
@@ -52,5 +58,6 @@ test {
     std.testing.refAllDecls(chain);
     std.testing.refAllDecls(db);
     std.testing.refAllDecls(p2p);
+    std.testing.refAllDecls(sync);
     std.testing.refAllDecls(rpc);
 }

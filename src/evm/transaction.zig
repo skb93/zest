@@ -62,6 +62,8 @@ pub const Invalid = enum {
     setcode_contract_creation,
     setcode_empty_authorizations,
     gas_limit_exceeds_maximum,
+    /// A transaction type the fork does not have (EIP-7702 set-code before Prague).
+    type_not_supported,
 };
 
 pub const Receipt = struct {
@@ -121,7 +123,9 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
         if (hs.len > per_tx) return .{ .invalid = .blob_count_exceeded };
         if (tx.max_fee_per_blob_gas < block.blob_base_fee) return .{ .invalid = .insufficient_max_fee_per_blob_gas };
     }
+    const prague = block.fork.atLeast(.prague);
     if (tx.authorizations) |a| {
+        if (!prague) return .{ .invalid = .type_not_supported };
         if (tx.to == null) return .{ .invalid = .setcode_contract_creation };
         if (a.len == 0) return .{ .invalid = .setcode_empty_authorizations };
     }
@@ -130,7 +134,8 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
     if (sender_nonce == std.math.maxInt(u64)) return .{ .invalid = .nonce_is_max };
     if (tx.nonce != sender_nonce) return .{ .invalid = .nonce_mismatch };
     const sender_code = st.code(tx.sender);
-    if (sender_code.len != 0 and state_mod.delegationTarget(sender_code) == null) return .{ .invalid = .sender_not_eoa };
+    // EIP-3607; since Prague a delegation designator (EIP-7702) is still an EOA.
+    if (sender_code.len != 0 and (!prague or state_mod.delegationTarget(sender_code) == null)) return .{ .invalid = .sender_not_eoa };
     if (block.fork.atLeast(.osaka) and tx.gas_limit > max_tx_gas_osaka) return .{ .invalid = .gas_limit_exceeds_maximum };
     if (tx.gas_limit > block.gas_limit) return .{ .invalid = .gas_allowance_exceeded };
 
@@ -141,7 +146,8 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
 
     const ig = intrinsicGas(tx);
     if (tx.gas_limit < ig.gas) return .{ .invalid = .intrinsic_gas_too_low };
-    if (tx.gas_limit < ig.floor) return .{ .invalid = .intrinsic_gas_below_floor };
+    // EIP-7623 calldata floor (Prague).
+    if (prague and tx.gas_limit < ig.floor) return .{ .invalid = .intrinsic_gas_below_floor };
     if (tx.to == null and tx.data.len > interp.max_initcode_size) return .{ .invalid = .initcode_size_exceeded };
 
     const blob_gas: u64 = if (tx.blob_hashes) |hs| blob_gas_per_blob * hs.len else 0;
@@ -181,7 +187,9 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
     var r: interp.Result = undefined;
     if (tx.to) |to| {
         const code = st.code(to);
-        if (state_mod.delegationTarget(code)) |d| _ = try st.warmAddress(d);
+        if (prague) {
+            if (state_mod.delegationTarget(code)) |d| _ = try st.warmAddress(d);
+        }
         const exe = evm.executable(to);
         r = try evm.call(.{
             .kind = .call,
@@ -204,7 +212,7 @@ pub fn applyWithLogs(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *co
     var gas_used = tx.gas_limit - r.gas_left;
     const refund: u64 = @intCast(@min(@max(st.refund, 0), gas_used / 5));
     gas_used -= refund;
-    if (gas_used < ig.floor) gas_used = ig.floor;
+    if (prague and gas_used < ig.floor) gas_used = ig.floor;
 
     try st.addBalance(tx.sender, @as(u256, tx.gas_limit - gas_used) * price);
     try st.addBalance(block.coinbase, @as(u256, gas_used) * (price - block.base_fee));

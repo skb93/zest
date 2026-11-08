@@ -22,6 +22,9 @@ pub const max_initcode_size = 2 * max_code_size;
 const max_mem: u64 = 1 << 32;
 
 pub const Fork = enum(u8) {
+    /// Cancun: Prague's opcode set, without EIP-7702 delegations (and, outside
+    /// the interpreter, without EIP-2537/2935/6110/7002/7251/7623/7685).
+    cancun,
     prague,
     osaka,
 
@@ -147,6 +150,7 @@ pub const Evm = struct {
     /// Like `executableCode`, plus the code's hash (for the analysis cache).
     pub fn executable(evm: *Evm, addr: Address) CodeRef {
         const c = accountCode(evm.state, addr);
+        if (!evm.block.fork.atLeast(.prague)) return c; // EIP-7702 is Prague
         if (state_mod.delegationTarget(c.code)) |d| return accountCode(evm.state, d);
         return c;
     }
@@ -445,7 +449,7 @@ const OpInfo = struct {
 
 fn opTable(fork: Fork) *const [256]OpInfo {
     return switch (fork) {
-        .prague => &op_table_prague,
+        .cancun, .prague => &op_table_prague,
         .osaka => &op_table_osaka,
     };
 }
@@ -1161,7 +1165,8 @@ const Frame = struct {
         }
         const pre = precompiles.index(evm.block.fork, addr);
         var code = accountCode(st, addr);
-        if (state_mod.delegationTarget(code.code)) |d| {
+        const deleg = if (evm.block.fork.atLeast(.prague)) state_mod.delegationTarget(code.code) else null; // EIP-7702
+        if (deleg) |d| {
             cost += try f.accessCost(d);
             code = accountCode(st, d);
         }

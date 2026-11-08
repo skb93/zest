@@ -1,7 +1,7 @@
 //! zest-enginetest: run EEST BlockchainTestEngine fixtures
 //! (`blockchain_tests_engine`): the chain is fed as `engine_newPayloadVN` calls.
 //!
-//!   zest-enginetest [--fork Prague|Osaka] [--verbose] [--verify-root] [--negative]
+//!   zest-enginetest [--fork Cancun|Prague|Osaka] [--verbose] [--verify-root] [--negative]
 //!                   [--db <scratch-dir> [--cold] [--record-min N]] <dir-or-file>...
 //!
 //! For each test: load the pre-state, rebuild the genesis header from its JSON
@@ -25,15 +25,18 @@
 //!
 //! `--db` runs every case against a fresh on-disk state database (LMDB) under
 //! <scratch-dir> (deleted afterwards), as in zest-blocktest: the pre-state is
-//! committed as the store's base (genesis number + hash), every VALID payload
-//! as its own block (`State.finalizeBlockAs`), and a payload on a side chain
-//! reorgs the store through its changesets (`chain.tree`). `--cold` drops the
+//! committed as the store's base with the genesis header (`Tree.commitBase`),
+//! every VALID payload as its own block with its chain data in the same
+//! transaction (`Tree.commitBlock`), the implicit forkchoiceUpdated as its own
+//! fork-choice transaction (`Tree.setHead`: canonical index + pointers), and a
+//! payload on a side chain reorgs the store through its changesets
+//! (`chain.tree`); each case ends with `fixture.checkChainStore`. `--cold` drops the
 //! state cache after every block (all reads hit the database); `--record-min`
 //! sets the branch-record threshold.
 //!
 //! Networks and transitions follow zest-blocktest (`fixture.zig`): forks zest
-//! does not implement (Paris … Cancun, and transitions out of them) are counted
-//! as unsupported, as are payload versions other than V4.
+//! does not implement (Paris … Shanghai, and transitions out of them) are counted
+//! as unsupported, as are payload versions other than V3 and V4.
 
 const std = @import("std");
 const zest = @import("zest");
@@ -162,11 +165,11 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     return stats;
 }
 
-/// Prague and Osaka (and BPO) payloads all use engine_newPayloadV4.
+/// Cancun payloads use engine_newPayloadV3; Prague and Osaka (and BPO) engine_newPayloadV4.
 fn unsupportedVersion(t: json.ObjectMap) ?[]const u8 {
     for (t.get("engineNewPayloads").?.array.items) |p| {
         const v = p.object.get("newPayloadVersion").?.string;
-        if (!std.mem.eql(u8, v, "4")) return v;
+        if (!std.mem.eql(u8, v, "3") and !std.mem.eql(u8, v, "4")) return v;
     }
     return null;
 }
@@ -247,7 +250,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
     if (db_path != null) {
         // The pre-state is the store's base: genesis number and hash, no changeset.
         _ = try st.commitRoot();
-        try st.finalizeBase(genesis.number, genesis.hash);
+        try zest.chain.tree.Tree.commitBase(&st, &genesis);
     }
     if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &genesis.state_root)) return "genesis state root mismatch";
 
@@ -295,11 +298,13 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
                     return try std.fmt.allocPrint(ar, "payload {d}: VALID, expected INVALID ({s})", .{ pi, p.get("validationError").?.string });
                 if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
                     return try std.fmt.allocPrint(ar, "payload {d}: incremental root != from-scratch root", .{pi});
-                try st.finalizeBlockAs(r.block.?.header.number, r.block.?.header.hash);
                 _ = ctx.n_valid.fetchAdd(1, .monotonic);
                 const blk_ = try ar.create(blk.Block);
                 blk_.* = r.block.?;
-                try tree.add(blk_, r.rlp_len);
+                // newPayload: the block (and on disk its chain data) commits
+                // with its state; the head moves in a separate fork-choice
+                // transaction, as with a real consensus layer.
+                try tree.commitBlock(blk_, r.rlp_len, st.last_receipts, .{});
                 try tree.setHead(blk_.header.hash); // the implicit forkchoiceUpdated
             },
             .invalid => {
@@ -322,5 +327,8 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
     defer post.deinit();
     try fx.loadAlloc(gpa, ar, &post, t.get("postState").?.object);
     if (!std.mem.eql(u8, &(try post.stateRoot(gpa)), &head.state_root)) return "fixture postState root != head state root";
+    if (db_path != null) {
+        if (try fx.checkChainStore(ar, &db, &tree, spec.chain_id)) |why| return why;
+    }
     return null;
 }

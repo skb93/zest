@@ -1,4 +1,4 @@
-//! Engine API payload import: `engine_newPayloadV4` (Prague and Osaka).
+//! Engine API payload import: `engine_newPayloadV3` (Cancun) and `engine_newPayloadV4` (Prague and Osaka).
 //!
 //! A consensus client hands the execution layer an ExecutionPayload plus side
 //! parameters (expected blob versioned hashes, parentBeaconBlockRoot,
@@ -268,7 +268,7 @@ pub const Built = struct {
     rlp_len: usize,
 };
 
-/// Build the block a V4 payload describes and check its hash and blob
+/// Build the block a V3/V4 payload describes (V3: Cancun header, no requests hash) and check its hash and blob
 /// versioned hashes. `checkParams` must have passed. Signatures are recovered.
 pub fn toBlock(ar: Allocator, np: *const NewPayload, chain_id: u256) BlockError!Built {
     const p = &np.payload;
@@ -285,11 +285,12 @@ pub fn toBlock(ar: Allocator, np: *const NewPayload, chain_id: u256) BlockError!
         r.* = out.items;
     }
     var req_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    for (np.execution_requests.?) |r| {
+    for (np.execution_requests orelse &.{}) |r| {
         var one: Hash = undefined;
         std.crypto.hash.sha2.Sha256.hash(r, &one, .{});
         req_hasher.update(&one);
     }
+    const v4 = np.version >= 4;
 
     var h: blk.Header = .{
         .parent_hash = p.parent_hash,
@@ -313,8 +314,9 @@ pub fn toBlock(ar: Allocator, np: *const NewPayload, chain_id: u256) BlockError!
         .blob_gas_used = p.blob_gas_used.?,
         .excess_blob_gas = p.excess_blob_gas.?,
         .parent_beacon_block_root = np.parent_beacon_block_root.?,
-        .requests_hash = req_hasher.finalResult(),
+        .requests_hash = if (v4) req_hasher.finalResult() else @splat(0),
         .hash = undefined,
+        .no_requests_hash = !v4,
     };
     const header_rlp = try blk.encodeHeader(ar, &h);
     h.hash = P.keccak(header_rlp);
@@ -380,8 +382,9 @@ pub fn newPayload(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
 /// in `block_ar` (the block keeps slices of its transactions / extra data).
 pub fn newPayloadIn(gpa: Allocator, block_ar: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State, parent: *const blk.Header, np: *const NewPayload, hashes: []const Hash, hashes_base: u64) HardError!Result {
     checkParams(np) catch |e| return .{ .status = .invalid_params, .err = e };
-    // zest implements Prague and Osaka only, and both use engine_newPayloadV4.
-    if (np.version != 4 or !cfg.fork.atLeast(.prague)) return .{ .status = .unsupported_fork, .err = error.UnsupportedFork };
+    // zest implements Cancun (engine_newPayloadV3), Prague and Osaka (both engine_newPayloadV4).
+    const want: u8 = if (cfg.fork.atLeast(.prague)) 4 else 3;
+    if (np.version != want) return .{ .status = .unsupported_fork, .err = error.UnsupportedFork };
 
     const built = toBlock(block_ar, np, cfg.chain_id) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -465,6 +468,26 @@ test "payload → block: hash and blob versioned hashes" {
     np.payload.gas_used -= 1;
     np.parent_beacon_block_root.?[31] = 1;
     try testing.expectError(error.InvalidBlockHash, toBlock(ar, &np, 1));
+}
+
+test "V3 payload (Cancun): 20-field header, no requests hash" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var np = try sample(ar);
+    np.version = 3;
+    np.execution_requests = null;
+    try checkParams(&np);
+    // The sample's blockHash commits to a Prague header: the V3 header differs (no requests_hash).
+    try testing.expectError(error.InvalidBlockHash, toBlock(ar, &np, 1));
+    const v4 = try sample(ar);
+    const b4 = try toBlock(ar, &v4, 1);
+    var h3 = b4.block.header;
+    h3.no_requests_hash = true;
+    np.payload.block_hash = P.keccak(try blk.encodeHeader(ar, &h3));
+    const b3 = try toBlock(ar, &np, 1);
+    try testing.expect(b3.block.header.no_requests_hash);
+    try testing.expectEqual(b4.rlp_len - 33, b3.rlp_len);
 }
 
 test "executionRequests structure" {
