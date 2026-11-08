@@ -195,8 +195,12 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    confirmed. **Live Hoodi (11-08): from agent 30's snapped state at pivot 3,974,049, hand-off in 15.7 s, blocks
    3,974,050..3,975,793 executed with every state root exact (caught up 1,606 blocks in 108 s), then the head followed
    for 30 min: 138 blocks, lag commit − block timestamp mean 2.6 s, p99 7.0 s, max 10.9 s, never a slot behind** —
-   until a real 1-block reorg on Hoodi orphaned our head block, which the follower could not undo (HANDOFF 7e).
-   Next: reorgs while following (fork choice = a consensus client), header skeleton, tx gossip, an inbound listener.
+   until a real 1-block reorg on Hoodi orphaned our head block. Reorgs below the executed head are now followed
+   (fork point from a reverse header request once two peers disagree with our chain, changeset unwind,
+   `Pipeline.rewind`): the second run resumed on that orphan, found the fork point, undid it and was back at the
+   head in ~20 s (HANDOFF 7e).
+   Next: fork choice from a consensus client (engine API) instead of "what two peers serve", header skeleton, tx
+   gossip, an inbound listener.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first. Until zest's own CL exists, the
    Engine API server (milestone 5) is the EL⇄CL path: an external CL could drive zest on a testnet once state

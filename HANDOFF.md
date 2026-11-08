@@ -957,7 +957,39 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    **Then a real 1-block reorg**: we executed block 3,975,793 `0x1288d5c0…` (slot 15:41:36, confirmed by two peers),
    the next slot's block `0x143a1398…` (15:41:48) replaced it on the same parent `0x96054377…` (Blockscout marks ours
    `type: reorg`); every peer's 3,975,794 then failed to link (3,442 `tip_forks` in 5 min) and the run stopped itself
-   after 300 s without progress — the reorg is not followed (see the follow-up below). Disk: 35 GB (`du`) after the run.
+   after 300 s without progress — that version did not follow reorgs. Disk: 35 GB (`du`) after the run.
+
+   **Follow-up: reorgs below the executed head (same day, agent 36).** `download.zig`: a non-linking segment on the
+   committed chain records its peer (`fork_peers`) and the parent it names; once two distinct peers did so, one of them
+   is asked for `reorg_depth` (64) headers backwards from that parent; the newest whose parent is our committed block
+   at that height (linked headers in memory — follow mode keeps the last 64 committed — or the store's canonical block
+   after a restart) is the fork point F → `Downloader.reorg = F`, nothing is committed until the caller rewinds;
+   `Downloader.rewind(F)` drops everything above F (tasks, segments, bodies, in-flight requests by epoch/tag) and
+   continues at F + 1; no fork point within 64 → `deep_forks`, nothing undone (the tool stops after 300 s without
+   progress). In follow mode the unconfirmed-tail dissent logic drops instead of banning. `pipeline.zig` (+, additive):
+   `Pipeline.rewind(F)` = stop (queue dropped) → `Tree.checkout(F)` (changeset unwind) → `Tree.setHead(F)` (canonical
+   index + tx index rewritten; the replaced blocks stay stored as side blocks, pruned once finalized) → restart, `put`
+   at F + 1; `Stats.rewinds`. `zest-p2p-sync --follow 1` drives both (`reorg …` line, summary: reorgs / deepest /
+   rewinds / deep forks). Test: step 5 of the hand-off test now has the new peers serve a *different* block 320 and its
+   branch to 340 (other prev_randao, other hashes), after a restart at our 320: exactly one reorg, one rewind, head =
+   the new branch's 340 with every check of `expectNode` against the new chain. **Mutations**: M4 `rewind` without the
+   checkout (state stays at the orphan) → `PipelineFailed`; M5 fork point matched against the header itself instead of
+   its parent → never found → `Timeout`.
+   **Live run 2 (resume on the same DB, whose head was the orphaned 3,975,793):** `Tree.open` at 3,975,793 (128 blocks
+   restored, 236 ms), the first probes' 3,975,794 did not link (2 tip forks from 2 peers) → fork point **3,975,792
+   `0x96054377…`** (= the parent Blockscout shows for both blocks) → 1 block undone → the canonical 3,975,793
+   `0x143a1398…` and everything after it executed root-exact, at the head again (lag 3.9 s) ~20 s after start.
+   Run 2 in total (2,700 s live): blocks 3,975,794..3,976,074 executed root-exact (283 incl. the redone ones), caught
+   up after 24.5 s, then **followed for 44.5 min: 200 blocks in 225 slots, lag mean 3.43 s, median 2.72, p90 5.61,
+   p99 17.6, max 22.3 s (36 blocks > 4 s, 7 > 12 s — the slow ones around Geth request timeouts and the reorgs)**, and
+   **a second real 1-block reorg at 3,975,889** (`0x9d7ab8d8…` replaced on parent 3,975,888 `0x0ebd5e05…`): found and
+   undone the same way (reorgs 2, deepest 1, rewinds 2, 4 tip forks in total, 0 deep forks, 0 bad data).
+   `chaindb.verify` at the end: 2,026 canonical blocks, 60,330 txs indexed, 2,028 stored (the 2 orphans kept as side
+   blocks until a finalization prunes them). 590 dials (355 distinct), 17 sessions (Geth 6, Nethermind 7, reth 3).
+   (Blockscout confirmed the first orphan; its free quota ran out before the second could be checked — that one rests on
+   two peers serving the other branch and the root-exact re-execution of it.) Live network time of this agent:
+   2,232 + 2,700 s + the 16 s hand-off ≈ 82 min. DB `/home/eth/zest-vectors/agent36-db`: 35 GB (`du`), head 3,976,074
+   `0xbc352af8…`, resumable with `zest-p2p-sync --db … --follow 1`.
 
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
@@ -1276,8 +1308,9 @@ mismatches all InvalidBlockHash), block 2.40M (2.28M blocks re-encoded identical
 - **Following the head** (11-08): post-merge there is no NewBlock / NewBlockHashes to wait for, and eth/69 peers send
   BlockRangeUpdate only every few dozen blocks, so the announced heads lag the tip: the downloader polls
   (`Config.follow`: GetBlockHeaders from `last + 1` every second, round robin) and, in follow mode, does not filter
-  tip requests by announced heads. A reorg below the executed head shows up as `tip_forks` (no ban) and is not
-  followed (no fork choice without a CL). `zest-p2p-sync --db` on a snapped store needs `--follow 1` or `--last N`
+  tip requests by announced heads. A reorg below the executed head shows up as `tip_forks` (no ban); two
+  distinct peers → fork-point search → `Pipeline.rewind` (changeset unwind) — reorgs do happen on Hoodi
+  (1-block, 11-08: one in 30 min). Without a CL the "head" is what two peers serve, not fork choice. `zest-p2p-sync --db` on a snapped store needs `--follow 1` or `--last N`
   above the pivot. LMDB with WRITEMAP sizes the file to the map (never below the used pages): open a snapped
   store (1 TiB sparse map) with at least its file size or it shrinks to 64 GiB (`zest-p2p-sync` does).
 - **snap/1** (11-08): message ids follow eth's (0x10 + 17 for eth/68, + 18 for eth/69 — BlockRangeUpdate takes one);

@@ -104,7 +104,9 @@ const TChain = struct {
         return s;
     }
 
-    fn init(n: u64) !TChain {
+    /// Blocks 1..n; from `fork_at` on another branch (different prev_randao: other hashes,
+    /// same txs).
+    fn init(n: u64, fork_at: ?u64) !TChain {
         const gpa = testing.allocator;
         var c: TChain = .{ .arena = .init(gpa), .headers = undefined, .rlps = undefined, .r69 = undefined, .r68 = undefined, .states = undefined };
         errdefer c.arena.deinit();
@@ -158,7 +160,8 @@ const TChain = struct {
                 else
                     try pool.signDynamicFee(ar, &sk, 1, i - 1, 1_000_000_000, 50_000_000_000, 200_000, contract, 0, "");
                 var src: Src = .{ .d = try pool.decodeRaw(ar, raw, 1) };
-                const attrs: builder.Attributes = .{ .timestamp = parent.timestamp + 12, .prev_randao = @splat(@truncate(i)), .fee_recipient = @splat(0xfe), .withdrawals = &.{}, .parent_beacon_block_root = @splat(@truncate(i + 7)) };
+                const salt: u8 = if (fork_at != null and i >= fork_at.?) 0x55 else 0;
+                const attrs: builder.Attributes = .{ .timestamp = parent.timestamp + 12, .prev_randao = @splat(@as(u8, @truncate(i)) ^ salt), .fee_recipient = @splat(0xfe), .withdrawals = &.{}, .parent_beacon_block_root = @splat(@truncate(i + 7)) };
                 const lo = hashes.items.len -| 256;
                 const built = try builder.build(gpa, ar, &bc.cfg, &bc.st, &parent, &attrs, .{ .gas_limit_target = 30_000_000, .extra_data = "" }, hashes.items[lo..], lo, &src);
                 try testing.expectEqual(@as(usize, 1), built.block.txs.len);
@@ -256,10 +259,16 @@ fn mgrCfg(pc: *const testpeer.Chain) peers.Config {
     return .{ .net = pc.network(), .sk = @splat(0x6c), .allow_private = true, .dial_interval_ms = 0, .dial_timeout_ms = 2000, .redial_min_ms = 200, .request_timeout_ms = 2000, .ping_interval_ms = 1000, .snap = true };
 }
 
-/// Pipeline + downloader in follow mode (no target) until the executed head reaches `until`
-/// (or, with `stop_at`, stop abruptly there). Returns the head.
+var last_reorgs: u64 = 0;
+
+/// Pipeline + downloader in follow mode (no target) until the executed head is `until`'s
+/// block (or, with `stop_at`, stop abruptly at that height). Reorgs below the executed head
+/// are followed like the tool does (`Pipeline.rewind` + `Downloader.rewind`); their count →
+/// `last_reorgs`. Returns the head.
 fn followTo(n: *TNode, m: *peers.Manager, pc: *const testpeer.Chain, until: u64, stop_at: ?u64) !u64 {
     try n.pl.start();
+    last_reorgs = 0;
+    const want = pc.headers[until].hash;
     const start = n.pl.head().number;
     var dl = download.Downloader.init(testing.allocator, testing.io, m, n.pl.store(), .{ .genesis_hash = pc.genesis(), .last = start, .lookahead = 64, .header_batch = 16, .body_batch = 8, .follow = true, .probe_ms = 50, .probe_limit = 8 });
     defer dl.deinit();
@@ -271,10 +280,15 @@ fn followTo(n: *TNode, m: *peers.Manager, pc: *const testpeer.Chain, until: u64,
             n.pl.stop(); // the executor may commit one more block first
             return n.pl.head().number;
         };
-        if (h >= until) break;
+        if (h >= until and std.mem.eql(u8, &n.pl.head().hash, &want)) break;
         _ = try dl.step(20);
+        if (dl.reorg) |r| {
+            try n.pl.rewind(r.hash);
+            dl.rewind(r);
+            last_reorgs += 1;
+        }
     }
-    if (n.pl.head().number < until) return error.Timeout;
+    if (!std.mem.eql(u8, &n.pl.head().hash, &want)) return error.Timeout;
     if (n.pl.finish() != null) return error.PipelineFailed;
     try testing.expect(dl.stats.probes > 0 and dl.stats.probe_headers > 0);
     return n.pl.head().number;
@@ -311,11 +325,14 @@ fn expectNode(n: *TNode, c: *const TChain, num: u64) !void {
 fn runCase(unsafe: handoff.Unsafe, skip_heal: bool) !void {
     const gpa = testing.allocator;
     const io = testing.io;
-    var c = try TChain.init(tip_b);
+    var c = try TChain.init(tip_b, null);
     defer c.deinit();
     var pa = try c.peerChain(tip_a);
     defer pa.deinit();
-    var pb = try c.peerChain(tip_b);
+    // The network after a reorg: block tip_a replaced, the new branch continues to tip_b.
+    var cb = try TChain.init(tip_b, tip_a);
+    defer cb.deinit();
+    var pb = try cb.peerChain(tip_b);
     defer pb.deinit();
     var srv: snap.TServer = .{ .states = &c.states, .switch_after = 20 };
     var servers: [3]*testpeer.Server = undefined;
@@ -402,8 +419,9 @@ fn runCase(unsafe: handoff.Unsafe, skip_heal: bool) !void {
     try testing.expectEqual(h1, n.tree.header(n.tree.head).?.number);
     try testing.expectEqual(tip_a, try followTo(&n, m, &pa, tip_a, null));
     try expectNode(&n, &c, tip_a);
-    // 5. The network moves on: new peers have tip_b, the old ones leave; following picks the
-    //    new blocks up from the head probes alone (no target given).
+    // 5. The network reorganizes: new peers serve another block tip_a and its branch up to
+    //    tip_b, the old ones leave; following finds the fork point (tip_a − 1), rewinds the
+    //    executed block tip_a and follows the new branch from the head probes alone.
     n.close();
     try n.openDb();
     try n.openTree();
@@ -414,7 +432,9 @@ fn runCase(unsafe: handoff.Unsafe, skip_heal: bool) !void {
     a_stopped = true;
     for (servers_b) |s| _ = m.addCandidate(s.node(), 1);
     try testing.expectEqual(tip_b, try followTo(&n, m, &pb, tip_b, null));
-    try expectNode(&n, &c, tip_b);
+    try testing.expectEqual(@as(u64, 1), last_reorgs);
+    try testing.expectEqual(@as(u64, 1), n.pl.stats.rewinds);
+    try expectNode(&n, &cb, tip_b);
 }
 
 test "handoff: snap at a moving pivot → hand-off (256 ancestors, pivot body + receipts) → pipeline → follow the head; restarts" {

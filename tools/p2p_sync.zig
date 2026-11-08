@@ -935,11 +935,22 @@ fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *co
             dl_err = e;
             break;
         };
+        if (dl.reorg) |r| {
+            const was = pl.head();
+            try out.print("reorg     peers' chain leaves ours at block {d} 0x{x}: undoing {d} executed block(s) (head was {d} 0x{x})\n", .{ r.number, &r.hash, was.number -| r.number, was.number, &was.hash });
+            try out.flush();
+            pl.rewind(r.hash) catch |e| {
+                try out.print("          rewind failed: {s}\n", .{@errorName(e)});
+                dl_err = e;
+                break;
+            };
+            dl.rewind(r);
+        }
         if (nowMs(io) >= next_report) {
             try plProgress(out, io, t0, pl, start, m, &dl);
             if (o.follow) {
                 const hd = pl.head();
-                try out.print("            follow: target {d}, probes {d} (+{d} headers), tip forks {d}; head {d} lag {d:.1} s\n", .{ dl.cfg.last, dl.stats.probes, dl.stats.probe_headers, dl.stats.tip_forks, hd.number, @as(f64, @floatFromInt(realMs(io) - @as(i64, @intCast(hd.time)) * 1000)) / 1000.0 });
+                try out.print("            follow: target {d}, probes {d} (+{d} headers), tip forks {d}, reorgs {d}; head {d} lag {d:.1} s\n", .{ dl.cfg.last, dl.stats.probes, dl.stats.probe_headers, dl.stats.tip_forks, dl.stats.reorgs, hd.number, @as(f64, @floatFromInt(realMs(io) - @as(i64, @intCast(hd.time)) * 1000)) / 1000.0 });
                 try out.flush();
             }
             next_report += 10_000;
@@ -979,7 +990,7 @@ fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *co
     if (dl_err) |e| try out.print("          downloader error: {s}\n", .{@errorName(e)});
     try plSummary(out, pl, start, wall);
     if (o.follow) {
-        try out.print("follow    probes {d} (+{d} headers), tip forks {d}, final target {d}\n", .{ dl.stats.probes, dl.stats.probe_headers, dl.stats.tip_forks, dl.cfg.last });
+        try out.print("follow    probes {d} (+{d} headers), tip forks {d}, reorgs {d} (deepest {d} blocks, pipeline rewinds {d}), forks beyond {d} blocks {d}, final target {d}\n", .{ dl.stats.probes, dl.stats.probe_headers, dl.stats.tip_forks, dl.stats.reorgs, dl.stats.reorg_depth_max, pl.stats.rewinds, dl.cfg.reorg_depth, dl.stats.deep_forks, dl.cfg.last });
         try lag.summary(out, t0_real, o.lag_csv);
     }
     try netSummary(out, m, &dl, &d);

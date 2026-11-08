@@ -51,8 +51,9 @@ mainnet last, and mainnet only as a non-validating follower.
       below it (hash-linked, canonical index only: BLOCKHASH); root check against the stored state; one txn; history
       range = pivot..head; the head is polled (no block gossip post-merge). Live Hoodi: hand-off at pivot 3,974,049 in
       15.7 s, 1,744 blocks executed root-exact, caught up in 108 s, head followed 30 min (138 blocks, lag mean 2.6 s,
-      p99 7.0 s) until a real 1-block Hoodi reorg orphaned our head.
-      Open: reorgs below the executed head while following (needs fork choice = a consensus client / engine API)
+      p99 7.0 s) until a real 1-block Hoodi reorg orphaned our head; reorgs ≤ 64 deep are now followed (fork-point
+      search + `Pipeline.rewind`; run 2 recovered from that very orphan in ~20 s).
+      Open: fork choice from a consensus client (the follower's head = what two peers serve), reorgs > 64 blocks
 - [~] Serving peers: ✅ GetBlockHeaders/Bodies/Receipts from the chain DB (eth/69 receipts, 1024 items / 2 MiB), Status = our head, eth/69 BlockRangeUpdate (agent 26, `p2p/serve.zig`); open: tx gossip (eth/68 announcements), inbound listener
 
 ## P4 — Engine API

@@ -33,9 +33,16 @@
 //! best announced head (eth/69 Status / BlockRangeUpdate) to catch up faster. Announced
 //! heads lag the tip, so in follow mode requests are not filtered by them (an empty answer
 //! near the tip requeues without a score penalty). A segment that does not link onto the
-//! confirmed chain counts as a tip fork (`Stats.tip_forks`) and is refetched from another
-//! peer: a reorg below the executed head cannot be followed without fork choice (a consensus
-//! client); the caller sees no progress and `tip_forks` rising.
+//! committed chain counts as a tip fork (`Stats.tip_forks`), no ban. Once two distinct peers
+//! did that, one of them is asked for `reorg_depth` headers backwards from the parent its
+//! chain names; the newest one whose parent is our committed block at that height gives the
+//! fork point F: `reorg` = F, nothing is committed until the caller has moved its store back
+//! to F (`Pipeline.rewind`) and called `rewind(F)`, which drops everything above F; the new
+//! branch is then downloaded and two-peer confirmed like any other. Without a consensus client
+//! "the network's head" = what the peers serve (their fork choice), the longest-linked chain
+//! two of them agree on. No fork point within `reorg_depth` (64; follow mode keeps that many
+//! committed headers) → `deep_forks`, nothing undone. In follow mode the unconfirmed-tail
+//! dissent logic drops instead of banning (a dissenter may be on the other side of a fork).
 
 const std = @import("std");
 const p2p = @import("../p2p/p2p.zig");
@@ -71,6 +78,9 @@ pub const Config = struct {
     probe_limit: u64 = 64,
     /// Follow mode: pause after an empty tip confirmation before asking again.
     confirm_retry_ms: i64 = 200,
+    /// Follow mode: deepest reorg below the committed head that is followed (committed
+    /// headers kept for the fork-point search; one reverse request of this many headers).
+    reorg_depth: u64 = 64,
 };
 
 pub const Stats = struct {
@@ -97,6 +107,11 @@ pub const Stats = struct {
     probes: u64 = 0,
     probe_headers: u64 = 0,
     tip_forks: u64 = 0,
+    /// Follow mode: reorgs below the committed head found (fork point located) and the
+    /// deepest (blocks undone); fork searches that found no fork point within `reorg_depth`.
+    reorgs: u64 = 0,
+    reorg_depth_max: u64 = 0,
+    deep_forks: u64 = 0,
     last_bad: ?anyerror = null,
 };
 
@@ -106,7 +121,7 @@ const Seg = struct { start: u64, hs: []eth.Header, peer: Id };
 const LinkedSeg = struct { start: u64, len: u64, peer: Id };
 
 const Inflight = struct {
-    kind: union(enum) { headers: HTask, bodies: BTask, confirm: struct { num: u64, hash: [32]u8 }, probe: u64 },
+    kind: union(enum) { headers: HTask, bodies: BTask, confirm: struct { num: u64, hash: [32]u8 }, probe: u64, fork: [32]u8 },
     /// `Downloader.epoch` when sent: body answers from before a rollback are discarded.
     epoch: u32,
     slot: u32,
@@ -154,6 +169,14 @@ pub const Downloader = struct {
     next_probe_ms: i64 = 0,
     probe_rr: usize = 0,
     confirm_wait_until: i64 = 0,
+    /// Distinct peers whose segment did not link onto the committed chain, and the parent
+    /// the last one named (the start of the fork-point search).
+    fork_peers: std.ArrayList(Id) = .empty,
+    fork_parent: [32]u8 = @splat(0),
+    fork_inflight: bool = false,
+    /// A fork point below the committed head was found: the caller rewinds its store to it,
+    /// then calls `rewind` (nothing is committed meanwhile).
+    reorg: ?store_mod.Head = null,
     epoch: u32 = 0,
     stats: Stats = .{},
     done_buf: std.ArrayList(peers.Completion) = .empty,
@@ -188,6 +211,7 @@ pub const Downloader = struct {
         while (si.next()) |s| self.freeSeg(s.*);
         self.segs.deinit(self.gpa);
         self.dissent.deinit(self.gpa);
+        self.fork_peers.deinit(self.gpa);
         var bi = self.bodies.valueIterator();
         while (bi.next()) |b| self.freeBody(b.*);
         self.bodies.deinit(self.gpa);
@@ -238,6 +262,7 @@ pub const Downloader = struct {
         }
         self.done_buf.clearRetainingCapacity();
         try self.link();
+        try self.resolveFork();
         try self.makeBodyTasks();
         try self.commit();
         try self.sweep();
@@ -432,6 +457,7 @@ pub const Downloader = struct {
             .bodies => |t| try self.insertBTask(.{ .nums = t.nums, .avoid = if (avoid) inf.peer else null, .avoid_until = until }),
             .confirm => self.confirm_inflight = false,
             .probe => self.probe_inflight = false,
+            .fork => self.fork_inflight = false,
         }
     }
 
@@ -459,6 +485,7 @@ pub const Downloader = struct {
                     .bodies => |t| try self.onBodies(inf, t, r.payload, r.latency_ms),
                     .confirm => |x| try self.onConfirm(inf, x.num, x.hash, r.payload, r.latency_ms),
                     .probe => |o| try self.onProbe(inf, o, r.payload, r.latency_ms),
+                    .fork => |p| try self.onFork(inf, p, r.payload, r.latency_ms),
                 }
             },
         }
@@ -599,13 +626,18 @@ pub const Downloader = struct {
             if (!ok) {
                 self.stats.link_fail += 1;
                 const len = seg.hs.len;
+                const named_parent = seg.hs[0].parent_hash;
                 self.freeSeg(seg);
                 try self.insertHTask(.{ .start = at, .count = len, .avoid = seg.peer, .avoid_until = self.nowMs() + self.cfg.avoid_ms });
                 if (self.tailPeer() == null and self.cfg.follow) {
                     // Following: the chain below is confirmed and maybe already executed, so
                     // either this peer is wrong or the network reorganized below our head
-                    // (not handled: no fork choice without a consensus client). Not a ban.
+                    // (`resolveFork` looks for the fork point once two peers say so). Not a ban.
                     self.stats.tip_forks += 1;
+                    self.fork_parent = named_parent;
+                    var seen = false;
+                    for (self.fork_peers.items) |k| seen = seen or std.mem.eql(u8, &k, &seg.peer);
+                    if (!seen) try self.fork_peers.append(self.gpa, seg.peer);
                 } else if (self.tailPeer() == null) {
                     // Everything below is confirmed by two peers: this segment is wrong.
                     self.stats.bad_headers += 1;
@@ -648,7 +680,8 @@ pub const Downloader = struct {
     /// The former tail is now agreed by two peers: whoever disagreed with it (other than the
     /// confirming peer) served a different chain.
     fn tailConfirmed(self: *Downloader, by: Id) !void {
-        for (self.dissent.items) |d| if (!std.mem.eql(u8, &d, &by)) {
+        // Following, a dissenter may just be on the other side of a tip fork: no ban.
+        if (!self.cfg.follow) for (self.dissent.items) |d| if (!std.mem.eql(u8, &d, &by)) {
             self.stats.bad_headers += 1;
             try self.banKey(d);
         };
@@ -684,7 +717,7 @@ pub const Downloader = struct {
             self.linked.shrinkRetainingCapacity(n);
         }
         self.last_hash = if (self.linked.items.len > 0) self.linked.items[self.linked.items.len - 1].hash else (self.store.head() orelse store_mod.Head{ .number = 0, .hash = @splat(0) }).hash;
-        try self.banKey(tail_peer);
+        if (self.cfg.follow) try self.dropPeerSegs(tail_peer) else try self.banKey(tail_peer);
     }
 
     /// Ban a peer by key (if still connected) and drop its unlinked segments.
@@ -713,7 +746,7 @@ pub const Downloader = struct {
     fn commit(self: *Downloader) !void {
         var block: std.ArrayList(u8) = .empty;
         defer block.deinit(self.gpa);
-        while (self.committed < self.confirmed_end and self.committed <= self.cfg.last and self.store.room() > 0) {
+        while (self.reorg == null and self.committed < self.confirmed_end and self.committed <= self.cfg.last and self.store.room() > 0) {
             const n = self.committed;
             const body = self.bodies.get(n) orelse break;
             const h = self.header(n);
@@ -728,15 +761,116 @@ pub const Downloader = struct {
             self.freeBody(body);
             self.committed += 1;
         }
-        // Drop committed headers from memory now and then.
-        const drop = self.committed - self.base;
+        // Drop committed headers from memory now and then (follow mode keeps the last
+        // `reorg_depth` for the fork-point search).
+        const drop = (self.committed - self.base) -| (if (self.cfg.follow) self.cfg.reorg_depth else 0);
         if (drop >= 4096) {
             for (self.linked.items[0..drop]) |h| self.gpa.free(h.raw);
             const rest = self.linked.items.len - drop;
             std.mem.copyForwards(eth.Header, self.linked.items[0..rest], self.linked.items[drop..]);
             self.linked.shrinkRetainingCapacity(rest);
-            self.base = self.committed;
+            self.base += drop;
         }
+    }
+
+    /// Follow mode: two distinct peers offered a chain that does not link onto our
+    /// committed one. Ask one of them for the headers below the parent its chain names
+    /// (reverse, `reorg_depth`) to find where it leaves ours.
+    fn resolveFork(self: *Downloader) !void {
+        if (!self.cfg.follow or self.reorg != null or self.fork_inflight or self.fork_peers.items.len < 2) return;
+        var buf: [64]peers.PeerInfo = undefined;
+        for (self.mgr.idlePeers(&buf)) |p| {
+            var is_fork_peer = false;
+            for (self.fork_peers.items) |k| is_fork_peer = is_fork_peer or std.mem.eql(u8, &k, &p.key);
+            if (!is_fork_peer) continue;
+            const tag = self.next_tag;
+            self.next_tag += 1;
+            if (!self.mgr.submit(p.slot, p.gen, tag, .{ .headers = .{ .origin = .{ .hash = self.fork_parent }, .limit = self.cfg.reorg_depth, .reverse = true } })) continue;
+            try self.inflight.put(self.gpa, tag, .{ .kind = .{ .fork = self.fork_parent }, .slot = p.slot, .gen = p.gen, .peer = p.key, .started = self.nowMs(), .epoch = self.epoch });
+            self.fork_inflight = true;
+            self.stats.header_reqs += 1;
+            return;
+        }
+    }
+
+    /// Hash of our committed block `n`: from the linked headers, or (after a restart they
+    /// start at the store head) from the store; null if unknown.
+    fn committedHash(self: *Downloader, n: u64) ?[32]u8 {
+        if (n >= self.committed) return null;
+        if (n >= self.base and n < self.linkedEnd()) return self.header(n).hash;
+        const b = (self.store.get(self.gpa, n) catch return null) orelse return null;
+        defer self.gpa.free(b);
+        return store_mod.blockHash(b) catch null;
+    }
+
+    fn onFork(self: *Downloader, inf: Inflight, parent: [32]u8, payload: []const u8, latency: i64) !void {
+        self.fork_inflight = false;
+        const hs = self.parseHeaders(payload, .{ .origin = .{ .hash = parent }, .limit = self.cfg.reorg_depth, .reverse = true }) catch |e| {
+            self.stats.bad_headers += 1;
+            return self.bad(inf, e);
+        };
+        defer self.freeSeg(.{ .start = 0, .hs = hs, .peer = inf.peer });
+        if (hs.len == 0) return; // asked again on the next tip fork
+        self.mgr.report(inf.slot, inf.gen, .good, latency);
+        // Newest first: the first header whose parent is our committed block at that height.
+        for (hs) |h| {
+            if (h.number == 0) break;
+            const ours = self.committedHash(h.number - 1) orelse continue;
+            if (!std.mem.eql(u8, &ours, &h.parent_hash)) continue;
+            const f = h.number - 1;
+            if (f + 1 >= self.committed) { // links onto our head after all: nothing to undo
+                self.fork_peers.clearRetainingCapacity();
+                return;
+            }
+            self.reorg = .{ .number = f, .hash = ours };
+            self.stats.reorgs += 1;
+            self.stats.reorg_depth_max = @max(self.stats.reorg_depth_max, self.committed - 1 - f);
+            return;
+        }
+        self.stats.deep_forks += 1;
+        self.fork_peers.clearRetainingCapacity();
+    }
+
+    /// Follow mode, after a `reorg`: the caller has moved its store back to `to` (the fork
+    /// point); drop everything above it and continue from `to + 1`.
+    pub fn rewind(self: *Downloader, to: store_mod.Head) void {
+        const next = to.number + 1;
+        if (next >= self.base) {
+            const keep: usize = @intCast(@min(next - self.base, self.linked.items.len));
+            for (self.linked.items[keep..]) |h| self.gpa.free(h.raw);
+            self.linked.shrinkRetainingCapacity(keep);
+        } else {
+            for (self.linked.items) |h| self.gpa.free(h.raw);
+            self.linked.clearRetainingCapacity();
+            self.base = next;
+        }
+        self.linked_segs.clearRetainingCapacity();
+        var si = self.segs.valueIterator();
+        while (si.next()) |s| self.freeSeg(s.*);
+        self.segs.clearRetainingCapacity();
+        self.htasks.clearRetainingCapacity();
+        for (self.btasks.items) |t| self.gpa.free(t.nums);
+        self.btasks.clearRetainingCapacity();
+        var bi = self.bodies.valueIterator();
+        while (bi.next()) |b| self.freeBody(b.*);
+        self.bodies.clearRetainingCapacity();
+        // Answers to requests in flight are ignored (unknown tags).
+        var ii = self.inflight.valueIterator();
+        while (ii.next()) |f| if (f.kind == .bodies) self.gpa.free(f.kind.bodies.nums);
+        self.inflight.clearRetainingCapacity();
+        self.confirm_inflight = false;
+        self.probe_inflight = false;
+        self.fork_inflight = false;
+        self.next_probe_ms = 0;
+        self.dissent.clearRetainingCapacity();
+        self.fork_peers.clearRetainingCapacity();
+        self.epoch +%= 1;
+        self.committed = next;
+        self.confirmed_end = next;
+        self.next_task = next;
+        self.body_next = next;
+        self.last_hash = to.hash;
+        self.reorg = null;
     }
 
     fn sweep(self: *Downloader) !void {
