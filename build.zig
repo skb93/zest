@@ -14,16 +14,6 @@ pub fn build(b: *std.Build) void {
     const zest = zestModule(b, target, optimize, setup);
     b.modules.put(b.graph.arena, "zest", zest) catch @panic("OOM");
 
-    const exe = b.addExecutable(.{
-        .name = "zest",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "zest", .module = zest }},
-        }),
-    });
-    b.installArtifact(exe);
 
     const statetest = b.addExecutable(.{
         .name = "zest-statetest",
@@ -193,6 +183,34 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(engine_server);
+
+    // The node binary (src/node) and its restart / kill test driver.
+    const exe = b.addExecutable(.{
+        .name = "zest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/zest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zest", .module = zest },
+                .{ .name = "build_options", .module = engine_opts.createModule() },
+            },
+        }),
+    });
+    b.installArtifact(exe);
+    const nodetest = b.addExecutable(.{
+        .name = "zest-nodetest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/nodetest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(nodetest);
+    const node_step = b.step("node", "Build only zig-out/bin/zest and zest-nodetest");
+    node_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    node_step.dependOn(&b.addInstallArtifact(nodetest, .{}).step);
 
     const rpcreplay = b.addExecutable(.{
         .name = "zest-rpcreplay",

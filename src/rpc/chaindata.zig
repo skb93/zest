@@ -159,6 +159,8 @@ pub const Mem = struct {
 /// what the importer committed. Only canonical txs are indexed there.
 pub const ChainDb = struct {
     db: *chaindb.Db,
+    /// A read hit expired history (the caller maps it to error 4444 and clears it).
+    expired_hit: bool = false,
 
     pub fn chainData(c: *ChainDb) ChainData {
         return .{ .ptr = c, .vtable = &vtable };
@@ -173,6 +175,10 @@ pub const ChainDb = struct {
         const r = chaindb.Reader.of(c.db) catch return error.StateStore;
         return r.receipts(ar, &bh) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
+            error.HistoryExpired => {
+                c.expired_hit = true;
+                return null;
+            },
             else => error.StateStore,
         };
     }

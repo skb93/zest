@@ -17,6 +17,7 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
 | `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`), snap/1 codecs (`snap.zig`) (see known gaps 7, 7b, 7c, 7e). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`); user JSON-RPC: `eth.zig` (eth_/net_/web3_ methods, item 5d), `call.zig` (eth_call execution), `chaindata.zig` (receipts + tx-lookup interface: `Mem`, `ChainDb`) |
+| `src/node/` | the `zest` node (item 5e): `node.zig` (datadir, servers, p2p, lifecycle, `/metrics` content), `sync.zig` (CL-driven sync driver), `log.zig`, `metrics.zig`, `discovery.zig`, `synctest.zig`; `tools/zest.zig` = the CLI, `tools/nodetest.zig` = `zest-nodetest` |
 | `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider), `rangeproof.zig` (snap range proofs), `snap.zig` (snap/1 state sync driver) — known gaps 7c, 7d, 7e |
 | `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-kzgtest` (c-kzg / consensus-spec KZG vectors), `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-rpctest` (user JSON-RPC over HTTP, item 5d), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`, `zest-snap-sync` (snap/1 state sync, item 7e); `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
@@ -248,7 +249,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      no chain base, so it cannot build the canonical index). Time: the puts ≈ 1.0 ms/block on the critical
      path (inside the block's commit); a chain-only commit with fsync 3.5 ms/block. In a node the fsync is the
      state commit's (one txn), so the extra cost is the puts + ~110 more dirty pages to flush.
-   * **Hooks for the other modules (history expiry / compact receipts; not wired, agent 28 did not touch
+   * **Hooks for the other modules (history expiry / compact receipts; wired in the node by agent 32, item 5e — agent 28 did not touch
      src/rpc, src/p2p, src/sync)**: *node/engine*: pass the policy as `Tree.open(…, .{ .chain = opts })` or set
      `tree.chain_opts` after `Tree.init` (CLI e.g. `--history full|postmerge|keep-last:N`, postmerge =
      `chaindb.Options.since(chaindb.pre_merge.mainnet)`); when idle, `tree.expireHistory(64, 16384)` until
@@ -263,7 +264,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      Receipt of an expired tx is null (index gone) — answer null like geth. *sync*: with a since/keep_last
      policy the pipeline needs bodies/receipts only from `historyTail()` (or the cutoff) up; headers below it
      still have to be downloaded and verified (the canonical chain is kept whole).
-   * **For `zest-engine --db`** (`src/rpc/engine.zig`, not touched here): open `statedb.Db`, `st.attach`,
+   * **For `zest-engine --db`** (done: `engine.Node.openDisk`, the `zest` binary, item 5e): open `statedb.Db`, `st.attach`,
      `enableTracking`; if `db.getHead()` is null → load the genesis alloc, `commitRoot`, `Tree.commitBase(st,
      &genesis)`, `Tree.init`; else `Tree.open(gpa, spec, st, .{})` (do not reload the alloc). newPayload VALID →
      `tree.commitBlock(b, rlp_len, st.last_receipts, .{})` instead of `finalizeBlock` + `add`; forkchoiceUpdated →
@@ -608,6 +609,119 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      `eth_call` failure reasons (the interpreter reports only "failure": the message says "execution halted (out of
      gas or an invalid operation)" where geth names the halt), state-override code is copied into the state arena
      (grows with repeated overrides until the node exits).
+5e. ✅ **One `zest` node binary: persistent Engine API node, CL-driven sync, ops (11-08, agent 32)** — `src/node/`
+   (`node.zig` wiring + lifecycle, `sync.zig` sync driver, `log.zig`, `metrics.zig`, `discovery.zig`, `synctest.zig`),
+   `tools/zest.zig` (CLI, replaces the `src/main.zig` stub), `tools/nodetest.zig` (`zest-nodetest`), disk mode of
+   `src/rpc/engine.zig` `Node`. How to run: README "Running a node".
+   * **`Node.openDisk`** (exactly the 2b list): the caller opens `statedb.Db`, `st.attach`, `enableTracking`; a
+     fresh store gets the base state (`Base.load`: Hoodi's embedded genesis.json, `--genesis`, or an EEST fixture's
+     pre-state) + `commitRoot` + `Tree.commitBase`; then `Tree.open` (head / safe / finalized restored). newPayload
+     VALID → `tree.commitBlock(b, rlp_len, st.last_receipts, .{})` (one txn); forkchoiceUpdated → `checkout(head)`
+     first (`ReorgTooDeep` → **-38006**, nothing changed), then `setForkChoice` (`InvalidForkChoice` → -38002,
+     `StateStore` → internal error); a safe / finalized hash that is canonical but below the tree's root (e.g. the
+     node finalized further during a sync) is mapped to the root — finalization never moves back. A side payload
+     whose fork point is out of reach → **ACCEPTED**. Block arenas of disk-mode imports are freed once the tree drops
+     the block (`freePrunedArenas`). User RPC: `chain = chaindata.ChainDb` (receipts, tx index), blocks / headers /
+     canonical hashes below the tree's root from `chaindb.Reader` (`Node.blockNode` / `headerOf` / `canonicalBelow`,
+     a per-call cache of ≤ 64 decoded blocks; `eth.zig`'s `n.tree.get/header` became those), `earliest` = the chain
+     DB's base, `eth_syncing` / `net_peerCount` from the node (`sync_highest`, `peer_count`).
+   * **Threads and the one lock**: every Engine API / user RPC call and every block the pipeline executes runs under
+     `Node.mutex` (`enter` / `leave`; the pipeline via the new `pipeline.Options.lock` hook, per block). `leave` runs
+     `on_leave` (publishes the head for p2p Status / metrics), then **closes the LMDB write transaction**
+     (`closeTxn`: abort if clean, `rollbackBlock` if a rejected block left writes): `Db` keeps one write txn open
+     lazily and it is bound to the thread that began it, and calls arrive on different connection threads. (The
+     first version closed it before `on_leave`, whose header read re-opened a txn on the RPC thread → the next
+     thread's `mdb_txn_begin` waited forever on LMDB's writer mutex.)
+   * **SYNCING state machine** (`src/node/sync.zig` header has the diagram). `--sync-target cl` (default): the Engine
+     API tells the driver (`Node.sync_hook.target`, called under the lock) about an fcU head it does not have, or the
+     parent (number − 1) of a newPayload whose parent is unknown — that payload is **kept** (`Node.pending`, ≤ 64) and
+     imported by `drainPending` once its parent exists (after every VALID import, at every fcU, by the driver after a
+     job). Driver job: (1) **skeleton** — GetBlockHeaders by hash, reverse, from the target, one request at a time,
+     each answer checked by hash linkage (the CL vouches for the head: no two-peer rule), until a header's parent is
+     in our tree; a target whose chain meets ours below the tree's root → job fails (`TargetForksBelowFinalized`);
+     (2) if `skeleton_max` (65,536) headers are walked without linking: **forward** — the existing downloader (by
+     number, two-peer confirmation) to lowest − 1, whose executed tip must be the lowest walked header's parent
+     (else `PeersChainDiffersFromCl`); (3) **bodies** — the link block becomes the head (checkout + setHead: a reorg
+     if needed), `pipeline.resync()`, GetBlockBodies (128 per request, ≤ 4,096 ahead, verified against the headers,
+     empty bodies not fetched) fed in order to the pipeline (backpressure = `room()`); (4) **executing** — until the
+     pipeline head is the target, then `drainPending` → the kept payloads become VALID, the next fcU is VALID. A newer
+     target during (1) restarts the walk from it; during (2)–(4) it is the next job. `--sync-target latest` (no CL):
+     the downloader with its `last` raised to the highest eth/69 `latest` any session announces (the pre-node
+     behaviour). Pipeline hooks (small, in `sync/pipeline.zig`): `Options.lock`; a block already in the tree
+     (imported meanwhile by the Engine API) is made the head and skipped; with `lock`, a parent ≠ `at` is checked out
+     instead of `NotOnHead`; `resync()` (restart `put` at the tree head when nothing is queued); `queued()`.
+   * **History expiry hooks** (agent 28's chain DB v4): `--history full|postmerge|keep-last:N|since:N` →
+     `Tree.open(.{ .chain = … })`; while idle the main loop runs `tree.expireHistory(64, 16384)` batches until
+     `done()`; p2p Status / BlockRangeUpdate `earliest` = `Reader.historyRange().earliest`; GetReceipts: `ChainView`
+     now returns the eth/68 consensus entry (`Reader.receipts` → `encodeReceipts`, blooms recomputed; v4 stores the
+     eth/69 form, which `serve.receipts69` derives back), an expired block is left out (the answer stops there);
+     user RPC: a `HistoryExpired` read sets `expired_hit` → **4444** "pruned history unavailable" for
+     eth_getBlockBy*, eth_getBlockReceipts, eth_getLogs, tx-by-block-index / count; expired tx lookups → null.
+     Not exercised beyond unit tests (no expiry policy in the node tests yet).
+   * **Ops**: SIGINT / SIGTERM → stop the RPC servers (no new calls; in-flight ones finish, threads joined) → sync
+     driver → discovery + peer manager (Disconnect) → pipeline (the block being executed is committed, the queue
+     dropped) → metrics → `Node.destroy`, `Db.close` (overlap mode: waits for the background fsync, removes the
+     unsynced marker) → "stopped cleanly …" with head / state root; a second signal = immediate exit. On open, `db
+     opened … clean=true|false` (false = the unsynced marker was left: the store was rolled back to its last durable
+     commit). Logs: `TIME LEVEL component message key=value…` on stderr (`log.zig`, `--log.level`). `/metrics`
+     (loopback only): `zest_head_number`, `zest_head_timestamp_seconds`, `zest_safe_number`, `zest_finalized_number`,
+     `zest_tree_blocks`, `zest_engine_pending_payloads`, `zest_txpool_transactions`, `zest_sync_blocks_total`,
+     `_txs_total`, `_gas_total`, `_exec_seconds_total`, `_commit_seconds_total`, `zest_sync_queue_blocks`,
+     `zest_sync_rate_blocks_per_second`, `zest_sync_highest_block`, `zest_sync_state{state}`, `zest_sync_jobs_total`,
+     `_jobs_failed_total`, `zest_p2p_peers`, `_dialing`, `_candidates`, `_dials_total`, `_sessions_total`,
+     `_tcp_in_bytes_total`, `_tcp_out_bytes_total`, `_served_requests_total`, `zest_engine_new_payload_total`,
+     `_forkchoice_updated_total`, `zest_engine_payload_status_total{status}`, `zest_rpc_requests_total{method}`,
+     `zest_rpc_errors_total{method}`, `zest_rpc_duration_seconds_sum/_count{method}` (time incl. waiting for the node
+     lock), `zest_rpc_http_requests_total`, `zest_rpc_unauthorized_total`, `zest_rpc_user_http_requests_total`,
+     `zest_db_size_bytes` (LMDB pages in use), `zest_db_map_size_bytes`, `zest_log_lines_total{level}`,
+     `zest_uptime_seconds`. `--cores` = `sched_setaffinity` before any thread starts.
+   * **Tests**: (a)/(b) `zest-nodetest --zest zig-out/bin/zest --scratch DIR [--cases N] [--kill term|kill]` (header
+     of `tools/nodetest.zig`): the real binary, `--fixture` + `--datadir`, HTTP + JWT on 127.0.0.1:48900–48902,
+     payloads + fcUs, stopped part-way, restarted, finished, every `postState` account checked over `eth_*`, restarted
+     again (byte-identical latest block, same accounts). Results (11-08, ReleaseFast, Osaka develop, first 20 runnable cases with ≥ 2 VALID
+     payloads, one per file): **SIGTERM mid-replay 20 / 20** (40 restarts, 6,334 HTTP requests, 706 accounts + 3,410
+     slots checked after restarts, every reopen `clean=true`); **SIGKILL at a random request 20 / 20** (40 restarts,
+     6,362 requests; 8 reopened one commit behind — the overlapped fsync lost the last commit, never more; 12 killed
+     between a newPayload and its forkchoiceUpdated). No process, datadir or listener left afterwards.
+     (c) unit test "sync: CL targets beyond our chain …" (`src/node/synctest.zig`): two scripted RLPx peers with blocks
+     0..300 of a real chain, the node at genesis on disk: fcU(200) → SYNCING → 150-header walk + forward sync to the
+     walk's bottom + bodies → VALID, `eth_blockNumber` 0xc8; newPayload(301, parent unknown) → SYNCING, kept; fcU(301)
+     → SYNCING; walk 300..201 (linked at 200) → executed → 301 imported from the kept payload → newPayload / fcU VALID,
+     head 301, state root = block 301's, `chaindb.verify`, every canonical hash, a block below the tree's root served
+     by `eth_getBlockByNumber` from the chain DB. Also: `log:` (line format), `metrics:` (GET /metrics, 404,
+     non-loopback refused), `node:` (embedded Hoodi genesis hashes to Hoodi's), `discovery:` (enode parsing).
+   * **Live Hoodi (11-08, no CL, `--sync-target latest`, outbound only, ≤ 8 dials at once, ≤ 10 sessions, ≤ 600
+     dials per run, EIP-1459 list (334 ENRs) + discv4; DB = a sparse copy of `agent26-db` in `zest-vectors/agent32-db`;
+     `taskset -c 18,22`)**: run 1 (720 s) opened at 102,800 (`clean=true`, 0 restored-tree repair) and synced to
+     **111,866** (9,066 blocks, 12.6 blocks/s average; 24–25 blocks/s in the first 3 min, then 6–12 blocks/s with the
+     executor's queue full: execution-bound — the pipeline measured 320 Mgas/s exec over the first 5,414 blocks —
+     and the host's live Lighthouse was using ~90 % of core 22 at the time); SIGTERM → "stopped cleanly" in 1.5 s
+     (RPC servers, driver, p2p Disconnects, pipeline, store) exit 0. Run 2 (300 s) reopened `clean=true` at
+     **111,866** (the same head and state root as the shutdown line) and continued to **114,214** (2,348 blocks,
+     7.8 blocks/s; 169 Mgas/s exec), SIGTERM, exit 0. `eth_syncing` answered `{startingBlock, currentBlock,
+     highestBlock ≈ 3.97 M}`; peers 3–4 Geth/Nethermind; 400 + 236 dials; 0 requests served (we are 3.8 M blocks
+     behind). DB 2.4 → 2.6 GB used.
+   * **Mutations** (Debug, `zest-nodetest`): restart re-initialises from genesis instead of reopening the tree (`fresh`
+     always true) → the restarted node cannot open the datadir, 0 / 2; SIGTERM not handled → "did not exit normally
+     after SIGTERM (signal TERM)", 0 / 2; SIGTERM handled but the store never closed (`exit(0)` before `Db.close`) →
+     "reopen after SIGTERM was not clean (store needed repair)" (the overlap-sync marker was left: rollback on open),
+     0 / 2; unmutated 2 / 2.
+   * **Gates at commit** (taskset -c 18,22, merged with main c923f10): unit tests pass; blocktest `--witness`
+     21,667 / 21,667; blocktest `--db --cold --verify-root --unwind` 21,667; enginetest `--verify-root --negative`
+     21,686; rpcreplay 21,686 + `zest-engine` 20 / 20; rpctest 21,686; zest-import mainnet-50 ok 50; zest-nodetest
+     SIGTERM 20 / 20, SIGKILL 20 / 20; 0 zmm instructions. The user-port HTTP unit test now binds port 0 (a fixed
+     48800+ range collided with other agents' tests).
+   * **Proofs / tracers wiring** (requested 11-08; core on branch `worktree-agent-a2562222f7841abbb`, not on main yet):
+     eth_getProof, debug_traceTransaction / traceBlockBy* / traceCall on the user port behind `--http.api …,debug` —
+     to do once it merges (that branch's HANDOFF 5e lists the calls).
+   * **Blob pool wiring** (requested 11-08; the pool is on branch `worktree-agent-a6b6760366f194f9e`, not on main when
+     this landed): getBlobsV1/V2 from `n.pool.blobs`, getPayload `blobsBundle` from `Built.blobs`, `Pool.onNewHead`
+     after fcU moves the head, `Pool.finalize` on a new finalized block, plus an HTTP end-to-end test (network-form
+     blob tx → fcU attributes → getPayloadV5 bundle → getBlobsV2) — still to do once it merges.
+   * Open: an inbound listener (Sam's call), discv5, eth/68-only peers in `latest` mode (no number in their Status),
+     a reorg of the forward-synced part when the CL's chain differs from the peers' (today: job fails), payload
+     building / blob pool unchanged, `zest-engine`
+     stays the in-memory fixture server (rpcreplay's `--node` gate).
 6. Perf: cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
    Interpreter: the per-op loop is ~30 instructions for ADD (fetch, 8-byte op-table entry, one stack
    compare, gas, jump table); what is left is block-level analysis (static gas / stack bounds per

@@ -10,6 +10,10 @@
 //! forkchoiceUpdated. (A reader/writer scheme is not safe as things stand:
 //! historical reads and `eth_call` move or modify the shared working state.)
 //!
+//! Disk mode: blocks below the tree's root (finalized / head − 128) are read
+//! from the chain DB (`Node.blockNode`, `headerOf`, `canonicalBelow`), receipts
+//! and the tx index too (`chaindata.ChainDb`); `earliest` is the tree's root.
+//!
 //! Block parameters (state methods, `eth_call`, …): `latest`, `pending` (=
 //! latest: no pending block), `safe`, `finalized` (-32000 "safe block not
 //! found" until a forkchoiceUpdated set one), `earliest` (the tree's base, the
@@ -27,7 +31,9 @@
 //! Methods:
 //!  * `eth_chainId`, `net_version` (decimal chain id), `net_listening` (true),
 //!    `net_peerCount` (0x0), `web3_clientVersion`, `web3_sha3`, `eth_accounts`
-//!    ([]), `eth_syncing` (false: the node does not sync, it is fed by the CL),
+//!    ([]), `eth_syncing` (false, or `{startingBlock, currentBlock,
+//!    highestBlock}` while the node's sync driver is behind its target),
+//!    `net_peerCount` = established devp2p sessions,
 //!    `eth_blockNumber` (head).
 //!  * `eth_getBalance`, `eth_getTransactionCount` (`pending`: the head nonce
 //!    plus the sender's contiguous pool txs), `eth_getCode`, `eth_getStorageAt`
@@ -153,10 +159,16 @@ pub fn handler(n: *Node) rpc.Handler {
 
 fn userCall(ctx: *anyopaque, ar: Allocator, method: []const u8, params: []const json.Value) Outcome {
     const n: *Node = @ptrCast(@alignCast(ctx));
-    n.mutex.lockUncancelable(n.io);
-    defer n.mutex.unlock(n.io);
-    const o = dispatch(n, ar, method, params) catch |e| return internal(e);
-    return userFacing(o orelse .fail(rpc.method_not_found));
+    const t0 = nowNs(n.io);
+    n.enter();
+    defer n.leave();
+    const o = dispatch(n, ar, method, params) catch |e| {
+        n.recordCall(method, t0, true);
+        return internal(e);
+    };
+    const out = userFacing(o orelse .fail(rpc.method_not_found));
+    n.recordCall(method, t0, out == .err);
+    return out;
 }
 
 pub fn internal(e: anyerror) Outcome {
@@ -216,16 +228,31 @@ pub const Method = enum {
 /// Null: not a user method. Must be called with `n.mutex` held.
 pub fn dispatch(n: *Node, ar: Allocator, method: []const u8, params: []const json.Value) !?Outcome {
     const m = std.meta.stringToEnum(Method, method) orelse return null;
+    n.expired_hit = false;
+    if (n.disk) n.chain_db.expired_hit = false;
+    const o0 = try dispatchMethod(n, ar, m, params);
+    // Disk mode with history expiry: block bodies / receipts below the tail are gone.
+    if (n.expired_hit or (n.disk and n.chain_db.expired_hit)) switch (m) {
+        .eth_getBlockByNumber, .eth_getBlockByHash, .eth_getBlockReceipts, .eth_getLogs, .eth_getBlockTransactionCountByNumber, .eth_getBlockTransactionCountByHash, .eth_getTransactionByBlockHashAndIndex, .eth_getTransactionByBlockNumberAndIndex => return .{ .err = .{ .code = history_pruned, .message = "pruned history unavailable" } },
+        else => {},
+    };
+    return o0;
+}
+
+/// EIP-4444 "JSON-RPC changes": go-ethereum `history.PrunedHistoryError`, reth `PrunedHistoryUnavailable`.
+pub const history_pruned: i32 = 4444;
+
+fn dispatchMethod(n: *Node, ar: Allocator, m: Method, params: []const json.Value) !Outcome {
     const o: Outcome = switch (m) {
         .eth_chainId => if (params.len != 0) bad() else try quantityResult(ar, n.spec.chain_id),
         .net_version => if (params.len != 0) bad() else .{ .result = try std.fmt.allocPrint(ar, "\"{d}\"", .{n.spec.chain_id}) },
         .net_listening => if (params.len != 0) bad() else .{ .result = "true" },
-        .net_peerCount => if (params.len != 0) bad() else .{ .result = "\"0x0\"" },
+        .net_peerCount => if (params.len != 0) bad() else try quantityResult(ar, n.peer_count.load(.monotonic)),
         .web3_clientVersion => if (params.len != 0) bad() else .{ .result = try std.fmt.allocPrint(ar, "\"{s}/v{s}-{x}/linux-x86_64/zig-0.17.1\"", .{ n.client.name, n.client.version, &n.client.commit }) },
         .web3_sha3 => try web3Sha3(ar, params),
         .eth_accounts => if (params.len != 0) bad() else .{ .result = "[]" },
-        .eth_syncing => if (params.len != 0) bad() else .{ .result = "false" },
-        .eth_blockNumber => if (params.len != 0) bad() else try quantityResult(ar, n.tree.header(n.tree.head).?.number),
+        .eth_syncing => if (params.len != 0) bad() else try syncing(n, ar),
+        .eth_blockNumber => if (params.len != 0) bad() else try quantityResult(ar, n.headerOf(n.tree.head).?.number),
         .eth_getBalance => try stateRead(n, ar, params, .balance),
         .eth_getTransactionCount => try stateRead(n, ar, params, .nonce),
         .eth_getCode => try stateRead(n, ar, params, .code),
@@ -297,6 +324,13 @@ fn eql(a: Hash, b: Hash) bool {
     return std.mem.eql(u8, &a, &b);
 }
 
+fn syncing(n: *Node, ar: Allocator) !Outcome {
+    const head = n.tree.header(n.tree.head).?.number;
+    const highest = n.sync_highest.load(.monotonic);
+    if (highest <= head) return .{ .result = "false" };
+    return .{ .result = try std.fmt.allocPrint(ar, "{{\"startingBlock\":\"0x{x}\",\"currentBlock\":\"0x{x}\",\"highestBlock\":\"0x{x}\"}}", .{ @min(n.sync_start.load(.monotonic), head), head, highest }) };
+}
+
 fn web3Sha3(ar: Allocator, params: []const json.Value) !Outcome {
     if (params.len != 1) return bad();
     const d = pl.data(ar, params[0]) catch |e| switch (e) {
@@ -336,14 +370,14 @@ fn refreshCanon(n: *Node) Allocator.Error!void {
 pub fn canonicalHash(n: *Node, number: u64) Allocator.Error!?Hash {
     try refreshCanon(n);
     const base_num = n.tree.header(n.tree.base).?.number;
-    if (number < base_num) return null;
+    if (number < base_num) return n.canonicalBelow(number); // disk mode: the chain DB
     const idx = number - base_num;
     if (idx >= n.eth_cache.canon.items.len) return null;
     return n.eth_cache.canon.items[@intCast(idx)];
 }
 
 pub fn isCanonical(n: *Node, hash: Hash) Allocator.Error!bool {
-    const h = n.tree.header(hash) orelse return false;
+    const h = n.headerOf(hash) orelse return false;
     const c = try canonicalHash(n, h.number) orelse return false;
     return eql(c, hash);
 }
@@ -400,12 +434,12 @@ const Resolved = union(enum) { hash: Hash, missing: Missing };
 fn resolve(n: *Node, ref: BlockRef) Allocator.Error!Resolved {
     return switch (ref) {
         .latest, .pending => .{ .hash = n.tree.head },
-        .earliest => .{ .hash = n.tree.base },
+        .earliest => .{ .hash = n.earliestHash() },
         .safe => if (eql(n.safe, zero_hash)) .{ .missing = .safe_unset } else .{ .hash = n.safe },
         .finalized => if (eql(n.finalized, zero_hash)) .{ .missing = .finalized_unset } else .{ .hash = n.finalized },
         .number => |x| if (try canonicalHash(n, x)) |h| .{ .hash = h } else .{ .missing = .not_found },
         .hash => |x| blk2: {
-            if (n.tree.get(x.h) == null) break :blk2 .{ .missing = .hash_not_found };
+            if (n.blockNode(x.h) == null) break :blk2 .{ .missing = .hash_not_found };
             if (x.require_canonical and !try isCanonical(n, x.h)) break :blk2 .{ .missing = .not_canonical };
             break :blk2 .{ .hash = x.h };
         },
@@ -539,7 +573,7 @@ fn getBlock(n: *Node, ar: Allocator, params: []const json.Value, key: BlockKey, 
             };
         },
     };
-    const node = n.tree.get(hash orelse return .{ .result = "null" }) orelse return .{ .result = "null" };
+    const node = n.blockNode(hash orelse return .{ .result = "null" }) orelse return .{ .result = "null" };
     return switch (what) {
         .tx_count => quantityResult(ar, if (node.block) |b| b.txs.len else 0),
         .uncle_count => .{ .result = "\"0x0\"" },
@@ -723,7 +757,7 @@ fn firstLogIndex(rs: []const Receipt, i: usize) usize {
 fn canonicalTx(n: *Node, ar: Allocator, hash: Hash) !?struct { node: *const tree_mod.Node, index: usize } {
     for (try n.chain.txLocations(ar, hash)) |loc| {
         if (!try isCanonical(n, loc.block)) continue;
-        return .{ .node = n.tree.get(loc.block).?, .index = loc.index };
+        return .{ .node = n.blockNode(loc.block).?, .index = loc.index };
     }
     return null;
 }
@@ -753,7 +787,7 @@ fn getTransactionByBlockAndIndex(n: *Node, ar: Allocator, params: []const json.V
             };
         },
     };
-    const node = n.tree.get(hash orelse return .{ .result = "null" }) orelse return .{ .result = "null" };
+    const node = n.blockNode(hash orelse return .{ .result = "null" }) orelse return .{ .result = "null" };
     const b = node.block orelse return .{ .result = "null" };
     if (index >= b.txs.len) return .{ .result = "null" };
     const i: usize = @intCast(index);
@@ -776,7 +810,7 @@ fn getBlockReceipts(n: *Node, ar: Allocator, params: []const json.Value) !Outcom
         .hash => |h| h,
         .missing => return .{ .result = "null" },
     };
-    const node = n.tree.get(hash).?;
+    const node = n.blockNode(hash).?;
     const rs = try blockReceipts(n, ar, node) orelse return .{ .result = "null" };
     var out: Writer.Allocating = .init(ar);
     const w = &out.writer;
@@ -885,14 +919,14 @@ fn parseFilter(ar: Allocator, o: json.ObjectMap) !?Filter {
 
 /// Block number of a filter bound (hash strings are not accepted).
 fn filterBound(n: *Node, v: ?json.Value) !union(enum) { number: u64, err: Outcome } {
-    const x = v orelse return .{ .number = n.tree.header(n.tree.head).?.number };
-    if (x == .null) return .{ .number = n.tree.header(n.tree.head).?.number };
+    const x = v orelse return .{ .number = n.headerOf(n.tree.head).?.number };
+    if (x == .null) return .{ .number = n.headerOf(n.tree.head).?.number };
     if (x != .string or x.string.len == 66) return .{ .err = bad() };
     const ref = parseBlockRef(x) orelse return .{ .err = bad() };
     return switch (ref) {
         .number => |num| .{ .number = num },
         else => switch (try resolve(n, ref)) {
-            .hash => |h| .{ .number = n.tree.header(h).?.number },
+            .hash => |h| .{ .number = n.headerOf(h).?.number },
             .missing => |m| .{ .err = switch (m) {
                 .safe_unset => serverError("safe header not found"),
                 .finalized_unset => serverError("finalized header not found"),
@@ -911,10 +945,10 @@ fn getLogs(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
         if (o.get("fromBlock") != null or o.get("toBlock") != null)
             return badMsg("invalid argument 0: cannot specify both BlockHash and FromBlock/ToBlock, choose one or the other");
         const h = hashParam(bh) orelse return bad();
-        if (n.tree.get(h) == null) return serverError("unknown block");
+        if (n.blockNode(h) == null) return serverError("unknown block");
         try hashes.append(ar, h);
     } else {
-        const head = n.tree.header(n.tree.head).?.number;
+        const head = n.headerOf(n.tree.head).?.number;
         const from = switch (try filterBound(n, o.get("fromBlock"))) {
             .number => |x| x,
             .err => |e| return e,
@@ -937,7 +971,7 @@ fn getLogs(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
     var count: usize = 0;
     w.writeByte('[') catch return error.OutOfMemory;
     for (hashes.items) |h| {
-        const node = n.tree.get(h).?;
+        const node = n.blockNode(h).?;
         const b = node.block orelse continue;
         if (!f.mayMatch(&node.header.logs_bloom)) continue;
         const rs = try blockReceipts(n, ar, node) orelse continue;
@@ -973,7 +1007,7 @@ fn suggestTip(n: *Node, ar: Allocator) !u256 {
     var cur = n.tree.head;
     var k: u64 = 0;
     while (k < n.user_opts.gpo_blocks) : (k += 1) {
-        const node = n.tree.get(cur) orelse break;
+        const node = n.blockNode(cur) orelse break;
         const b = node.block orelse break;
         var tips: std.ArrayList(u256) = .empty;
         for (b.txs) |*d| {
@@ -1029,8 +1063,8 @@ fn feeHistory(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
         .hash => |h| h,
         .missing => |m| return missingError(m),
     };
-    const newest = n.tree.header(newest_hash).?;
-    const base_num = n.tree.header(n.tree.base).?.number;
+    const newest = n.headerOf(newest_hash).?;
+    const base_num = n.headerOf(n.tree.base).?.number;
     const cnt = @min(count, n.user_opts.max_fee_history, newest.number - base_num + 1);
     if (cnt == 0) return .{ .result = "{\"oldestBlock\":\"0x0\",\"baseFeePerGas\":[],\"gasUsedRatio\":[],\"baseFeePerBlobGas\":[],\"blobGasUsedRatio\":[]}" };
     const oldest = newest.number - cnt + 1;
@@ -1041,7 +1075,7 @@ fn feeHistory(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
     var i = nodes.len;
     while (i > 0) {
         i -= 1;
-        nodes[i] = n.tree.get(cur).?;
+        nodes[i] = n.blockNode(cur).?;
         cur = nodes[i].header.parent_hash;
     }
     var out: Writer.Allocating = .init(ar);
@@ -1315,7 +1349,7 @@ const CallCtx = struct {
     overrides: []const Override,
 
     fn init(n: *Node, ar: Allocator, hash: Hash, overrides: []const Override) !?CallCtx {
-        const node = n.tree.get(hash).?;
+        const node = n.blockNode(hash).?;
         const cfg = n.spec.configAt(node.header.timestamp) orelse return null;
         var hashes: []const Hash = &.{};
         var base: u64 = node.header.number;
@@ -1637,7 +1671,7 @@ fn sameAccessList(a: []const evm_tx.AccessListEntry, b: []const evm_tx.AccessLis
 
 // ---------------------------------------------------------------------------
 // Tests: a three-block chain built and imported through the Engine API, then
-// every user method against it (in process, and over HTTP on 127.0.0.1:48800+).
+// every user method against it (in process, and over HTTP on an ephemeral 127.0.0.1 port).
 
 const testing = std.testing;
 const builder = @import("../chain/builder.zig");
@@ -1890,7 +1924,7 @@ test "eth: state, blocks, txs, receipts, logs on an engine-built chain" {
     try testing.expectEqual(@as(usize, 0), (try rpcResult(ar, h, "eth_getLogs", "[{\"fromBlock\":\"0x0\",\"address\":" ++ to77 ++ "}]")).array.items.len);
     try testing.expectEqual(@as(usize, 0), (try rpcResult(ar, h, "eth_getLogs", "[{\"fromBlock\":\"0x0\",\"topics\":[null," ++ aa ++ "]}]")).array.items.len);
     try testing.expectEqual(@as(usize, 0), (try rpcResult(ar, h, "eth_getLogs", "[{\"fromBlock\":\"0x3\"}]")).array.items.len);
-    try testing.expectEqual(@as(usize, 1), (try rpcResult(ar, h, "eth_getLogs", try fmtA(ar, "[{{\"blockHash\":\"0x{x}\"}}]", .{&t.n.tree.header(t.n.tree.head).?.parent_hash}))).array.items.len);
+    try testing.expectEqual(@as(usize, 1), (try rpcResult(ar, h, "eth_getLogs", try fmtA(ar, "[{{\"blockHash\":\"0x{x}\"}}]", .{&t.n.headerOf(t.n.tree.head).?.parent_hash}))).array.items.len);
     try expectCode(ar, h, "eth_getLogs", "[{\"fromBlock\":\"0x2\",\"toBlock\":\"0x1\"}]", -32602);
     try expectCode(ar, h, "eth_getLogs", "[{\"fromBlock\":\"0x1\",\"toBlock\":\"0x9\"}]", -32602);
     try expectCode(ar, h, "eth_getLogs", "[{\"fromBlock\":\"0x9\"}]", -32602);
@@ -1908,7 +1942,7 @@ test "eth: state, blocks, txs, receipts, logs on an engine-built chain" {
     // The Engine API port answers the same eth_ methods.
     try expectStr(ar, t.n.handler(), "eth_getBalance", "[" ++ to77 ++ ",\"latest\"]", "0x5");
     // Nothing above changed the state.
-    try testing.expectEqualSlices(u8, &t.n.tree.header(t.n.tree.head).?.state_root, &(try t.n.st.stateRoot(testing.allocator)));
+    try testing.expectEqualSlices(u8, &t.n.headerOf(t.n.tree.head).?.state_root, &(try t.n.st.stateRoot(testing.allocator)));
 }
 
 test "eth: call, estimateGas, createAccessList, fees" {
@@ -1921,7 +1955,7 @@ test "eth: call, estimateGas, createAccessList, fees" {
     const h = handler(t.n);
     const c = try fmtA(ar, "0x{x}", .{&t.contract});
     const s = try fmtA(ar, "0x{x}", .{&t.sender});
-    const head_root = t.n.tree.header(t.n.tree.head).?.state_root;
+    const head_root = t.n.headerOf(t.n.tree.head).?.state_root;
     const to77 = "\"0x7777777777777777777777777777777777777777\"";
 
     // eth_call.
@@ -1981,7 +2015,7 @@ test "eth: call, estimateGas, createAccessList, fees" {
     try testing.expectEqualStrings("execution reverted: assert(false)", al2.object.get("error").?.string);
 
     // Fees.
-    const head = t.n.tree.header(t.n.tree.head).?;
+    const head = t.n.headerOf(t.n.tree.head).?;
     const gp = try rpcResult(ar, h, "eth_gasPrice", "[]");
     try testing.expectEqual(head.base_fee + 2 * gwei, try hexNum(u256, gp)); // the blocks' tips are 2 gwei
     try expectStr(ar, h, "eth_maxPriorityFeePerGas", "[]", try fmtA(ar, "0x{x}", .{2 * gwei}));
@@ -2032,13 +2066,8 @@ test "eth: user port over HTTP (no JWT), batch, server stops" {
     var t: TestChain = undefined;
     try testChain(&t, ar);
     defer t.deinit();
-    var port: u16 = 48800;
-    const srv = while (port < 48810) : (port += 1) {
-        break server.Server.start(testing.allocator, testing.io, .{ .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) }, .secret = null, .max_body = 4096, .limits = user_limits }, handler(t.n)) catch |e| switch (e) {
-            error.AddressInUse => continue,
-            else => return e,
-        };
-    } else return error.AddressInUse;
+    // Port 0: an ephemeral port of our own (a fixed range collided with other agents' HTTP tests).
+    const srv = try server.Server.start(testing.allocator, testing.io, .{ .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) }, .secret = null, .max_body = 4096, .limits = user_limits }, handler(t.n));
     defer srv.stop();
     const cl = try server.Client.connect(testing.allocator, testing.io, .{ .ip4 = std.Io.net.Ip4Address.loopback(srv.port) });
     defer cl.close();

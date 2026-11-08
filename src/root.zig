@@ -50,6 +50,13 @@ pub const rpc = struct {
     pub const call = @import("rpc/call.zig");
     pub const chaindata = @import("rpc/chaindata.zig");
 };
+pub const node = struct {
+    pub const log = @import("node/log.zig");
+    pub const metrics = @import("node/metrics.zig");
+    pub const discovery = @import("node/discovery.zig");
+    pub const sync = @import("node/sync.zig");
+    pub const node = @import("node/node.zig");
+};
 pub const evm = struct {
     pub const state = @import("evm/state.zig");
     pub const State = state.State;
@@ -69,4 +76,5 @@ test {
     std.testing.refAllDecls(p2p);
     std.testing.refAllDecls(sync);
     std.testing.refAllDecls(rpc);
+    std.testing.refAllDecls(node);
 }
