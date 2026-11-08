@@ -27,6 +27,13 @@ pub const Fork = enum(u8) {
     cancun,
     prague,
     osaka,
+    /// EXPERIMENT (not a real fork, never scheduled by any chain spec): Osaka plus the
+    /// EVM-visible Glamsterdam (Amsterdam) changes as of 2026-11-08 — EIP-8037 state gas
+    /// (CPSB 1530, reservoir model), EIP-8038 access/write repricing, EIP-2780 intrinsic
+    /// gas, EIP-7976/7981 floor + access-list cost, EIP-7954 code size, EIP-7843 SLOTNUM,
+    /// EIP-8024 DUPN/SWAPN/EXCHANGE, EIP-7708 transfer logs, EIP-8246 no self-burn.
+    /// Only `zest-import --sim-glamsterdam` / `zest-statetest --fork Amsterdam` select it.
+    glamsterdam_sim,
 
     pub fn atLeast(self: Fork, other: Fork) bool {
         return @intFromEnum(self) >= @intFromEnum(other);
@@ -52,6 +59,8 @@ pub const BlockEnv = struct {
     /// Block number of `block_hashes[0]` (0 = from genesis; a witness import
     /// passes only the last ≤ 256 hashes).
     block_hashes_base: u64 = 0,
+    /// EIP-7843 SLOTNUM (glamsterdam_sim only).
+    slot_number: u64 = 0,
 };
 
 pub const TxEnv = struct {
@@ -65,6 +74,9 @@ pub const Status = enum { success, revert, failure };
 pub const Result = struct {
     status: Status,
     gas_left: u64,
+    /// glamsterdam_sim: the frame's outstanding `state_gas_from_gas_left` on success
+    /// (EIP-8037), merged into the caller. Always 0 for real forks.
+    state_gas: u64 = 0,
     /// Valid until the next call at the same depth.
     output: []const u8 = "",
     created: Address = P.zero_address,
@@ -88,6 +100,63 @@ pub const Message = struct {
     gas: u64,
     depth: u16,
     is_static: bool,
+    /// Address whose code runs (differs from target for DELEGATECALL/CALLCODE and 7702
+    /// delegations); only used by the call-frame trace.
+    code_addr: Address = P.zero_address,
+};
+
+/// glamsterdam_sim parameters (EIP-8037 / EIP-8038 / EIP-2780, ethereum/EIPs master 2026-10-22).
+pub const glam = struct {
+    pub const cpsb: u64 = 1530;
+    pub const storage_set: u64 = 64 * cpsb; // 97,920 state gas
+    pub const new_account: u64 = 120 * cpsb; // 183,600 state gas
+    pub const auth_base: u64 = 23 * cpsb; // 35,190 state gas
+    pub const cold_account: u64 = 3000;
+    pub const account_write: u64 = 9000;
+    pub const storage_write: u64 = 10000;
+    pub const create_access: u64 = 12000;
+    pub const clear_refund: i64 = 11616;
+    pub const max_code_size: usize = 0x10000; // EIP-7954
+    pub const max_initcode_size: usize = 0x20000;
+    pub const mainnet_genesis_time: u64 = 1606824023; // SLOTNUM = (timestamp - genesis) / 12
+    /// EIP-7708 transfer log: SYSTEM_ADDRESS, Transfer(address,address,uint256).
+    pub const log_address: Address = P.hexBytes(20, "fffffffffffffffffffffffffffffffffffffffe");
+    pub const transfer_topic: Hash = .{ 0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa, 0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef };
+};
+
+/// EIP-7708: emit the ETH transfer log (glamsterdam_sim only).
+pub fn transferLog(st: *State, from: Address, to: Address, value: u256) !void {
+    var topics: [3]Hash = .{ glam.transfer_topic, P.zero_hash, P.zero_hash };
+    topics[1][12..32].* = from;
+    topics[2][12..32].* = to;
+    const data = P.u256ToBytes(value);
+    try st.addLog(glam.log_address, &topics, &data);
+}
+
+/// One call frame (pre-order), recorded when `Evm.trace` is set.
+pub const TraceFrame = struct {
+    depth: u16,
+    kind: CallKind,
+    is_create: bool,
+    caller: Address,
+    target: Address,
+    code_addr: Address,
+    selector: [4]u8,
+    value_nonzero: bool,
+    /// Gas the frame started with, the CALL's gas argument (clipped to u64), and the
+    /// 63/64 cap at the call (0 = top level or CREATE).
+    gas: u64,
+    gas_req: u64,
+    avail: u64,
+    status: Status = .failure,
+    gas_left: u64 = 0,
+    /// Exceptional halt reason (empty if none) and its pc / opcode (glamsterdam_sim only).
+    err: []const u8 = "",
+    err_pc: u64 = 0,
+    err_op: u8 = 0,
+    /// First bytes of the revert data (rev_len = its total length).
+    rev: [164]u8 = @splat(0),
+    rev_len: usize = 0,
 };
 
 pub const Internal = error{ OutOfMemory, NotImplemented };
@@ -116,6 +185,19 @@ pub const Evm = struct {
     tx: TxEnv,
     bufs: std.ArrayList(*Bufs) = .empty,
     pre_out: std.ArrayList(u8) = .empty,
+    // ---- glamsterdam_sim (EIP-8037 reservoir model); unused by real forks ----
+    reservoir: u64 = 0,
+    state_used: i64 = 0,
+    /// The top-level frame's initial `state_gas_from_gas_left` / `state_gas_baseline`.
+    top_sgl: u64 = 0,
+    top_baseline: u64 = 0,
+    /// New opcodes (SLOTNUM, DUPN, SWAPN, EXCHANGE) executed in this tx.
+    new_ops: u32 = 0,
+    // ---- call-frame trace (any fork) ----
+    trace: ?*std.ArrayList(TraceFrame) = null,
+    pend_creating: bool = false,
+    pend_req: u64 = 0,
+    pend_avail: u64 = 0,
 
     pub fn init(gpa: Allocator, state: *State, block: BlockEnv, tx: TxEnv) Evm {
         return .{ .gpa = gpa, .state = state, .block = block, .tx = tx };
@@ -174,6 +256,8 @@ pub const Evm = struct {
                 if (msg.value != 0) {
                     try st.subBalance(msg.caller, msg.value);
                     try st.addBalance(msg.target, msg.value);
+                    if (evm.block.fork == .glamsterdam_sim and !std.mem.eql(u8, &msg.caller, &msg.target))
+                        try transferLog(st, msg.caller, msg.target, msg.value);
                 } else if (target_empty) try st.addBalance(msg.target, 0); // EIP-161 touch
             },
             // A zero-value touch, kept for EIP-161 parity with other clients. It
@@ -191,7 +275,15 @@ pub const Evm = struct {
             evm.pre_out.clearRetainingCapacity();
             if (try precompiles.run(evm.gpa, evm.block.fork, id, msg.input, msg.gas, &evm.pre_out)) |used| {
                 r = .{ .status = .success, .gas_left = msg.gas - used, .output = evm.pre_out.items };
-            } else r = .{ .status = .failure, .gas_left = 0 };
+            } else {
+                r = .{ .status = .failure, .gas_left = 0 };
+                // glamsterdam_sim: a failing top-level precompile frame restores the
+                // tx's state gas to the top frame's baseline (EIP-8037).
+                if (evm.block.fork == .glamsterdam_sim and msg.depth == 0) {
+                    evm.state_used -= @as(i64, @intCast(evm.top_baseline)) - @as(i64, @intCast(evm.reservoir)) + @as(i64, @intCast(evm.top_sgl));
+                    evm.reservoir = evm.top_baseline;
+                }
+            }
         } else if (msg.code.len == 0) {
             return .{ .status = .success, .gas_left = msg.gas };
         } else {
@@ -224,6 +316,7 @@ pub const Evm = struct {
         try st.markCreated(addr);
         try st.subBalance(caller, value);
         try st.addBalance(addr, value);
+        if (evm.block.fork == .glamsterdam_sim and value != 0) try transferLog(st, caller, addr, value);
 
         const msg: Message = .{
             .kind = .call,
@@ -236,7 +329,47 @@ pub const Evm = struct {
             .depth = depth,
             .is_static = false,
         };
+        const base_res = if (depth == 0) evm.top_baseline else evm.reservoir;
+        if (evm.trace != null) evm.pend_creating = true;
         var r = try evm.execute(&msg);
+        if (evm.block.fork == .glamsterdam_sim and r.status == .success) {
+            // EIP-8037: code deposit = L x CPSB state gas + 6 x words(L) hash cost (execution).
+            const out = r.output;
+            var ok = out.len <= glam.max_code_size and !(out.len > 0 and out[0] == 0xef);
+            var gl = r.gas_left;
+            var sg = r.state_gas;
+            const sdep = glam.cpsb * @as(u64, out.len);
+            const edep = 6 * words(out.len);
+            if (ok) ok = gl >= edep;
+            if (ok) {
+                gl -= edep;
+                const from_res = @min(evm.reservoir, sdep);
+                if (gl < sdep - from_res) {
+                    ok = false;
+                } else {
+                    evm.reservoir -= from_res;
+                    gl -= sdep - from_res;
+                    sg += sdep - from_res;
+                    evm.state_used += @intCast(sdep);
+                }
+            }
+            if (!ok) {
+                const net: i64 = @as(i64, @intCast(base_res)) - @as(i64, @intCast(evm.reservoir)) + @as(i64, @intCast(r.state_gas));
+                evm.state_used -= net;
+                evm.reservoir = base_res;
+                st.revert(cp);
+                if (evm.trace) |t| {
+                    if (findFrame(t.items, depth)) |e| {
+                        e.status = .failure;
+                        e.gas_left = 0;
+                        e.err = "CodeDeposit";
+                    }
+                }
+                return .{ .status = .failure, .gas_left = 0 };
+            }
+            try st.setCode(addr, out);
+            return .{ .status = .success, .gas_left = gl, .state_gas = sg, .created = addr };
+        }
         switch (r.status) {
             .success => {
                 const out = r.output;
@@ -278,18 +411,82 @@ pub const Evm = struct {
             .mem = &b.mem,
             .gas = msg.gas,
         };
+        const sim = evm.block.fork == .glamsterdam_sim;
+        if (sim) {
+            f.sgl = if (msg.depth == 0) evm.top_sgl else 0;
+            f.baseline = if (msg.depth == 0) evm.top_baseline else evm.reservoir;
+        }
+        var ti: ?usize = null;
+        if (evm.trace) |t| {
+            ti = t.items.len;
+            var sel: [4]u8 = @splat(0);
+            const n = @min(4, msg.input.len);
+            @memcpy(sel[0..n], msg.input[0..n]);
+            try t.append(evm.gpa, .{
+                .depth = msg.depth,
+                .kind = msg.kind,
+                .is_create = evm.pend_creating,
+                .caller = msg.caller,
+                .target = msg.target,
+                .code_addr = msg.code_addr,
+                .selector = sel,
+                .value_nonzero = msg.value != 0,
+                .gas = msg.gas,
+                .gas_req = if (msg.depth == 0) msg.gas else evm.pend_req,
+                .avail = if (msg.depth == 0) 0 else evm.pend_avail,
+            });
+            evm.pend_creating = false;
+        }
         // One copy of `run` per fork, so the opcode table is a constant
         // address (one register fewer in the dispatch loop), and never
         // inlined here (more live values make LLVM spill `gas`/`sp`/`ip`).
         const res = switch (evm.block.fork) {
             inline else => |fork| @call(.never_inline, Frame.run, .{ &f, fork }),
         };
-        return res catch |e| switch (e) {
+        var r: Result = res catch |e| switch (e) {
             error.OutOfMemory, error.NotImplemented => |ie| return ie,
-            else => return .{ .status = .failure, .gas_left = 0 },
+            else => blk: {
+                if (ti) |i| evm.trace.?.items[i].err = @errorName(e);
+                break :blk .{ .status = .failure, .gas_left = 0 };
+            },
         };
+        if (sim) {
+            if (r.status == .success) {
+                r.state_gas = f.sgl;
+            } else {
+                // EIP-8037: restore the frame's state gas to its baseline.
+                const net: i64 = @as(i64, @intCast(f.baseline)) - @as(i64, @intCast(evm.reservoir)) + @as(i64, @intCast(f.sgl));
+                evm.state_used -= net;
+                if (r.status == .revert) r.gas_left += f.sgl;
+                evm.reservoir = f.baseline;
+                r.state_gas = 0;
+            }
+        }
+        if (ti) |i| {
+            const e = &evm.trace.?.items[i];
+            e.status = r.status;
+            e.gas_left = r.gas_left;
+            e.err_pc = f.err_pc;
+            e.err_op = f.err_op;
+            if (r.status == .revert) {
+                e.rev_len = r.output.len;
+                const n = @min(r.output.len, e.rev.len);
+                @memcpy(e.rev[0..n], r.output[0..n]);
+            }
+        }
+        return r;
     }
 };
+
+/// The most recent trace frame at `depth` (the create frame that just returned).
+fn findFrame(items: []TraceFrame, depth: u16) ?*TraceFrame {
+    var i = items.len;
+    while (i > 0) {
+        i -= 1;
+        if (items[i].depth == depth) return &items[i];
+    }
+    return null;
+}
 
 pub fn createAddress(caller: Address, nonce: u64) Address {
     var buf: [1 + 21 + 9]u8 = undefined;
@@ -451,8 +648,20 @@ fn opTable(fork: Fork) *const [256]OpInfo {
     return switch (fork) {
         .cancun, .prague => &op_table_prague,
         .osaka => &op_table_osaka,
+        .glamsterdam_sim => &op_table_glam,
     };
 }
+
+const op_table_glam: [256]OpInfo = blk: {
+    var t = op_table_osaka;
+    t[0x4b] = .of(2, 0, 1); // SLOTNUM (EIP-7843)
+    t[0xe6] = .of(3, 0, 1); // DUPN (EIP-8024); depth checked in the op
+    t[0xe7] = .of(3, 0, 0); // SWAPN
+    t[0xe8] = .of(3, 0, 0); // EXCHANGE
+    t[0xf0].gas = glam.create_access; // CREATE: CREATE_ACCESS (EIP-8038) + state gas
+    t[0xf5].gas = glam.create_access; // CREATE2
+    break :blk t;
+};
 
 const op_table_osaka: [256]OpInfo = blk: {
     var t = op_table_prague;
@@ -611,6 +820,50 @@ const Frame = struct {
     ret: []const u8 = "",
     /// Valid only across the out-of-line ops; `run` keeps its own copy.
     gas: u64,
+    /// glamsterdam_sim (EIP-8037): `state_gas_from_gas_left` and `state_gas_baseline`.
+    sgl: u64 = 0,
+    baseline: u64 = 0,
+    /// glamsterdam_sim: pc and opcode of an exceptional halt (trace only).
+    err_pc: u64 = 0,
+    err_op: u8 = 0,
+
+    /// EIP-8037 state-gas charge on `gas.*` (reservoir first).
+    fn chargeState(f: *Frame, gas: *u64, n: u64) Halt!void {
+        const evm = f.evm;
+        const r = @min(evm.reservoir, n);
+        if (gas.* < n - r) return error.OutOfGas;
+        evm.reservoir -= r;
+        gas.* -= n - r;
+        f.sgl += n - r;
+        evm.state_used += @intCast(n);
+    }
+
+    /// EIP-8037 LIFO state-gas refill: `gas_left` up to `sgl`, the rest to the reservoir.
+    fn refillState(f: *Frame, gas: *u64, n: u64) void {
+        const c = @min(n, f.sgl);
+        gas.* += c;
+        f.sgl -= c;
+        f.evm.reservoir += n - c;
+        f.evm.state_used -= @intCast(n);
+    }
+
+    /// EIP-8037: merge a successful child's outstanding state gas, then move what the
+    /// reservoir holds back to `gas_left` up to the frame's outstanding amount.
+    fn mergeChild(f: *Frame, child_sgl: u64) void {
+        f.sgl += child_sgl;
+        const d = @min(f.evm.reservoir, f.sgl);
+        f.gas += d;
+        f.evm.reservoir -= d;
+        f.sgl -= d;
+    }
+
+    inline fn coldAccount(comptime fork: Fork) u64 {
+        return if (fork == .glamsterdam_sim) glam.cold_account else 2600;
+    }
+
+    inline fn accessCostC(f: *Frame, comptime fork: Fork, addr: Address) !u64 {
+        return if (try f.evm.state.warmAddress(addr)) 100 else coldAccount(fork);
+    }
 
     inline fn useGas(f: *Frame, n: u64) Halt!void {
         return chargeGas(&f.gas, n);
@@ -654,7 +907,7 @@ const Frame = struct {
 
     /// Account access cost (EIP-2929), warming the address.
     fn accessCost(f: *Frame, addr: Address) !u64 {
-        return if (try f.evm.state.warmAddress(addr)) 100 else 2600;
+        return if (try f.evm.state.warmAddress(addr)) 100 else if (f.evm.block.fork == .glamsterdam_sim) glam.cold_account else 2600;
     }
 
     const RunError = Halt || Internal;
@@ -674,6 +927,10 @@ const Frame = struct {
         // check (at most 32 bytes past the last opcode byte, plus that STOP).
         const code0 = f.padded;
         var ip = code0;
+        errdefer if (comptime fork == .glamsterdam_sim) {
+            f.err_pc = @intFromPtr(ip) - @intFromPtr(code0);
+            f.err_op = ip[0];
+        };
 
         while (true) {
             const op: u8 = ip[0];
@@ -822,7 +1079,7 @@ const Frame = struct {
                 0x30 => sPush(stack, &sp, P.addressToU256(self)),
                 0x31 => {
                     const a = P.u256ToAddress(sTop(stack, sp).*);
-                    try chargeGas(&gas, try f.accessCost(a));
+                    try chargeGas(&gas, try f.accessCostC(fork, a));
                     sTop(stack, sp).* = st.balance(a);
                 },
                 0x32 => sPush(stack, &sp, P.addressToU256(evm.tx.origin)),
@@ -856,7 +1113,8 @@ const Frame = struct {
                 0x3a => sPush(stack, &sp, evm.tx.gas_price),
                 0x3b => {
                     const a = P.u256ToAddress(sTop(stack, sp).*);
-                    try chargeGas(&gas, try f.accessCost(a));
+                    try chargeGas(&gas, try f.accessCostC(fork, a));
+                    if (comptime fork == .glamsterdam_sim) try chargeGas(&gas, 100); // EIP-8038 second read
                     sTop(stack, sp).* = st.code(a).len;
                 },
                 0x3c => {
@@ -864,7 +1122,8 @@ const Frame = struct {
                     const dst = sPop(stack, &sp);
                     const src = sPop(stack, &sp);
                     const len = sPop(stack, &sp);
-                    try chargeGas(&gas, try f.accessCost(a));
+                    try chargeGas(&gas, try f.accessCostC(fork, a));
+                    if (comptime fork == .glamsterdam_sim) try chargeGas(&gas, 100); // EIP-8038 second read
                     const d = try f.expandG(&gas, dst, len);
                     const l: usize = @intCast(len);
                     try chargeGas(&gas, 3 * words(l));
@@ -873,7 +1132,7 @@ const Frame = struct {
                 0x3d => sPush(stack, &sp, f.ret.len),
                 0x3f => {
                     const a = P.u256ToAddress(sTop(stack, sp).*);
-                    try chargeGas(&gas, try f.accessCost(a));
+                    try chargeGas(&gas, try f.accessCostC(fork, a));
                     sTop(stack, sp).* = P.u256FromBytes(&st.codeHash(a));
                 },
                 0x40 => {
@@ -905,6 +1164,45 @@ const Frame = struct {
                     sTop(stack, sp).* = if (i < hs.len) P.u256FromBytes(&hs[@intCast(i)]) else 0;
                 },
                 0x4a => sPush(stack, &sp, evm.block.blob_base_fee),
+                // glamsterdam_sim only (the other tables leave these undefined).
+                0x4b => {
+                    evm.new_ops += 1;
+                    sPush(stack, &sp, evm.block.slot_number);
+                },
+                0xe6, 0xe7, 0xe8 => {
+                    evm.new_ops += 1;
+                    const x: usize = ip[1];
+                    switch (op) {
+                        0xe6 => {
+                            if (x > 90 and x < 128) return error.InvalidOpcode;
+                            const n: usize = (x + 145) % 256;
+                            if (n > sp) return error.StackUnderflow;
+                            if (sp >= 1024) return error.StackOverflow;
+                            sPush(stack, &sp, stack[sp - n]);
+                        },
+                        0xe7 => {
+                            if (x > 90 and x < 128) return error.InvalidOpcode;
+                            const n: usize = (x + 145) % 256;
+                            if (n + 1 > sp) return error.StackUnderflow;
+                            const t = stack[sp - 1];
+                            stack[sp - 1] = stack[sp - 1 - n];
+                            stack[sp - 1 - n] = t;
+                        },
+                        else => {
+                            if (x > 81 and x < 128) return error.InvalidOpcode;
+                            const k = x ^ 143;
+                            const q = k / 16;
+                            const rr = k % 16;
+                            const n: usize = if (q < rr) q + 1 else rr + 1;
+                            const m: usize = if (q < rr) rr + 1 else 29 - q;
+                            if (m + 1 > sp) return error.StackUnderflow;
+                            const t = stack[sp - 1 - n];
+                            stack[sp - 1 - n] = stack[sp - 1 - m];
+                            stack[sp - 1 - m] = t;
+                        },
+                    }
+                    ip += 1;
+                },
                 0x50 => _ = sPop(stack, &sp),
                 0x51 => {
                     const o = try f.memAtG(&gas, sTop(stack, sp).*, 32);
@@ -1048,16 +1346,27 @@ const Frame = struct {
                 0xff => {
                     if (msg.is_static) return error.StaticViolation;
                     const ben = P.u256ToAddress(sPop(stack, &sp));
-                    if (!(try st.warmAddress(ben))) try chargeGas(&gas, 2600);
+                    if (!(try st.warmAddress(ben))) try chargeGas(&gas, coldAccount(fork));
                     const bal = st.balance(self);
-                    if (bal != 0 and st.isDead(ben)) try chargeGas(&gas, 25000);
+                    if (comptime fork == .glamsterdam_sim) {
+                        if (bal != 0 and st.isDead(ben)) {
+                            try chargeGas(&gas, glam.account_write);
+                            try f.chargeState(&gas, glam.new_account);
+                        }
+                    } else if (bal != 0 and st.isDead(ben)) try chargeGas(&gas, 25000);
                     try st.subBalance(self, bal);
                     try st.addBalance(ben, bal);
+                    if (comptime fork == .glamsterdam_sim) {
+                        if (bal != 0 and !std.mem.eql(u8, &ben, &self)) try transferLog(st, self, ben, bal);
+                    }
                     // EIP-6780: only accounts created in this tx are destroyed.
                     if (st.createdInTx(self)) {
                         try st.markDestructed(self);
-                        // Balance sent to self is burned.
-                        if (std.mem.eql(u8, &ben, &self)) try st.subBalance(self, st.balance(self));
+                        // Balance sent to self is burned (not since EIP-8246; its
+                        // end-of-tx "clear but keep the balance" is not modelled).
+                        if (comptime fork != .glamsterdam_sim) {
+                            if (std.mem.eql(u8, &ben, &self)) try st.subBalance(self, st.balance(self));
+                        }
                     }
                     return .{ .status = .success, .gas_left = gas };
                 },
@@ -1080,6 +1389,7 @@ const Frame = struct {
     }
 
     fn sstore(f: *Frame) RunError!void {
+        if (f.evm.block.fork == .glamsterdam_sim) return f.sstoreGlam();
         const st = f.evm.state;
         const self = f.msg.target;
         if (f.msg.is_static) return error.StaticViolation;
@@ -1115,7 +1425,65 @@ const Frame = struct {
         try st.sstore(self, key, new);
     }
 
+    /// EIP-8038 SSTORE (access + write + EIP-8037 state gas) and refunds.
+    fn sstoreGlam(f: *Frame) RunError!void {
+        const st = f.evm.state;
+        const self = f.msg.target;
+        if (f.msg.is_static) return error.StaticViolation;
+        if (f.gas <= 2300) return error.OutOfGas; // gas_left only
+        const key = f.pop();
+        const new = f.pop();
+        var cost: u64 = if (try st.warmSlot(self, key)) 100 else 2100;
+        const current = st.sload(self, key);
+        const original = st.original.get(.{ .addr = self, .key = key }) orelse current;
+        if (new != current and current == original) cost += glam.storage_write;
+        if (original != 0 and current != 0 and new == 0) try st.addRefund(glam.clear_refund);
+        if (original != 0 and current == 0 and new != 0) try st.addRefund(-glam.clear_refund);
+        if (new == original and new != current) try st.addRefund(@intCast(glam.storage_write));
+        try f.useGas(cost);
+        if (original == 0 and current == 0 and new != 0) try f.chargeState(&f.gas, glam.storage_set);
+        if (original == 0 and current != 0 and new == 0) f.refillState(&f.gas, glam.storage_set);
+        try st.sstore(self, key, new);
+    }
+
+    /// CREATE/CREATE2 under glamsterdam_sim: EIP-7954 initcode limit, EIP-8037
+    /// conditional new-account state gas before the 63/64 split.
+    fn opCreateGlam(f: *Frame, is_create2: bool) RunError!void {
+        const evm = f.evm;
+        const st = evm.state;
+        if (f.msg.is_static) return error.StaticViolation;
+        const value = f.pop();
+        const off = f.pop();
+        const len = f.pop();
+        const salt: ?u256 = if (is_create2) f.pop() else null;
+        if (len > glam.max_initcode_size) return error.OutOfGas;
+        const o = try f.expand(off, len);
+        const l: usize = @intCast(len);
+        try f.useGas((if (is_create2) @as(u64, 8) else 2) * words(l));
+        f.ret = "";
+        if (f.msg.depth + 1 > max_depth or st.balance(f.msg.target) < value or st.nonce(f.msg.target) == std.math.maxInt(u64)) {
+            f.push(0);
+            return;
+        }
+        const initcode = f.mem.items[o..][0..l];
+        const addr = if (salt) |sv| create2Address(f.msg.target, sv, initcode) else createAddress(f.msg.target, st.nonce(f.msg.target));
+        const charged = if (st.get(addr)) |a| a.isEmpty() else true;
+        if (charged) try f.chargeState(&f.gas, glam.new_account);
+        const child_gas = f.gas - f.gas / 64;
+        f.gas -= child_gas;
+        evm.pend_req = 0;
+        evm.pend_avail = 0;
+        const r = try evm.create(f.msg.target, value, initcode, child_gas, f.msg.depth + 1, salt);
+        f.gas += r.gas_left;
+        if (r.status == .success) {
+            f.mergeChild(r.state_gas);
+        } else if (charged) f.refillState(&f.gas, glam.new_account);
+        if (r.status == .revert) f.ret = r.output;
+        f.push(if (r.status == .success) P.addressToU256(r.created) else 0);
+    }
+
     fn opCreate(f: *Frame, is_create2: bool) RunError!void {
+        if (f.evm.block.fork == .glamsterdam_sim) return f.opCreateGlam(is_create2);
         const evm = f.evm;
         const st = evm.state;
         if (f.msg.is_static) return error.StaticViolation;
@@ -1158,10 +1526,17 @@ const Frame = struct {
         const i = try f.expand(in_off, in_len);
         const o = try f.expand(out_off, out_len);
 
+        const sim = evm.block.fork == .glamsterdam_sim;
         var cost = try f.accessCost(addr);
+        var new_acct = false;
         if (value != 0) {
-            cost += 9000;
-            if (kind == .call and st.isDead(addr)) cost += 25000;
+            if (sim) {
+                cost += glam.account_write + 2300; // CALL_VALUE = ACCOUNT_WRITE + CALL_STIPEND
+                new_acct = kind == .call and st.isDead(addr);
+            } else {
+                cost += 9000;
+                if (kind == .call and st.isDead(addr)) cost += 25000;
+            }
         }
         const pre = precompiles.index(evm.block.fork, addr);
         var code = accountCode(st, addr);
@@ -1171,15 +1546,19 @@ const Frame = struct {
             code = accountCode(st, d);
         }
         try f.useGas(cost);
+        if (new_acct) try f.chargeState(&f.gas, glam.new_account);
 
         const avail = f.gas - f.gas / 64;
         var child_gas: u64 = if (gas_req > avail) avail else @intCast(gas_req);
         f.gas -= child_gas;
         if (value != 0) child_gas += 2300;
+        evm.pend_req = if (gas_req > std.math.maxInt(u64)) std.math.maxInt(u64) else @intCast(gas_req);
+        evm.pend_avail = avail;
 
         f.ret = "";
         if (f.msg.depth + 1 > max_depth or (value != 0 and st.balance(self) < value)) {
             f.gas += child_gas;
+            if (new_acct) f.refillState(&f.gas, glam.new_account);
             f.push(0);
             return;
         }
@@ -1197,9 +1576,15 @@ const Frame = struct {
             .gas = child_gas,
             .depth = f.msg.depth + 1,
             .is_static = f.msg.is_static or kind == .staticcall,
+            .code_addr = deleg orelse addr,
         };
         const r = try evm.call(msg);
         f.gas += r.gas_left;
+        if (sim) {
+            if (r.status == .success) {
+                f.mergeChild(r.state_gas);
+            } else if (new_acct) f.refillState(&f.gas, glam.new_account);
+        }
         f.ret = r.output;
         const n = @min(@as(usize, @intCast(out_len)), r.output.len);
         if (n > 0) @memcpy(f.mem.items[o..][0..n], r.output[0..n]);

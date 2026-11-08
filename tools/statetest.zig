@@ -191,7 +191,7 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     const src = try std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ar, .limited(512 << 20));
     const root = try json.parseFromSliceLeaky(json.Value, ar, src, .{});
 
-    const fork_id: interp.Fork = if (std.mem.eql(u8, ctx.fork, "Osaka")) .osaka else if (std.mem.eql(u8, ctx.fork, "Prague")) .prague else if (std.mem.eql(u8, ctx.fork, "Cancun")) .cancun else return error.UnsupportedFork;
+    const fork_id: interp.Fork = if (std.mem.eql(u8, ctx.fork, "Amsterdam")) .glamsterdam_sim else if (std.mem.eql(u8, ctx.fork, "Osaka")) .osaka else if (std.mem.eql(u8, ctx.fork, "Prague")) .prague else if (std.mem.eql(u8, ctx.fork, "Cancun")) .cancun else return error.UnsupportedFork;
     var stats: Stats = .{};
     var it = root.object.iterator();
     while (it.next()) |kv| {
@@ -221,6 +221,7 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
             .base_fee = if (env.get("currentBaseFee")) |v| try hexU256(v.string) else 0,
             .blob_base_fee = tx_mod.blobBaseFee(excess, fraction),
             .chain_id = if (t.get("config")) |c| (if (c.object.get("chainid")) |v| try hexU256(v.string) else 1) else 1,
+            .slot_number = if (env.get("slotNumber")) |v| try hexU64(v.string) else 0,
         };
 
         for (posts, 0..) |post_v, pi| {

@@ -4,7 +4,13 @@
 //! Each block's rules come from the built-in `chain.spec.mainnet` by its
 //! timestamp; `config.json` is only a cross-check of that spec (`checkEthConfig`).
 //!
-//!   zest-import [--verbose] [--repeat N] [--check-preload] <dir-or-file.json>...
+//!   zest-import [--verbose] [--repeat N] [--check-preload] [--sim-glamsterdam out.jsonl] <dir-or-file.json>...
+//!
+//! `--sim-glamsterdam out.jsonl` (EXPERIMENT): before each transaction, also run it
+//! under `Fork.glamsterdam_sim` on the same pre-state and discard that run; then the
+//! real (current-rules) execution continues as usual, so every block must still
+//! validate. One JSON line per transaction compares the two (status, gas, logs
+//! without EIP-7708 transfer logs, call-frame traces when anything differs).
 //!
 //! `--repeat N` executes each block N times, each on a fresh state, and reports
 //! the fastest run (for profiling execution alone). `--check-preload` also
@@ -37,6 +43,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     var verbose = false;
     var repeat: usize = 1;
+    var sim_path: ?[]const u8 = null;
     var files: std.ArrayList([]const u8) = .empty;
     var config_path: ?[]const u8 = null;
     var ai: usize = 1;
@@ -49,6 +56,9 @@ pub fn main(init: std.process.Init) !void {
             repeat = try std.fmt.parseInt(usize, args[ai], 10);
         } else if (std.mem.eql(u8, a, "--check-preload")) {
             check_preload = true;
+        } else if (std.mem.eql(u8, a, "--sim-glamsterdam")) {
+            ai += 1;
+            sim_path = args[ai];
         } else if (std.mem.endsWith(u8, a, ".json")) {
             try files.append(arena, a);
             if (config_path == null) config_path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(a) orelse ".", "config.json" });
@@ -76,6 +86,19 @@ pub fn main(init: std.process.Init) !void {
     var buf: [4096]u8 = undefined;
     var w: std.Io.File.Writer = .init(.stdout(), init.io, &buf);
     const out = &w.interface;
+    var sim_buf: [1 << 16]u8 = undefined;
+    var sim_file: ?std.Io.File = null;
+    var sim_w: std.Io.File.Writer = undefined;
+    if (sim_path) |sp| {
+        sim_file = try std.Io.Dir.cwd().createFile(init.io, sp, .{});
+        sim_w = sim_file.?.writer(init.io, &sim_buf);
+        sim_ctx = .{ .out = &sim_w.interface };
+        blk.tx_runner = .{ .ctx = &sim_ctx, .run = simRun };
+    }
+    defer if (sim_file) |f| {
+        sim_w.interface.flush() catch {};
+        f.close(init.io);
+    };
     var ok: usize = 0;
     var fail: usize = 0;
     var gas_total: u64 = 0;
@@ -109,12 +132,262 @@ pub fn main(init: std.process.Init) !void {
         if (verbose and check_preload) if (r.check) |c| try out.print("    check-preload: accounts {d} (code not in witness {d}) absent {d} unprovable {d}  slots {d}  pairs {d} (unprovable {d})  lazy reads agree  {d:.1} ms\n", .{ c.accounts, c.codeless, c.absent, c.unprovable, c.slots, c.pairs, c.unprovable_pairs, ms(r.check_ns) });
         try out.flush();
     }
+    if (sim_path) |sp| {
+        const c = &sim_ctx;
+        try c.out.flush();
+        try dumpSeen(init.io, try std.fmt.allocPrint(arena, "{s}.codes.tsv", .{sp}));
+        try out.print("SIM glamsterdam: txs {d}  status changed {d} (ok->fail {d}, fail->ok {d})  invalid under sim {d}  same status but inner frames differ {d}  logs differ {d}  witness gaps {d}  gas: base {d}  sim {d} (exec dim {d}, state dim {d})\n", .{
+            c.txs, c.changed, c.ok_to_fail, c.fail_to_ok, c.invalid, c.inner, c.logs, c.gaps, c.base_gas, c.sim_gas, c.sim_exec, c.sim_state,
+        });
+    }
     try out.print("TOTAL: ok {d}  fail {d}", .{ ok, fail });
     if (ok > 0) try out.print("  —  {d:.1} Mgas in {d:.1} ms exec+root ({d:.0} Mgas/s)", .{ @as(f64, @floatFromInt(gas_total)) / 1e6, ms(exec_ns_total), @as(f64, @floatFromInt(gas_total)) / 1e6 / (ms(exec_ns_total) / 1e3) });
     try out.print("\n", .{});
     if (verbose) try out.print("PHASES: read+parse {d:.1} ms  decode+senders {d:.1} ms  index {d:.1} ms  exec+root (incl. proof reads) {d:.1} ms  check-preload {d:.1} ms\n", .{ ms(phase[0]), ms(phase[1]), ms(phase[2]), ms(exec_ns_total), ms(phase[3]) });
     try out.flush();
     if (fail > 0) std.process.exit(1);
+}
+
+// ---------------------------------------------------------------------------
+// --sim-glamsterdam
+// ---------------------------------------------------------------------------
+
+const interp = zest.evm.interpreter;
+const evm_tx = zest.evm.transaction;
+
+const SimCtx = struct {
+    out: *std.Io.Writer,
+    block: u64 = 0,
+    index: usize = 0,
+    txs: usize = 0,
+    changed: usize = 0,
+    ok_to_fail: usize = 0,
+    fail_to_ok: usize = 0,
+    invalid: usize = 0,
+    inner: usize = 0,
+    logs: usize = 0,
+    gaps: usize = 0,
+    base_gas: u64 = 0,
+    sim_gas: u64 = 0,
+    sim_exec: u64 = 0,
+    sim_state: i64 = 0,
+};
+var sim_ctx: SimCtx = undefined;
+
+const Rescue = struct { ran: bool = false, limit: u64 = 0, ok: bool = false, gu: u64 = 0, inv: []const u8 = "", gap: bool = false, halts: bool = false };
+
+/// Every contract that ran code in the replayed transactions (current rules), for the
+/// static scan: address -> (code hash, frames, code bytes in the state arena... copied).
+const Seen = struct { hash: P.Hash, frames: u64, code: []const u8 };
+var seen_codes: std.AutoHashMapUnmanaged(P.Address, Seen) = .empty;
+
+fn dumpSeen(io: std.Io, path: []const u8) !void {
+    const gpa = std.heap.smp_allocator;
+    var f = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer f.close(io);
+    var b: [1 << 16]u8 = undefined;
+    var w = f.writer(io, &b);
+    const o = &w.interface;
+    var printed: std.AutoHashMapUnmanaged(P.Hash, void) = .empty;
+    defer printed.deinit(gpa);
+    var it = seen_codes.iterator();
+    while (it.next()) |e| {
+        const v = e.value_ptr.*;
+        const first = !(try printed.getOrPut(gpa, v.hash)).found_existing;
+        try o.print("0x{x}\t0x{x}\t{d}\t{d}\t", .{ e.key_ptr, &v.hash, v.frames, v.code.len });
+        if (first) try o.print("{x}\n", .{v.code}) else try o.writeAll("-\n");
+    }
+    try o.flush();
+}
+
+/// Hash of the logs, leaving out EIP-7708 transfer logs (emitted by SYSTEM_ADDRESS).
+fn logsKey(logs: []const zest.evm.state.Log, with_data: bool) u64 {
+    var h = std.hash.Wyhash.init(0);
+    for (logs) |l| {
+        if (std.mem.eql(u8, &l.address, &interp.glam.log_address)) continue;
+        h.update(&l.address);
+        for (l.topics) |t| h.update(&t);
+        if (!with_data) continue;
+        h.update(std.mem.asBytes(&l.data.len));
+        h.update(l.data);
+    }
+    return h.final();
+}
+
+fn anyHalt(fs: []const interp.TraceFrame) bool {
+    for (fs) |f| if (f.err.len != 0) return true;
+    return false;
+}
+
+fn framesDiffer(a: []const interp.TraceFrame, b: []const interp.TraceFrame) bool {
+    if (a.len != b.len) return true;
+    for (a, b) |x, y| {
+        if (x.status != y.status or x.depth != y.depth or !std.mem.eql(u8, &x.code_addr, &y.code_addr)) return true;
+    }
+    return false;
+}
+
+fn writeFrames(o: *std.Io.Writer, fs: []const interp.TraceFrame) !void {
+    try o.writeAll("[");
+    for (fs[0..@min(fs.len, 600)], 0..) |f, i| {
+        if (i > 0) try o.writeAll(",");
+        try o.print("[{d},\"{t}\",{},\"0x{x}\",\"0x{x}\",\"0x{x}\",{d},{d},{d},\"{t}\",{d},\"{s}\",{d},{d},{},\"0x{x}\"]", .{
+            f.depth, f.kind, f.is_create, &f.code_addr, &f.target, &f.selector, f.gas, f.gas_req, f.avail, f.status, f.gas_left, f.err, f.err_pc, f.err_op, f.value_nonzero, f.rev[0..@min(f.rev_len, f.rev.len)],
+        });
+    }
+    try o.writeAll("]");
+}
+
+fn simRun(ctx: *anyopaque, gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, d: *const zest.chain.tx.Decoded, logs_out: *std.ArrayList(zest.evm.state.Log)) interp.Internal!evm_tx.Outcome {
+    const c: *SimCtx = @ptrCast(@alignCast(ctx));
+    if (env.number != c.block) {
+        c.block = env.number;
+        c.index = 0;
+    }
+    defer c.index += 1;
+    var genv = env;
+    genv.fork = .glamsterdam_sim;
+    genv.slot_number = (env.timestamp -| interp.glam.mainnet_genesis_time) / 12;
+
+    var tsim: std.ArrayList(interp.TraceFrame) = .empty;
+    defer tsim.deinit(gpa);
+    var tbase: std.ArrayList(interp.TraceFrame) = .empty;
+    defer tbase.deinit(gpa);
+    var info: evm_tx.SimInfo = .{};
+    var slogs: std.ArrayList(zest.evm.state.Log) = .empty;
+    const prev_err = st.read_error;
+    const cp = st.shadowBegin();
+    const so = try evm_tx.applyOpts(gpa, st, genv, &d.tx, &slogs, ar, .{ .end_tx = false, .trace = &tsim, .sim = &info });
+    const skey = logsKey(slogs.items, true);
+    const stkey = logsKey(slogs.items, false);
+    var gap: ?[]const u8 = null;
+    if (st.read_error != null and prev_err == null) gap = std.fmt.allocPrint(ar, "{f}", .{st.read_error.?}) catch "read error";
+    st.abandonTx(cp);
+    st.read_error = prev_err;
+
+    // Rescue runs for a sim failure (EF repricing-impact style): the same tx with a
+    // 10x gas limit, once capped at 2^24 (no EIP-8037 reservoir) and once uncapped
+    // (reservoir present when the limit exceeds 2^24). The sender gets enough
+    // balance for it inside the discarded shadow run.
+    // Also rescue-run a successful sim whose trace has an exceptional halt: if the
+    // current-rules trace differs, the rescue tells a tight tx gas limit from a cap.
+    const sim_failed = switch (so) {
+        .ok => |x| !x.status or anyHalt(tsim.items),
+        .invalid => |x| x == .intrinsic_gas_too_low or x == .intrinsic_gas_below_floor,
+    };
+    var resc: [2]Rescue = .{ .{}, .{} };
+    var tres: std.ArrayList(interp.TraceFrame) = .empty;
+    defer tres.deinit(gpa);
+    if (sim_failed) {
+        const ten = d.tx.gas_limit *| 10;
+        const limits = [2]u64{ @min(ten, 1 << 24), @min(ten, std.math.maxInt(u32)) };
+        for (limits, 0..) |lim, k| {
+            if (k == 1 and lim <= (1 << 24)) break;
+            if (lim <= d.tx.gas_limit) continue;
+            var t2 = d.tx;
+            t2.gas_limit = lim;
+            var env2 = genv;
+            env2.gas_limit = @max(env2.gas_limit, lim);
+            const cp2 = st.shadowBegin();
+            st.addBalance(t2.sender, @as(u256, lim) * (t2.gas_price orelse t2.max_fee) + 1) catch return error.OutOfMemory;
+            if (k == 0) tres.clearRetainingCapacity();
+            var info2: evm_tx.SimInfo = .{};
+            var t3: std.ArrayList(interp.TraceFrame) = .empty;
+            defer t3.deinit(gpa);
+            const o2 = try evm_tx.applyOpts(gpa, st, env2, &t2, null, ar, .{ .end_tx = false, .trace = if (k == 0) &tres else &t3, .sim = &info2 });
+            resc[k] = .{ .ran = true, .limit = lim, .gap = st.read_error != null and prev_err == null, .halts = anyHalt(if (k == 0) tres.items else t3.items) };
+            switch (o2) {
+                .ok => |x| {
+                    resc[k].ok = x.status;
+                    resc[k].gu = x.gas_used;
+                },
+                .invalid => |x| resc[k].inv = @tagName(x),
+            }
+            st.abandonTx(cp2);
+            st.read_error = prev_err;
+        }
+    }
+
+    const l0 = logs_out.items.len;
+    const bo = try evm_tx.applyOpts(gpa, st, env, &d.tx, logs_out, ar, .{ .trace = &tbase });
+    const bkey = logsKey(logs_out.items[l0..], true);
+    const btkey = logsKey(logs_out.items[l0..], false);
+    for (tbase.items) |fr| {
+        if (fr.is_create or std.mem.eql(u8, &fr.code_addr, &P.zero_address)) continue;
+        const gop = seen_codes.getOrPut(gpa, fr.code_addr) catch return error.OutOfMemory;
+        if (gop.found_existing) {
+            gop.value_ptr.frames += 1;
+        } else {
+            const code = if (st.get(fr.code_addr)) |a| a.code else "";
+            gop.value_ptr.* = .{ .hash = st.codeHash(fr.code_addr), .frames = 1, .code = gpa.dupe(u8, code) catch return error.OutOfMemory };
+        }
+    }
+
+    c.txs += 1;
+    const base = switch (bo) {
+        .ok => |x| x,
+        .invalid => return bo, // the block fails anyway
+    };
+    c.base_gas += base.gas_used;
+    var s_ok = false;
+    var s_gu: u64 = 0;
+    var inv: ?evm_tx.Invalid = null;
+    switch (so) {
+        .ok => |x| {
+            s_ok = x.status;
+            s_gu = x.gas_used;
+        },
+        .invalid => |x| inv = x,
+    }
+    if (inv != null) {
+        c.invalid += 1;
+    } else {
+        c.sim_gas += s_gu;
+        c.sim_exec += info.exec_gas;
+        c.sim_state += info.state_gas;
+    }
+    const status_changed = inv == null and s_ok != base.status;
+    if (status_changed) {
+        c.changed += 1;
+        if (base.status) c.ok_to_fail += 1 else c.fail_to_ok += 1;
+    }
+    const fdiff = framesDiffer(tbase.items, tsim.items);
+    if (!status_changed and inv == null and fdiff) c.inner += 1;
+    const ldiff = inv == null and skey != bkey and s_ok == base.status;
+    const ltdiff = inv == null and stkey != btkey and s_ok == base.status;
+    if (ldiff) c.logs += 1;
+    if (gap != null) c.gaps += 1;
+
+    const o = c.out;
+    const tx = &d.tx;
+    var sel: [4]u8 = @splat(0);
+    @memcpy(sel[0..@min(4, tx.data.len)], tx.data[0..@min(4, tx.data.len)]);
+    o.print("{{\"b\":{d},\"i\":{d},\"h\":\"0x{x}\",\"type\":{d},\"from\":\"0x{x}\",", .{ c.block, c.index, &d.hash, d.tx_type, &tx.sender }) catch return error.OutOfMemory;
+    if (tx.to) |to| {
+        o.print("\"to\":\"0x{x}\",", .{&to}) catch return error.OutOfMemory;
+    } else o.writeAll("\"to\":null,") catch return error.OutOfMemory;
+    o.print("\"gl\":{d},\"sel\":\"0x{x}\",\"val\":{},\"len\":{d},\"nal\":{d},\"nauth\":{d},\"base\":{{\"ok\":{},\"gu\":{d}}},", .{
+        tx.gas_limit, &sel, tx.value != 0, tx.data.len, tx.access_list.len, if (tx.authorizations) |a| a.len else 0, base.status, base.gas_used,
+    }) catch return error.OutOfMemory;
+    o.print("\"sim\":{{\"inv\":\"{s}\",\"ok\":{},\"gu\":{d},\"sg\":{d},\"eg\":{d},\"ig\":{d},\"fl\":{d},\"preoog\":{},\"newops\":{d},\"gap\":\"{s}\"}},\"fdiff\":{},\"ldiff\":{},\"ltdiff\":{}", .{
+        if (inv) |x| @tagName(x) else "", s_ok, s_gu, info.state_gas, info.exec_gas, info.intrinsic, info.floor, info.pre_exec_oog, info.new_ops, gap orelse "", fdiff, ldiff, ltdiff,
+    }) catch return error.OutOfMemory;
+    if (status_changed or fdiff or ldiff or inv != null or gap != null) {
+        o.writeAll(",\"fb\":") catch return error.OutOfMemory;
+        writeFrames(o, tbase.items) catch return error.OutOfMemory;
+        o.writeAll(",\"fs\":") catch return error.OutOfMemory;
+        writeFrames(o, tsim.items) catch return error.OutOfMemory;
+    }
+    for (resc, 0..) |rc, k| {
+        if (!rc.ran) continue;
+        o.print(",\"r{d}\":{{\"gl\":{d},\"ok\":{},\"gu\":{d},\"inv\":\"{s}\",\"gap\":{},\"halts\":{}}}", .{ k, rc.limit, rc.ok, rc.gu, rc.inv, rc.gap, rc.halts }) catch return error.OutOfMemory;
+    }
+    if (resc[0].ran and tres.items.len > 0 and (status_changed or fdiff or inv != null)) {
+        o.writeAll(",\"fr\":") catch return error.OutOfMemory;
+        writeFrames(o, tres.items) catch return error.OutOfMemory;
+    }
+    o.writeAll("}\n") catch return error.OutOfMemory;
+    return bo;
 }
 
 fn ms(ns: u64) f64 {

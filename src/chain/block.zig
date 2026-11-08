@@ -371,6 +371,16 @@ pub fn depositData(out: *std.ArrayList(u8), ar: Allocator, data: []const u8) !vo
 /// Witness mode: if any state read could not be proven (`st.read_error`), the
 /// result is `error.StateStore` whatever the block did with the placeholder
 /// value: a verdict drawn from unproven state is no verdict.
+/// Experiment hook (`zest-import --sim-glamsterdam`): when set, `execute` hands each
+/// transaction to `run` instead of `applyWithLogs`. `run` must apply it under `env`
+/// exactly as `applyWithLogs` would (it may first run and discard a shadow
+/// execution). Null everywhere else.
+pub const TxRunner = struct {
+    ctx: *anyopaque,
+    run: *const fn (ctx: *anyopaque, gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, d: *const txdec.Decoded, logs_out: *std.ArrayList(state_mod.Log)) interp.Internal!evm_tx.Outcome,
+};
+pub var tx_runner: ?TxRunner = null;
+
 pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, block: *const Block, hashes: []const Hash, hashes_base: u64, raw_len: usize) ExecError!void {
     executeUnchecked(gpa, ar, cfg, st, block, hashes, hashes_base, raw_len) catch |e| {
         if (st.read_error != null) return error.StateStore;
@@ -408,7 +418,10 @@ fn executeUnchecked(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *Stat
         }
         // Logs are consumed before `apply` resets the per-tx substate, so copy them first.
         var logs_copy: std.ArrayList(state_mod.Log) = .empty;
-        const outcome = try evm_tx.applyWithLogs(gpa, st, env, &d.tx, &logs_copy, ar);
+        const outcome = if (tx_runner) |tr|
+            try tr.run(tr.ctx, gpa, ar, st, env, d, &logs_copy)
+        else
+            try evm_tx.applyWithLogs(gpa, st, env, &d.tx, &logs_copy, ar);
         const r = switch (outcome) {
             .ok => |x| x,
             .invalid => return error.InvalidTransaction,

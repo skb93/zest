@@ -539,6 +539,19 @@ blen = mlen = 1 at ~1.1e10 gas — above any block gas limit, so unobservable (t
   keep data dirs out of backup paths; the bench deletes its DB.
 * DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).
 
+## Experiment: simulated Glamsterdam schedule (branch only, 11-08)
+`Fork.glamsterdam_sim` (never selected by any chain spec): Osaka + EIP-8037 (CPSB 1530, state-gas
+reservoir, LIFO refills) / 8038 / 2780 / 7976 / 7981 / 7954 / 7843 / 8024 / 7708 / 8246, per ethereum/EIPs
+master of 2026-10-22. Validation: `zest-statetest --fork Amsterdam` on execution-specs `tests@v21.0.2`
+`state_tests/for_amsterdam/amsterdam` (in `/home/eth/zest-vectors/eels-tests-v21.0.2`) → 2,317/2,317.
+`zest-import --sim-glamsterdam out.jsonl <dir>` runs every tx first under the sim on the canonical pre-state
+(`State.shadowBegin` / `abandonTx`, which also rolls back block undo-log entries — without that a shadow-created
+account later reads as "never existed" unproven and masks witness gaps), plus 10× rescue runs, then the
+real execution (all block checks unchanged). Per-tx JSON with call-frame traces (`Evm.trace`) + `.codes.tsv`.
+Findings: `/home/eth/zest-vectors/glamsterdam-breakage-2026-11-08.md`. Open: mainnet-glam blocks
+26367202 / 26367222 fail under current rules too (unprovable account read not in reth's witness keys) —
+zest reads an account reth does not, or reth omits it; main's binary fails identically.
+
 ## Gotchas
 - **No AVX-512 anywhere** (11-07): `build.zig` wraps the target in `noAvx512` (native CPU minus every AVX-512
   feature; the CPU model must be set to native explicitly or Zig serializes "baseline"). Check after build changes:

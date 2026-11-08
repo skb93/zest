@@ -154,6 +154,8 @@ pub const State = struct {
     destructed: std.AutoHashMapUnmanaged(Address, void) = .empty,
     logs: std.ArrayList(Log) = .empty,
     refund: i64 = 0,
+    /// glamsterdam_sim: EIP-8246 end-of-tx handling of self-destructed accounts.
+    keep_destructed_balance: bool = false,
 
     // --- per-block undo log + incremental tries (enabled by `enableTracking`) ---
     tracking: bool = false,
@@ -605,13 +607,49 @@ pub const State = struct {
     /// accounts (EIP-161/6780), and drop all per-tx substate.
     pub fn endTx(s: *State) void {
         var dit = s.destructed.keyIterator();
-        while (dit.next()) |addr| s.deleteAccount(addr.*);
+        while (dit.next()) |addr| {
+            // glamsterdam_sim (EIP-8246): keep a non-zero balance, clear the rest. Only
+            // modelled for the plain in-memory state (state tests); otherwise deleted.
+            if (s.keep_destructed_balance and s.backend == null and s.witness_nodes == null) {
+                if (s.accounts.getPtr(addr.*)) |a| if (a.balance != 0) {
+                    a.nonce = 0;
+                    a.code = "";
+                    a.code_hash = P.empty_code_hash;
+                    a.storage.clearRetainingCapacity();
+                    a.storage_root = trie.empty_root;
+                    a.fresh = true;
+                    continue;
+                };
+            }
+            s.deleteAccount(addr.*);
+        }
         var tit = s.touched.keyIterator();
         while (tit.next()) |addr| {
             if (s.get(addr.*)) |a| if (a.isEmpty()) s.deleteAccount(addr.*);
         }
         s.journal.clearRetainingCapacity();
         s.endTxSubstate();
+    }
+
+    /// Discard a transaction executed with `Opts.end_tx = false` (a shadow run):
+    /// undo its changes back to `cp` (taken before it) and drop its substate.
+    /// Witness reads it cached stay cached (they are proven pre-state values).
+    pub fn abandonTx(s: *State, m: ShadowMark) void {
+        s.revert(m.cp);
+        s.journal.clearRetainingCapacity();
+        s.endTxSubstate();
+        // Block undo-log entries first recorded by the shadow run: without this, an
+        // account the shadow created would later read as "never existed this block"
+        // without a proof (loadWitness), masking a real witness gap.
+        s.block_accounts.shrinkRetainingCapacity(m.accounts);
+        s.block_slots.shrinkRetainingCapacity(m.slots);
+    }
+
+    pub const ShadowMark = struct { cp: Checkpoint, accounts: usize, slots: usize };
+
+    /// Mark the start of a shadow transaction (at a transaction boundary).
+    pub fn shadowBegin(s: *State) ShadowMark {
+        return .{ .cp = s.checkpoint(), .accounts = s.block_accounts.count(), .slots = s.block_slots.count() };
     }
 
     fn endTxSubstate(s: *State) void {
