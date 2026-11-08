@@ -6,19 +6,21 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 > Status: **milestones 1–4 done (of 8)** — zest decodes, validates and executes real blocks, with state on disk.
 > EEST v5.4.0:
 >
-> | suite | Osaka (mainnet) | Prague | Cancun |
-> |---|---|---|---|
-> | state tests | 19,517 / 19,517 | 18,869 / 18,869 | 16,847 / 16,847 |
-> | blockchain tests | 21,667 / 21,667 | 20,957 / 20,957 | 17,685 / 17,685 |
-> | blockchain tests (engine: `engine_newPayloadV4`, Cancun `V3`) | 21,686 / 21,686 | 20,976 / 20,976 | 17,685 / 17,685 |
+> | suite | Osaka (mainnet) | Prague | Cancun | Shanghai |
+> |---|---|---|---|---|
+> | state tests | 19,517 / 19,517 | 18,869 / 18,869 | 16,847 / 16,847 | 1,745 / 1,745 |
+> | blockchain tests | 21,667 / 21,667 | 20,957 / 20,957 | 17,745 / 17,745 | 1,849 / 1,849 |
+> | blockchain tests (engine: `engine_newPayloadV4`, Cancun `V3`, Shanghai `V2`) | 21,686 / 21,686 | 20,976 / 20,976 | 17,745 / 17,745 | 1,849 / 1,849 |
 >
 > 0 failures. Osaka includes the fork-transition tests `PragueToOsakaAtTime15k` and the blob-parameter-only
-> transitions `OsakaToBPO1` … `BPO3ToBPO4`, Prague the 98 `CancunToPragueAtTime15k` cases (fork picked per block
-> by timestamp). Only transitions from forks zest does not implement (60 `ShanghaiToCancunAtTime15k` cases) are
-> reported as unsupported. **Hoodi from genesis**: zest builds the Hoodi genesis state + header from
+> transitions `OsakaToBPO1` … `BPO3ToBPO4`, Prague the 98 `CancunToPragueAtTime15k` cases, Cancun the 60
+> `ShanghaiToCancunAtTime15k` cases (fork picked per block by timestamp). Only the 40 `ParisToShanghaiAtTime15k`
+> cases are unsupported (Paris and earlier are out of scope: mainnet sync will start from a post-Cancun snap pivot).
+> Also passing: ethereum/tests v17.2 filled GeneralStateTests / BlockchainTests / TransactionTests (Shanghai+) and
+> the newer EEST `tests@v21.0.2` release (Shanghai … Osaka) — see HANDOFF item 9. **Hoodi from genesis**: zest builds the Hoodi genesis state + header from
 > `genesis.json` (hash `0xbbe31286…c971b`, exact) and executes Hoodi blocks 1–20,000 (144k txs, 344 Ggas, on the
-> disk store) fetched from a public RPC with every state root exact (`zest-sync-rpc`, roadmap 5). Not a networked
-> node yet (devp2p: RLPx, Hello, eth Status, discv4 + ENR, header/body download messages; see roadmap 6).
+> disk store) fetched from a public RPC with every state root exact (`zest-sync-rpc`, roadmap 5). Over devp2p
+> it downloads and verifies the same blocks 0..20,000 from live Hoodi peers (roadmap 6); not a full node yet.
 
 ## Why Zig / why combined
 
@@ -36,7 +38,7 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 |---|---|
 | State | LMDB: flat account/storage tables keyed by hashed address/slot (trie order = snap-sync order); slim account encoding; storage as DUPSORT under the account key; **no leaf nodes stored** |
 | State root | Incremental: only dirty paths re-hashed; branch records persisted only for subtrees with ≥ 64 leaves (3.5 B/leaf), smaller subtrees re-derived from the flat state by range scan; one LMDB write txn per block (abort = exact rollback); per-block changesets for the last 128 blocks (`unwind` = reorg undo; branch records re-derived, not stored) |
-| History | EIP-4444 expiry: keep only recent blocks/receipts (configurable window); no tx-hash index by default |
+| History | Headers, bodies, receipts, canonical + tx-hash index in the state store's LMDB env (one txn per block with its state); side blocks + changesets pruned at finalization; EIP-4444-style receipt/body expiry: planned (policy flag) |
 | Beacon side | Finalized state + recent blocks only; blobs pruned at the 4096-epoch retention boundary |
 | Sync | Checkpoint sync (CL) + snap-style state download (EL) — never full replay from genesis |
 | Execution | Interpreter with per-fork comptime jump tables, stack on a fixed array, gas checked per basic block |
@@ -87,13 +89,20 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    BPO1, BPO2; checked against reth's `eth_config` fork id) and Hoodi (checked against go-ethereum's fork-id table),
    EIP-2124 fork id, geth `genesis.json` configs; all runners and `zest-import` choose each block's rules from it.
    ✅ **Cancun rules** (Prague minus EIP-7702/7623/2537/2935/6110/7002/7251/7685, 20-field header, blob schedule
-   3/6/3338477, `engine_newPayloadV3`). ✅ **Genesis loader** (`src/chain/genesis.zig`: alloc → state, genesis header
+   3/6/3338477, `engine_newPayloadV3`). ✅ **Shanghai rules** (Cancun minus EIP-1153/4788/4844/5656/6780/7516,
+   17-field header, no blobs, `engine_newPayloadV2`; HANDOFF item 9). ✅ **Genesis loader** (`src/chain/genesis.zig`: alloc → state, genesis header
    per go-ethereum `toBlock`). ✅ **Hoodi from genesis** (`zest-sync-rpc`): blocks from a public JSON-RPC endpoint,
    rebuilt to RLP (every tx hash and the block hash checked), executed on the disk store — see HANDOFF item 8.
    ✅ **Block tree** (`src/chain/tree.zig`): side chains and reorgs in memory (snapshots +
    re-execution) and on disk (unwind to the fork point from the per-block changesets, re-execute the other
    branch; fork point at most 128 blocks below the store head, else `error.ReorgTooDeep` with nothing changed).
    `zest-blocktest --db` and `zest-enginetest --db` run every chain on disk this way.
+   ✅ **Chain database + restart recovery** (`src/db/chaindb.zig`, format v3): headers, bodies, receipts (consensus
+   encoding), number → canonical hash, tx hash → (block, index), head/safe/finalized — in the state store's LMDB
+   environment, a block's chain data committed in the *same* transaction as its state. The tree is persisted
+   (side chains included) and `Tree.open` restores it after a restart or crash (state moved to the fork-choice head
+   if needed); finalization prunes changesets and dead side blocks. `zest-crashtest` SIGKILLs a disk node at random
+   points and requires every reopen to be consistent and to finish the chain correctly (HANDOFF item 2b).
    Next: 5b full-state import into the disk store (needs a state bootstrap: snap or a reth export).
 6. 🚧 **devp2p / snap** — ✅ **RLPx groundwork** (`src/p2p/`): secp256k1 node keys, ECDH and recoverable
    signatures (libsecp256k1 `ecdh` + `recovery`), RLPx ECIES (concat KDF/SHA-256, AES-128-CTR,
@@ -123,9 +132,23 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    next 0) equals the `eth` entry of the EF bootnode and of 5–20 ENRs per live run.
    **Live Hoodi (11-08, `zest-p2p-crawl`, 4 runs):** discovery works (200 nodes seen in 34–51 s, 98–181
    bonded, 47–165 ENRs verified). Download **not** done live: all 18 dialled Hoodi peers completed
-   RLPx and sent `Disconnect(too_many_peers)` before Hello (one more bootnode closed TCP). Headers/bodies are
-   tested only against a scripted peer over loopback TCP so far. Next: retry when Hoodi peers have free
-   slots, snap/1, sync.
+   RLPx and sent `Disconnect(too_many_peers)` before Hello (one more bootnode closed TCP).
+   ✅ **Peer manager + downloader** (`peers.zig`, `src/sync/`): continuous discv4 discovery (plus the
+   EIP-1459 DNS list, `tools/enrtree-fetch.py`) feeds a candidate pool; ≤ 8 concurrent dials, ≤ 10 sessions,
+   a dial budget, 2-min redial floor, exponential backoff after `too_many_peers`, bans for wrong network /
+   useless block range / bad data; one thread per session (Ping keepalive, empty answers to requests, one
+   request at a time with timeouts); scoring + eviction. The downloader fetches 192-header batches and
+   bodies from every peer in parallel, verifies everything from the genesis hash, commits a block only once
+   two peers agree on it (fork → rollback + ban), and appends `geth export`-style block RLP to an
+   append-only store (`zest-p2p-sync`). Tested against in-process scripted peers (timeouts, bad links, bad
+   bodies, empty / truncated answers, a consistent fork, resume).
+   **Live Hoodi (11-08, `zest-p2p-sync`, 3 runs, ~12.5 min live):** blocks **0..20,000 downloaded and
+   verified** (144,070 txs, 315,231 withdrawals, 88 MB of block RLP) twice, from different peers
+   (2 Geth; Nethermind + Geth), byte-identical; the second time in 37 s, 13 s from the first committed block
+   to the last (~1,500 blocks/s). All 20,000 then **execute from genesis with every state root exact**
+   (`zest-p2p-sync --execute`, 1,147 Mgas/s). About 1 % of dials end in a serving session (Geth, Nethermind, reth); the
+   rest mostly `too_many_peers`. Hoodi nodes are found via the EIP-1459 DNS list; plain discv4 yields ~5
+   Hoodi nodes per minute. See HANDOFF 7c. Next: execute the downloaded blocks (Cancun + genesis loader), serving, snap/1.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first. Until zest's own CL exists, the
    Engine API server (milestone 5) is the EL⇄CL path: an external CL could drive zest on a testnet once state
@@ -280,12 +303,19 @@ cd ../zest-vectors/eest/fixtures/state_tests
 ../../../../zest/zig-out/bin/zest-statetest --diff FILE  # account-level diff on mismatch
 ```
 
-Blockchain tests: `zest-blocktest --fork Osaka|Prague|Cancun [--verify-root] [--db <scratch> [--cold] [--record-min N]] <dir>`
+Blockchain tests: `zest-blocktest --fork Osaka|Prague|Cancun|Shanghai [--verify-root] [--db <scratch> [--cold] [--record-min N]] <dir>`
 (`--db` runs on a fresh LMDB store per test; `--cold` drops the cache after every block; `--unwind`
 then undoes the chain block by block from its changesets, checking every earlier header state root).
-`zig build test -Dtest-filter=changesets` runs a subset of the unit tests.
+`zig build test -Dtest-filter=changesets` runs a subset of the unit tests. With `--db` every case ends with a
+check of the chain store through its read APIs (canonical index, blocks by number/hash, receipts + their root,
+receipt by tx hash).
 
-Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague|Cancun [--verify-root] [--negative] [--db <scratch> [--cold] [--record-min N]] <dir>`
+Crash recovery: `zest-crashtest --scratch <dir> [--fork Osaka] [--iters N] [--overlap] [--finalize-lag K] <dir>`
+(per multi-block case: N forked child nodes importing the chain on disk, SIGKILLed after a random delay; each reopen
+must land on a commit the child made, pass `chaindb.verify` + `checkRecords` before and after `Tree.open`, and
+then finish the chain with the fixture's final head and state).
+
+Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague|Cancun|Shanghai [--verify-root] [--negative] [--db <scratch> [--cold] [--record-min N]] <dir>`
 (`--negative` also submits corrupted copies of every valid payload — flipped `blockHash`, dropped / extra /
 reordered blob versioned hashes — which must all be INVALID with the state untouched; `--db` as for blocktest).
 
@@ -301,6 +331,10 @@ engine fixtures as `engine_newPayloadV4` + `engine_forkchoiceUpdatedV3` calls wi
 `latestValidHash`, the final head (`eth_getBlockByNumber`), forkchoice edge cases and the state at the head.
 Osaka 21,686 / 21,686 and Prague 20,878 / 20,878 pass over HTTP (98 Cancun-transition cases unsupported: the server
 has no `engine_newPayloadV3` route yet, although `chain.payload` handles V3).
+
+Transaction tests (ethereum/tests `TransactionTests`, EEST `transaction_tests`): `zest-txtest --fork
+Shanghai|Cancun|Prague|Osaka <dir>` — decode (strict RLP, chain id 1, sender) + the fork's state-free validity checks
+(`evm.transaction.staticCheck`, the same code block import runs); valid cases must match hash, sender, intrinsic gas.
 
 Hoodi from genesis: `zest-sync-rpc --db <scratch dir> [--to N] [--rate R] [--offline]` (defaults: genesis
 `/home/eth/zest-vectors/hoodi/genesis.json` — `tools/fetch-hoodi-genesis.sh` fetches it and checks the pinned sha256 —,

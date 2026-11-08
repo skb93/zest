@@ -19,10 +19,15 @@
 //! (`Db.unwind`) and requires every earlier block's header state root (and
 //! the genesis root) from the from-scratch root of the flat tables, plus
 //! `checkRecords`, at each step. The pre-state is the store's base
-//! (`State.finalizeBase` at the genesis number/hash), every block is committed
-//! under its own number and hash (`State.finalizeBlockAs`), and side chains
-//! reorg through the changesets (`chain.tree`: unwind to the fork point,
-//! re-execute the other branch).
+//! (`Tree.commitBase` at the genesis number/hash: state + genesis header in
+//! one transaction), every block is committed under its own number and hash
+//! with its header, body and receipts in the same transaction as its state
+//! (`Tree.commitBlock`; a block that becomes the head also moves the canonical
+//! index and fork-choice head there), and side chains reorg through the
+//! changesets (`chain.tree`: unwind to the fork point, re-execute the other
+//! branch). At the end of each case the chain store is checked through its
+//! read APIs (`fixture.checkChainStore`: canonical index, blocks by number
+//! and hash, receipts and their root, receipt by tx hash, tx index).
 //!
 //! For each test: load the pre-state, then import every block in order. A
 //! block must be rejected iff the fixture says `expectException` and gives no
@@ -243,7 +248,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
     const genesis = try blk.decodeHeader((try git.next()).?);
     if (db_path != null) {
         _ = try st.commitRoot();
-        try st.finalizeBase(genesis.number, genesis.hash);
+        try zest.chain.tree.Tree.commitBase(&st, &genesis);
     }
     if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &genesis.state_root)) return "genesis state root mismatch";
 
@@ -303,11 +308,10 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
         }
         if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
             return try std.fmt.allocPrint(ar, "block {d}: incremental root != from-scratch root", .{bi});
-        try st.finalizeBlockAs(block.header.number, block.header.hash);
-        try tree.add(&block, raw.len);
-        // Head while importing: a child of the head, or a longer side chain.
-        if (std.mem.eql(u8, &parent.hash, &tree.head) or block.header.number > tree.header(tree.head).?.number)
-            try tree.setHead(block.header.hash);
+        // Head while importing: a child of the head, or a longer side chain
+        // (moved in the block's own transaction).
+        const make_head = std.mem.eql(u8, &parent.hash, &tree.head) or block.header.number > tree.header(tree.head).?.number;
+        try tree.commitBlock(&block, raw.len, st.last_receipts, .{ .make_head = make_head });
     }
 
     // Canonical head = the fixture's expectation. Without side chains it must be
@@ -320,6 +324,9 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
     tree.checkout(tree.head) catch |e| return try std.fmt.allocPrint(ar, "reorg to lastblockhash: {t}", .{e});
     // The final state (after any rolled-back invalid blocks) must be exactly the head's state.
     if (!std.mem.eql(u8, &(try st.stateRoot(gpa)), &tree.header(tree.head).?.state_root)) return "final state != head state root (bad rollback?)";
+    if (db_path != null) {
+        if (try fx.checkChainStore(ar, &db, &tree, spec.chain_id)) |why| return why;
+    }
     if (ctx.unwind and db_path != null) {
         // Back through every block the changesets still cover. (An open
         // transaction holds at most the empty re-apply after a rejected block.)
