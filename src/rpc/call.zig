@@ -119,6 +119,18 @@ pub const Recorder = struct {
 /// rule by `adjustEnv`). The caller must roll the state back
 /// (`rollbackBlock`) afterwards. `rec`: copy the warm sets out.
 pub fn execute(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, args: *const Args, rec: ?*Recorder) interp.Internal!Outcome {
+    return executeImpl(gpa, ar, st, env, args, rec, null);
+}
+
+/// `execute` under an execution tracer (`debug_traceCall`): `tx_start` before
+/// the sender is charged, every frame / opcode hook, then the gas refund to the
+/// sender and the tip to the coinbase (as a transaction would; prestateTracer's
+/// diff mode sees them) and `tx_end` with the gas used. The caller rolls back.
+pub fn executeTraced(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, args: *const Args, tracer: *const interp.Tracer) interp.Internal!Outcome {
+    return executeImpl(gpa, ar, st, env, args, null, tracer);
+}
+
+fn executeImpl(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, args: *const Args, rec: ?*Recorder, tracer: ?*const interp.Tracer) interp.Internal!Outcome {
     const pr = args.prices(env.base_fee);
     if (args.blob_hashes) |hs| {
         if (!env.fork.atLeast(.cancun)) return .{ .invalid = .type_not_supported }; // EIP-4844
@@ -165,6 +177,12 @@ pub fn execute(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, 
         const need: u512 = @as(u512, args.gas) * pr.fee_cap + args.value + @as(u512, blob_gas) * (args.max_fee_per_blob_gas orelse 0);
         if (need > st.balance(args.from)) return .{ .invalid = .insufficient_funds };
     }
+    var evm = interp.Evm.init(gpa, st, env, .{ .origin = args.from, .gas_price = pr.price, .blob_hashes = args.blob_hashes orelse &.{} });
+    defer evm.deinit();
+    if (tracer) |t| {
+        evm.tracer = t;
+        if (t.vt.tx_start) |h| try h(t.ctx, &evm, &tx);
+    }
     const upfront: u256 = @as(u256, args.gas) * pr.price + @as(u256, blob_gas) * env.blob_base_fee;
     try st.subBalance(args.from, upfront);
     if (args.to != null) try st.setNonce(args.from, sender_nonce + 1);
@@ -180,8 +198,6 @@ pub fn execute(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, 
     }
     if (args.authorizations) |auths| for (auths) |*a| try evm_tx.applyAuthorization(st, env.chain_id, a);
 
-    var evm = interp.Evm.init(gpa, st, env, .{ .origin = args.from, .gas_price = pr.price, .blob_hashes = args.blob_hashes orelse &.{} });
-    defer evm.deinit();
     const exec_gas = args.gas - ig.gas;
     var r: interp.Result = undefined;
     if (args.to) |to| {
@@ -209,13 +225,20 @@ pub fn execute(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, 
     const peak = args.gas - r.gas_left;
     const refund: u64 = @intCast(@min(@max(st.refund, 0), peak / 5));
     const used = if (prague) @max(peak - refund, ig.floor) else peak - refund;
+    if (tracer) |t| {
+        try st.addBalance(args.from, @as(u256, args.gas - used) * pr.price);
+        try st.addBalance(env.coinbase, @as(u256, used) * (pr.price -| env.base_fee));
+        if (t.vt.tx_end) |h| try h(t.ctx, &evm, used);
+    }
     if (rec) |rc| {
         var it = st.warm_addrs.keyIterator();
         while (it.next()) |k| try rc.addrs.put(ar, k.*, {});
         var sit = st.warm_slots.keyIterator();
         while (sit.next()) |k| try rc.slots.put(ar, k.*, {});
     }
-    const out = try ar.dupe(u8, r.output);
+    // A successful create returns the deployed code (geth's eth_call; the
+    // interpreter's create result carries no output when untraced).
+    const out = try ar.dupe(u8, if (args.to == null and r.status == .success) st.code(r.created) else r.output);
     st.endTx();
     return .{ .done = .{
         .status = r.status,

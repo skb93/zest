@@ -151,8 +151,11 @@ fn uintLen(v: anytype) usize {
 /// (9 hashes, coinbase, bloom, nonce, with their prefixes) + the integers +
 /// extra data + the list header.
 fn headerLen(h: *const blk.Header) usize {
-    const payload = 586 + uintLen(h.difficulty) + uintLen(h.number) + uintLen(h.gas_limit) + uintLen(h.gas_used) +
+    var payload = 586 + uintLen(h.difficulty) + uintLen(h.number) + uintLen(h.gas_limit) + uintLen(h.gas_used) +
         uintLen(h.timestamp) + rlp.bytesLen(h.extra_data) + uintLen(h.base_fee) + uintLen(h.blob_gas_used) + uintLen(h.excess_blob_gas);
+    // Cancun (20 fields): no requests hash; Shanghai (17): no blob fields / beacon root either.
+    if (h.no_requests_hash or h.no_blob_fields) payload -= 33;
+    if (h.no_blob_fields) payload -= 33 + uintLen(h.blob_gas_used) + uintLen(h.excess_blob_gas);
     return rlp.headerLen(payload) + payload;
 }
 
@@ -204,10 +207,20 @@ fn buildUnchecked(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
         .requests_hash = undefined,
         .hash = undefined,
     };
+    // Header layout and system calls per fork (Shanghai: 17 fields, no 4788; Cancun: 20, no
+    // 2935 / requests; Prague+: 21).
+    const cancun = cfg.fork.atLeast(.cancun);
+    const prague = cfg.fork.atLeast(.prague);
+    h.no_blob_fields = !cancun;
+    h.no_requests_hash = !prague;
+    if (!cancun) {
+        h.excess_blob_gas = 0;
+        h.parent_beacon_block_root = @splat(0);
+    }
     const env = blk.blockEnv(cfg, &h, hashes, hashes_base);
 
-    _ = try blk.systemCall(gpa, ar, st, env, blk.beacon_roots_address, &h.parent_beacon_block_root);
-    _ = try blk.systemCall(gpa, ar, st, env, blk.history_storage_address, &h.parent_hash);
+    if (cancun) _ = try blk.systemCall(gpa, ar, st, env, blk.beacon_roots_address, &h.parent_beacon_block_root);
+    if (prague) _ = try blk.systemCall(gpa, ar, st, env, blk.history_storage_address, &h.parent_hash);
 
     // Withdrawals first (their size counts against EIP-7934 too).
     const ws = try ar.dupe(blk.Withdrawal, attrs.withdrawals);
@@ -290,7 +303,7 @@ fn buildUnchecked(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
         for (logs.items) |l| {
             blk.addToBloom(&bloom, &l.address);
             for (l.topics) |t| blk.addToBloom(&bloom, &t);
-            if (std.mem.eql(u8, &l.address, &blk.deposit_contract_address) and l.topics.len > 0 and
+            if (prague and std.mem.eql(u8, &l.address, &blk.deposit_contract_address) and l.topics.len > 0 and
                 std.mem.eql(u8, &l.topics[0], &blk.deposit_event_topic))
                 try blk.depositData(&deposits, ar, l.data);
         }
@@ -310,14 +323,20 @@ fn buildUnchecked(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
     for (ws) |w| try st.addBalance(w.address, @as(u256, w.amount_gwei) * 1_000_000_000);
     st.endTx();
 
-    const wr = try blk.systemCall(gpa, ar, st, env, blk.withdrawal_request_address, "") orelse return error.SystemContractEmpty;
-    if (!wr.ok) return error.SystemContractCallFailed;
-    const cr = try blk.systemCall(gpa, ar, st, env, blk.consolidation_request_address, "") orelse return error.SystemContractEmpty;
-    if (!cr.ok) return error.SystemContractCallFailed;
+    var wr_out: []const u8 = "";
+    var cr_out: []const u8 = "";
+    if (prague) {
+        const wr = try blk.systemCall(gpa, ar, st, env, blk.withdrawal_request_address, "") orelse return error.SystemContractEmpty;
+        if (!wr.ok) return error.SystemContractCallFailed;
+        const cr = try blk.systemCall(gpa, ar, st, env, blk.consolidation_request_address, "") orelse return error.SystemContractEmpty;
+        if (!cr.ok) return error.SystemContractCallFailed;
+        wr_out = wr.output;
+        cr_out = cr.output;
+    }
 
     var requests: std.ArrayList([]const u8) = .empty;
     var req_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    for ([_]struct { t: u8, d: []const u8 }{ .{ .t = 0, .d = deposits.items }, .{ .t = 1, .d = wr.output }, .{ .t = 2, .d = cr.output } }) |req| {
+    for ([_]struct { t: u8, d: []const u8 }{ .{ .t = 0, .d = deposits.items }, .{ .t = 1, .d = wr_out }, .{ .t = 2, .d = cr_out } }) |req| {
         if (req.d.len == 0) continue;
         const one = try ar.alloc(u8, 1 + req.d.len);
         one[0] = req.t;
@@ -385,6 +404,15 @@ test "calcGasLimit follows geth" {
     }
 }
 
+/// Runtime code of the four system contracts (EIP-4788, 2935, 7002, 7251; from EEST
+/// pre-states): test chains and tools that need a buildable Prague genesis.
+pub const system_contract_code = [_]struct { a: Address, hex: []const u8 }{
+    .{ .a = blk.beacon_roots_address, .hex = "3373fffffffffffffffffffffffffffffffffffffffe14604d57602036146024575f5ffd5b5f35801560495762001fff810690815414603c575f5ffd5b62001fff01545f5260205ff35b5f5ffd5b62001fff42064281555f359062001fff015500" },
+    .{ .a = blk.history_storage_address, .hex = "3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500" },
+    .{ .a = blk.withdrawal_request_address, .hex = "3373fffffffffffffffffffffffffffffffffffffffe1460cb5760115f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff146101f457600182026001905f5b5f82111560685781019083028483029004916001019190604d565b909390049250505036603814608857366101f457346101f4575f5260205ff35b34106101f457600154600101600155600354806003026004013381556001015f35815560010160203590553360601b5f5260385f601437604c5fa0600101600355005b6003546002548082038060101160df575060105b5f5b8181146101835782810160030260040181604c02815460601b8152601401816001015481526020019060020154807fffffffffffffffffffffffffffffffff00000000000000000000000000000000168252906010019060401c908160381c81600701538160301c81600601538160281c81600501538160201c81600401538160181c81600301538160101c81600201538160081c81600101535360010160e1565b910180921461019557906002556101a0565b90505f6002555f6003555b5f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff14156101cd57505f5b6001546002828201116101e25750505f6101e8565b01600290035b5f555f600155604c025ff35b5f5ffd" },
+    .{ .a = blk.consolidation_request_address, .hex = "3373fffffffffffffffffffffffffffffffffffffffe1460d35760115f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1461019a57600182026001905f5b5f82111560685781019083028483029004916001019190604d565b9093900492505050366060146088573661019a573461019a575f5260205ff35b341061019a57600154600101600155600354806004026004013381556001015f358155600101602035815560010160403590553360601b5f5260605f60143760745fa0600101600355005b6003546002548082038060021160e7575060025b5f5b8181146101295782810160040260040181607402815460601b815260140181600101548152602001816002015481526020019060030154905260010160e9565b910180921461013b5790600255610146565b90505f6002555f6003555b5f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff141561017357505f5b6001546001828201116101885750505f61018e565b01600190035b5f555f6001556074025ff35b5f5ffd" },
+};
+
 /// Test helper: a genesis state with the system contracts (see `testChain`).
 pub const Chain = struct {
     st: State,
@@ -395,12 +423,7 @@ pub const Chain = struct {
 /// A genesis with funded keys and the four system contracts' code (from
 /// EEST pre-states: 4788, 2935, 7002, 7251).
 pub fn testChain(c: *Chain, ar: Allocator, funded: []const Address) !void {
-    const codes = [_]struct { a: Address, hex: []const u8 }{
-        .{ .a = blk.beacon_roots_address, .hex = "3373fffffffffffffffffffffffffffffffffffffffe14604d57602036146024575f5ffd5b5f35801560495762001fff810690815414603c575f5ffd5b62001fff01545f5260205ff35b5f5ffd5b62001fff42064281555f359062001fff015500" },
-        .{ .a = blk.history_storage_address, .hex = "3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500" },
-        .{ .a = blk.withdrawal_request_address, .hex = "3373fffffffffffffffffffffffffffffffffffffffe1460cb5760115f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff146101f457600182026001905f5b5f82111560685781019083028483029004916001019190604d565b909390049250505036603814608857366101f457346101f4575f5260205ff35b34106101f457600154600101600155600354806003026004013381556001015f35815560010160203590553360601b5f5260385f601437604c5fa0600101600355005b6003546002548082038060101160df575060105b5f5b8181146101835782810160030260040181604c02815460601b8152601401816001015481526020019060020154807fffffffffffffffffffffffffffffffff00000000000000000000000000000000168252906010019060401c908160381c81600701538160301c81600601538160281c81600501538160201c81600401538160181c81600301538160101c81600201538160081c81600101535360010160e1565b910180921461019557906002556101a0565b90505f6002555f6003555b5f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff14156101cd57505f5b6001546002828201116101e25750505f6101e8565b01600290035b5f555f600155604c025ff35b5f5ffd" },
-        .{ .a = blk.consolidation_request_address, .hex = "3373fffffffffffffffffffffffffffffffffffffffe1460d35760115f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1461019a57600182026001905f5b5f82111560685781019083028483029004916001019190604d565b9093900492505050366060146088573661019a573461019a575f5260205ff35b341061019a57600154600101600155600354806004026004013381556001015f358155600101602035815560010160403590553360601b5f5260605f60143760745fa0600101600355005b6003546002548082038060021160e7575060025b5f5b8181146101295782810160040260040181607402815460601b815260140181600101548152602001816002015481526020019060030154905260010160e9565b910180921461013b5790600255610146565b90505f6002555f6003555b5f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff141561017357505f5b6001546001828201116101885750505f61018e565b01600190035b5f555f6001556074025ff35b5f5ffd" },
-    };
+    const codes = system_contract_code;
     c.st = State.init(testing.allocator);
     for (codes) |k| {
         const code = try ar.alloc(u8, k.hex.len / 2);

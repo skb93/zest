@@ -17,7 +17,7 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/chain/genesis.zig` | geth `genesis.json` → spec + alloc state + genesis header (go-ethereum `toBlock` rules; Cancun must be active at genesis) |
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
 | `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`), snap/1 codecs (`snap.zig`) (see known gaps 7, 7b, 7c, 7e). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
-| `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`); user JSON-RPC: `eth.zig` (eth_/net_/web3_ methods, item 5d), `call.zig` (eth_call execution), `chaindata.zig` (receipts + tx-lookup interface: `Mem`, `ChainDb`) |
+| `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`); user JSON-RPC: `eth.zig` (eth_/net_/web3_ methods, item 5d), `call.zig` (eth_call execution), `chaindata.zig` (receipts + tx-lookup interface: `Mem`, `ChainDb`), `debug.zig` (debug_trace* routes, trace guard + caps, item 5g) |
 | `src/node/` | the `zest` node (item 5e): `node.zig` (datadir, servers, p2p, lifecycle, `/metrics` content), `sync.zig` (CL-driven sync driver), `log.zig`, `metrics.zig`, `discovery.zig`, `synctest.zig`; `tools/zest.zig` = the CLI, `tools/nodetest.zig` = `zest-nodetest` |
 | `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider), `rangeproof.zig` (snap range proofs), `snap.zig` (snap/1 state sync driver) — known gaps 7c, 7d, 7e, `handoff.zig` (snap → full-sync hand-off at the pivot; tests in `handoff_test.zig`) |
 | `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-kzgtest` (c-kzg / consensus-spec KZG vectors), `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-rpctest` (user JSON-RPC over HTTP, item 5d), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`, `zest-snap-sync` (snap/1 state sync, item 7e), `zest-tracetest` (geth tracer goldens, item 5f); `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
@@ -364,7 +364,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      blob hashes → latestValidHash null, from header/execution → the parent. forkchoiceUpdatedV3 with
      payloadAttributes applies the forkchoice, then answers -38003 (timestamp ≤ head) or builds and returns a
      payloadId (11-08, see "Block building" below; -32000 + reason if unbuildable). getBlobsV1 → -38005 once the head
-     is Osaka, else nulls; getBlobsV2 → null (no blob pool). safe/finalized must be zero or a known ancestor of
+     is Osaka, else per hash from the blob pool; getBlobsV2 / V3 from the blob pool (item 5g). safe/finalized must be zero or a known ancestor of
      the head (-38002). No reorg-depth limit (-38006 never sent). Client code "ZS" (unregistered), commit from
      `-Dcommit=<8 hex>` (default zeros).
    * **Small src/chain change**: `payload.newPayloadIn` (block built in a caller-kept arena, execution scratch
@@ -471,7 +471,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
        fork's sidecar version (else skipped like an unfitting tx); `Built.blobs: BlobsBundle` = `version` (1 = V1
        for getPayloadV4, 2 = V2 for getPayloadV5), `commitments`, `proofs` (n or 128·n), `blobs`, all copied into the
        job arena in block order; `missing` = blob txs without a sidecar (test switch only).
-     - **For the src/rpc owner** (nothing in src/rpc was changed):
+     - **For the src/rpc owner** (✅ wired 11-08, item 5g; the original call list):
        `engine_getBlobsV1` → `n.pool.blobs.getBlobsV1(ar, hashes) ![]?BlobAndProofV1` (`.blob: *const [131072]u8`,
        `.proof: *const [48]u8`; null per missing hash; keep -38005 once Osaka is active).
        `engine_getBlobsV2` → `n.pool.blobs.getBlobsV2(ar, hashes) !?[]BlobAndProofV2` (`.blob`, `.proofs: *const
@@ -500,8 +500,8 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
        re-injection → 1 (reorg); nonce gaps allowed → 1 (admission).
    * **For a CL to drive zest on a testnet** (missing, in order): a state bootstrap for a real network (genesis
      JSON with a large alloc, or snap/reth export — `zest-engine` only takes an EEST fixture today); SYNCING with
-     download (devp2p, or keep unknown-parent payloads and import when the parent arrives); the blob pool's RPC wiring
-     (core done: see "Blob pool core"; getBlobsV1/V2 + bundle JSON + `onNewHead`/`finalize` calls in `src/rpc`); persistence
+     download (devp2p, or keep unknown-parent payloads and import when the parent arrives); ~~the blob pool's RPC wiring~~
+     (✅ item 5g); persistence
      (`--db` mode for `Node`: superseded by the call list in item 2b; the old note: the tree + changesets reorg on disk, see item 2 — `Node` must commit the
      pre-state with `st.finalizeBase(genesis.number, genesis.hash)` before `Tree.init`, call
      `st.finalizeBlockAs(number, hash)` instead of `finalizeBlock()` for VALID payloads, and map
@@ -607,7 +607,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      cases; estimateGas returning the lower bound → 1 unit test, 618 / 638 (the rest: plain-transfer shortcut or no
      answer); receipts' `cumulativeGasUsed` + 1 → 1 unit test, 621 / 638 (receipts root / gasUsed checks; the
      survivors have no receipts).
-   * Open: eth_getProof / debug_* routes (cores done: item 5e), eth_simulateV1, filters/subscriptions (eth_newFilter, WebSocket),
+   * Open: ~~eth_getProof / debug_* routes~~ (✅ item 5g), eth_simulateV1, filters/subscriptions (eth_newFilter, WebSocket),
      txpool_*, a bloom index for long log ranges (today: per-block header bloom), receipts expiry, concurrent reads,
      `eth_call` failure reasons (the interpreter reports only "failure": the message says "execution halted (out of
      gas or an invalid operation)" where geth names the halt), state-override code is copied into the state arena
@@ -714,13 +714,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      21,686; rpcreplay 21,686 + `zest-engine` 20 / 20; rpctest 21,686; zest-import mainnet-50 ok 50; zest-nodetest
      SIGTERM 20 / 20, SIGKILL 20 / 20; 0 zmm instructions. The user-port HTTP unit test now binds port 0 (a fixed
      48800+ range collided with other agents' tests).
-   * **Proofs / tracers wiring** (requested 11-08; core on branch `worktree-agent-a2562222f7841abbb`, not on main yet):
-     eth_getProof, debug_traceTransaction / traceBlockBy* / traceCall on the user port behind `--http.api …,debug` —
-     to do once it merges (that branch's HANDOFF 5e lists the calls).
-   * **Blob pool wiring** (requested 11-08; the pool is on branch `worktree-agent-a6b6760366f194f9e`, not on main when
-     this landed): getBlobsV1/V2 from `n.pool.blobs`, getPayload `blobsBundle` from `Built.blobs`, `Pool.onNewHead`
-     after fcU moves the head, `Pool.finalize` on a new finalized block, plus an HTTP end-to-end test (network-form
-     blob tx → fcU attributes → getPayloadV5 bundle → getBlobsV2) — still to do once it merges.
+   * ✅ **Proofs / tracers wiring** and ✅ **Blob pool wiring**: done, item 5g (`--http.api …,debug` on `zest`).
    * Open: an inbound listener (Sam's call), discv5, eth/68-only peers in `latest` mode (no number in their Status),
      a reorg of the forward-synced part when the CL's chain differs from the peers' (today: job fails), payload
      building / blob pool unchanged, `zest-engine`
@@ -795,7 +789,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      data out of bounds) reports its static cost; a failing precompile is "out of gas" (geth: its own text for bad
      input); memory-expansion out of gas inside `run` reports the static cost (the expansion is charged in
      `expandMem`, which records nothing).
-   * **RPC wiring (owner of src/rpc)**: `eth_getProof(addr, keys, block)`: state at the block as for eth_getBalance
+   * **RPC wiring (owner of src/rpc)** (✅ done 11-08, item 5g; the original plan): `eth_getProof(addr, keys, block)`: state at the block as for eth_getBalance
      (disk: head only), `const r = try zest.proof.prove(ar, st, addr, slots)`, `zest.proof.writeJson(w, &r,
      key_strings)` (keys: geth accepts ≤ 32-byte hex, echoes the input string). `debug_traceTransaction(hash, {tracer?,
      tracerConfig?, enableMemory, disableStack, disableStorage, enableReturnData, limit})`: find the tx's block + index
@@ -804,6 +798,90 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      index, &t, &ct.log_base or null)`, `st.rollbackBlock()`, `tree.checkout(head)`, `x.writeJson(w)`.
      `debug_traceBlockByNumber/Hash`: the same per index (geth returns `[{txHash, result}]`). `debug_traceCall`: like
      eth_call but through `transaction.applyTraced` (or set `evm.tracer` in `call.zig`).
+5g. ✅ **RPC wiring: blob pool → Engine API, proofs + tracers → user RPC, port-0 test servers (11-08, agent 38)** —
+   `src/rpc/engine.zig`, `src/rpc/eth.zig`, `src/rpc/debug.zig` (new), `src/rpc/call.zig`, `src/rpc/server.zig`,
+   `src/chain/trace.zig` (`blockStart`), `src/chain/builder.zig` (Shanghai/Cancun blocks, `system_contract_code`),
+   `src/node/node.zig` + `tools/zest.zig` (`--http.api`), `tools/engine.zig` (`--http-api`), `tools/rpctest.zig`,
+   `tools/tracetest.zig` (`--rpc`), `tools/nodetest.zig` (disk proofs), `tools/rpcreplay.zig` (ephemeral ports).
+   * **Blob pool → Engine API** (edge cases in the engine.zig header): `engine_getBlobsV1` (≤ 128 hashes else -38004,
+     -38005 once the head is Osaka, per hash `{blob, proof}` from a v0 sidecar in pool or limbo, else null),
+     `engine_getBlobsV2` (`[{blob, proofs[128]}]` or `null` if any hash is missing / only v0), `engine_getBlobsV3`
+     (new, in capabilities: same objects, null per missing position; `getBlobsV2Partial`); getPayloadV4/V5
+     `blobsBundle` = `Built.blobs` (0x-hex commitments / proofs / blobs, block order); forkchoiceUpdated, after the
+     forkchoice is applied: head moved → (memory mode: `tree.checkout(head)` first — setHead alone does not move the
+     state) `pool.onNewHead(st, cfg_of_head, head)`; finalized hash changed → `pool.finalize(st, number)` (disk: the
+     stored, possibly root-mapped hash). Best effort (logged, the fcU answer is unchanged). `eth_sendRawTransaction`
+     unchanged (the pool detects the network form; head's fork passed).
+     Test (unit, "engine: blob txs end to end over HTTP …", Engine API with JWT + user port, both on port 0): per fork
+     Osaka / Prague, three senders: own-version wrapper (2 blobs), other-version wrapper (Osaka: v0 accepted +
+     converted; Prague: v1 refused -32000), own-version (1 blob), canonical type-3 refused; getBlobs before inclusion
+     (Osaka V2 = the blobs + 128 proofs, V1 -38005, a missing hash → V2 null / V3 null at that position; Prague V1 =
+     blob + proof, V2 null), 129 hashes → -38004; fcU + attributes → getPayloadV5 / V4 (other version -38005): bundle
+     counts (n, 128·n / n), blobs = the sent ones in tip order, commitments → the versioned hashes, `blobtx.verify`
+     (KZG) passes; getBlobs with those hashes = the bundle; newPayloadV4 with one hash flipped → INVALID, with the
+     hashes → VALID; limbo holds the included txs; fcU(head) → still in limbo; Osaka: fcU(finalized = block) → limbo
+     freed, V2 null, V3 all null; Prague: fcU back to genesis (reorg) → re-injected into the pool, a new build on the
+     genesis carries the same bundle, V1 serves again.
+     Mutations (each run, then restored): the memory-mode `poolForkchoice` call removed → the blob end-to-end test fails (limbo / reorg re-injection never happens: expected 0 / 3); the guard's size check disabled → the eth getProof/debug test fails (no -32005). Found by the RPC path: the prestate guard indexed past `pre` after tx end shrank it (geth-style removal of untouched entries) — now clamped; `zest-rpctest`'s traceCall-vs-eth_call check found that eth_call of a create returned `0x` (the untraced create carries no output) where geth returns the deployed code: `call.zig` now returns the created account's code.
+   * **`eth_getProof(address, storageKeys, block?)`** (eth.zig): keys as eth_getStorageAt (hex ≤ 32 bytes, else
+     -32602; geth's text), echoed as spelled, ≤ `Options.max_proof_keys` (1024); state as the other state reads (memory:
+     any tree block, checkout + back; disk: the head only, else -32000 "historical state not available"); on both
+     ports (eth namespace).
+   * **`debug_*`** (debug.zig header = the contract): only on the user port and only with `--http.api …,debug`
+     (`eth.Apis`: namespaces eth / net / web3 / debug, default the first three; a disabled namespace → -32601; the
+     Engine API port forwards eth/net/web3 only). `debug_traceTransaction` (canonical tx → checkout parent →
+     `traceTx` → rollbackBlock → checkout head), `debug_traceBlockByNumber/Hash` (`[{txHash, result}]`, one pass:
+     `chain.trace.blockStart` + `applyTraced` per tx with a fresh tracer, log base from the stored receipts),
+     `debug_traceCall` (eth_call's `prepare` / gas cap / overrides via `call.executeTraced`, which also settles the
+     refund + tip so prestate diff mode sees them). Config: struct logger fields, `tracer` callTracer /
+     prestateTracer (+ tracerConfig), `timeout` (Go duration, can only lower the limit), unknown tracer → -32000
+     "tracer not found". **Limits**: a guard tracer wraps the real one — clock every 256 opcodes (abort via the hook's
+     error → rollback → -32000 "execution timeout"; also between a block's txs), size after every hook (struct log
+     entries ≤ `trace_max_entries` 1 M, bytes ≤ `trace_max_bytes` 128 MiB: the logger's estimate, call frames / logs
+     / prestate accounts + code + slots by the guard), the JSON through a capped writer → -32005 "trace too large".
+     Disk mode: historical traces → "historical state not available"; traceCall at the head works.
+     Unit test "eth: getProof … and debug_* …": proofs verified (`proof.verifyAccount`) at latest / block 1 / absent
+     account, key errors, key cap; namespace gate (default off, never on the Engine API port, net off → -32601);
+     callTracer = in-process traceTx JSON, gas = receipt; struct logger (SSTORE storage, LOG1); prestate diff (slot 0
+     0 → 3); blocks = per-tx traces, empty block `[]`, genesis / unknown errors; traceCall output at latest, with a
+     stateDiff override, at block 1, struct logs; caps (entries 3 → -32005 for tx and block, bytes 300 → -32005 for
+     callTracer + prestate, `limit` truncates without error), timeout 0 s on an infinite loop → "execution timeout",
+     timeout 0 between block txs; state at the head afterwards.
+   * **zest-rpctest** (now also, default on, `--no-debug` skips): eth_getProof for every postState account (all its
+     fixture slots, keys echoed) + every removed pre account, verified against the head root and = postState, one
+     proof at earliest; every tx's debug_traceTransaction(callTracer, withLog) = in-process `traceTx` (byte-equal after
+     re-serialization), top frame gasUsed / error = the receipt; every block's debug_traceBlockByNumber = the per-tx
+     traces; per case the first tx under the struct logger (gas / failed = receipt, or -32005) and prestate diff mode;
+     debug_traceCall output = eth_call for the `--estimates` txs. Results (whole Osaka `blockchain_tests_engine`, 2 workers, 127.0.0.1:49200–49299, ~20 min): 935,388 HTTP
+     requests; **316,722 eth_getProof accounts (+854,586 slots) verified** against head roots; **24,784 / 24,785 txs'
+     callTracer traces = the in-process replay and the receipts**, 22,888 / 22,889 block traces = the per-tx traces;
+     struct logger 20,373 (+17 over the size cap → -32005), prestate diff 20,390, traceCall 21,837. The one block not
+     traced is `stStaticCall/static_Return50000_2`: its callTracer JSON is **5,009,200,385 bytes** (measured in
+     process), so -32005 is the right answer — that full run reported it as 21,685 / 21,686; the tool now accepts
+     -32005 when the in-process reference is ≥ ¼ of the cap (the guard's estimate is checked against it) and counts
+     it: that directory then passes 434 / 434 (re-run after the change; the full run was not repeated).
+   * **Goldens through the RPC**: `zest-tracetest --rpc` builds a node whose genesis is the golden's alloc (number /
+     gas limit / base fee of the context, gas used = target), sends the tx over HTTP, builds the block in process
+     (the builder now also makes Shanghai (17-field, no 4788) and Cancun (20-field, no 2935 / requests) blocks — the
+     Engine API still builds Prague+ only), imports it via newPayloadV2/3/4 and asks debug_traceTransaction over HTTP:
+     **7 / 7** native goldens exact (Shanghai create_create, Cancun blob_tx ×2 + suicide_cancun, Prague 7702 ×3).
+   * **zest-nodetest** (disk mode, the real binary): eth_getProof of every postState account at latest verified
+     against the latest state root after each restart, and at earliest → "historical state not available". Osaka `osaka/` with `--cases 10 --kill term --port-base 49250`: 6 / 6 runnable cases, 12 restarts, 118 accounts + 466 slots, **118 disk proofs verified**.
+   * **Flaky unit tests**: every server unit test binds port 0 and reads `Server.port` back (`server.zig`
+     `startTestServer` was 48690–48699; the eth and engine HTTP tests already / now use 0). The 413 check now sends
+     only a head declaring 4,9xx bytes > `max_body` 4096 (`Client.sendRaw` + `readResponse`, new): the server
+     answers 413 from the declared length and closes without unread request bytes, so it never RSTs (the body-sending
+     form depended on the server reading the whole body in one read before closing; the old "expected 413, got 200"
+     was the fixed-port collision: another run's server with a 5 MiB limit answered); then EOF is checked.
+     `zest-rpcreplay` defaults to ephemeral ports too (`--port-base 0`; `--node` passes `--port 0` to zest-engine and
+     reads the port from its "listening on" log line). 30 consecutive runs: `zig build unit` with the rpc filters (eth:, engine:, server:, debug:, jsonrpc:, jwt:, chaindata:, call: — 28 tests), a fresh compile per run, while blocktest / enginetest / buildtest / rpcreplay / nodetest / ReleaseFast builds ran on the same two cores: **30 / 30 runs, 28 / 28 each**.
+   * Gates at commit (ReleaseFast, `nice -n 19 taskset -c 18,22`, on 2507c64 + this work): `zig build test
+     -Dvectors=…` 225 / 226 — the one failure is `sync.handoff_test` "…follow the head; restarts", a known agent-36
+     bug on 2507c64 (not touched here; the coordinator reset main to b8e6bfc meanwhile); blocktest `--verify-root
+     --witness` 21,667 / 21,667; enginetest `--verify-root --negative` 21,686 / 21,686; buildtest `--synthetic-blobs`
+     21,686 + 240 / 240 VALID; rpcreplay 21,686 / 21,686 + zest-engine 20 / 20 (ephemeral ports); rpctest 21,685 /
+     21,686 + the cap case above; nodetest SIGTERM 6 / 6 (osaka/ has 6 runnable files); zest-import mainnet-50 ok 50;
+     tracetest 7 / 7 and `--rpc` 7 / 7; 0 zmm instructions.
 6. Perf: cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
    Interpreter: the per-op loop is ~30 instructions for ADD (fetch, 8-byte op-table entry, one stack
    compare, gas, jump table); what is left is block-level analysis (static gas / stack bounds per

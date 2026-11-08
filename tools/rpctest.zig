@@ -33,6 +33,22 @@
 //!     `eth_call` with gas E succeeds, and with E − 1 fails (counted; any
 //!     success at E − 1 is reported as non-monotone, not a failure: execution
 //!     that depends on the gas limit, e.g. a GAS opcode or 63/64 forwarding);
+//!   * proofs + traces (the `debug` namespace on; `--no-debug` skips them):
+//!     `eth_getProof` at `latest` for every `postState` account with all its
+//!     listed slots (keys as the fixture spells them) and for every `pre`
+//!     account missing from `postState` — each verified with
+//!     `proof.verifyAccount` against the head's state root, values equal to
+//!     `postState` (code hash = keccak(code)), keys echoed; the first `pre`
+//!     account at `earliest` against the genesis root. Every tx:
+//!     `debug_traceTransaction(callTracer, withLog)` = the in-process reference
+//!     (`chain.trace.traceTx` from the parent state, as `zest-blocktest
+//!     --trace` replays it), its top frame's gasUsed / error = the receipt's;
+//!     every block: `debug_traceBlockByNumber` (same config) = `[{txHash,
+//!     result}]` with each result = that tx's traceTransaction; the first tx of
+//!     the case under the struct logger (gas / failed = the receipt, or -32005
+//!     past the size cap) and the prestateTracer (diffMode); for the
+//!     `--estimates` txs `debug_traceCall(callTracer)` at the parent: its
+//!     `output` = eth_call's result when both succeed;
 //!   * finally (in process) the node's state is still the head's (state root,
 //!     `tree.at == head`): no query left anything behind.
 
@@ -78,6 +94,17 @@ const Ctx = struct {
     n_call_ok: Counter = .init(0),
     n_minus1_fail: Counter = .init(0),
     n_nonmono: Counter = .init(0),
+    debug: bool = true,
+    n_proofs: Counter = .init(0),
+    n_proof_slots: Counter = .init(0),
+    n_traced: Counter = .init(0),
+    n_block_traces: Counter = .init(0),
+    n_struct: Counter = .init(0),
+    n_struct_cap: Counter = .init(0),
+    n_prestate: Counter = .init(0),
+    n_trace_calls: Counter = .init(0),
+    n_trace_cap: Counter = .init(0),
+    n_trace_cap_bytes: Counter = .init(0),
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -89,6 +116,7 @@ pub fn main(init: std.process.Init) !void {
     var threads_n: ?usize = null;
     var port_base: u16 = 48800;
     var estimates: usize = 4;
+    var no_debug = false;
     var files: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -104,6 +132,8 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--port-base")) {
             i += 1;
             port_base = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--no-debug")) {
+            no_debug = true;
         } else if (std.mem.eql(u8, a, "--estimates")) {
             i += 1;
             estimates = try std.fmt.parseInt(usize, args[i], 10);
@@ -112,18 +142,21 @@ pub fn main(init: std.process.Init) !void {
     fx.sortPaths(files.items);
     const fork_id = try fx.parseFork(fork);
     const n = @min(threads_n orelse (std.Thread.getCpuCount() catch 2), 48);
-    if (port_base < 48800 or port_base + n > 48900) {
-        std.debug.print("ports must stay in 48800..48899 (base {d}, {d} workers)\n", .{ port_base, n });
+    if (port_base < 1024 or @as(usize, port_base) + 100 > 65536 or n > 100) {
+        std.debug.print("ports port-base..port-base+99 (base {d}, {d} workers)\n", .{ port_base, n });
         std.process.exit(2);
     }
     const per_file = try arena.alloc(Stats, files.items.len);
     @memset(per_file, .{});
-    var ctx: Ctx = .{ .io = io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .port_base = port_base, .workers = n, .estimates = estimates, .per_file = per_file };
+    var ctx: Ctx = .{ .io = io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .port_base = port_base, .workers = n, .estimates = estimates, .per_file = per_file, .debug = !no_debug };
     const threads = try arena.alloc(std.Thread, n);
     for (threads, 0..) |*t, w| t.* = try std.Thread.spawn(.{ .stack_size = 256 << 20 }, worker, .{ &ctx, w });
     for (threads) |t| t.join();
     std.debug.print("http: {d} requests, {d} server start/stops; accounts {d} (+{d} slots) at latest, {d} pre accounts at earliest; blocks {d}, txs {d}, receipts {d} (vs receiptsRoot + re-execution), logs {d}; estimateGas {d} answered ({d} errors), eth_call at estimate ok {d}, at estimate-1 failing {d}, non-monotone {d}\n", .{
         ctx.n_requests.raw, ctx.n_servers.raw, ctx.n_accounts.raw, ctx.n_slots.raw, ctx.n_earliest.raw, ctx.n_blocks.raw, ctx.n_txs.raw, ctx.n_receipts.raw, ctx.n_logs.raw, ctx.n_est.raw, ctx.n_est_err.raw, ctx.n_call_ok.raw, ctx.n_minus1_fail.raw, ctx.n_nonmono.raw,
+    });
+    if (ctx.debug) std.debug.print("eth_getProof: {d} accounts (+{d} slots) verified against the head root; debug_traceTransaction (callTracer) {d} txs = in-process traceTx + receipts; debug_traceBlockByNumber {d} blocks = per-tx traces; struct logger {d} (+{d} over the size cap: -32005); prestateTracer {d}; debug_traceCall {d}; blocks over the trace size cap {d} (-32005; largest reference trace {d} bytes)\n", .{
+        ctx.n_proofs.raw, ctx.n_proof_slots.raw, ctx.n_traced.raw, ctx.n_block_traces.raw, ctx.n_struct.raw, ctx.n_struct_cap.raw, ctx.n_prestate.raw, ctx.n_trace_calls.raw, ctx.n_trace_cap.raw, ctx.n_trace_cap_bytes.raw,
     });
     try fx.report(io, arena, files.items, per_file, "blockchain_tests_engine/", fork, verbose);
 }
@@ -132,7 +165,7 @@ fn worker(ctx: *Ctx, w: usize) void {
     var ports_buf: [100]u16 = undefined;
     var np: usize = 0;
     var p: usize = ctx.port_base + w;
-    while (p < 48900) : (p += ctx.workers) {
+    while (p < @as(usize, ctx.port_base) + 100) : (p += ctx.workers) {
         ports_buf[np] = @intCast(p);
         np += 1;
     }
@@ -287,6 +320,8 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: zest.chain.spec.Ch
     }
     if (!std.ascii.eqlIgnoreCase(try std.fmt.allocPrint(ar, "0x{x}", .{&node.tree.head}), t.get("lastblockhash").?.string)) return "head != lastblockhash after import";
 
+    if (ctx.debug) node.user_opts.apis.debug = true;
+    node.user_opts.max_proof_keys = 1 << 20; // fixture accounts may list thousands of slots (one proof call each)
     // The user RPC server for this case.
     var address: std.Io.net.IpAddress = undefined;
     const server = for (ports) |port| {
@@ -317,6 +352,10 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: zest.chain.spec.Ch
 
     if (try checkBlocks(ctx, &r, ar, node, pre)) |why| return why;
     if (try checkEstimates(ctx, &r, ar, node)) |why| return why;
+    if (ctx.debug) {
+        if (try checkProofs(ctx, &r, ar, node, pre, post)) |why| return why;
+        if (try checkTraces(ctx, &r, ar, node)) |why| return why;
+    }
 
     server.stop();
     server_up = false;
@@ -581,5 +620,222 @@ fn checkEstimates(ctx: *Ctx, r: *Rpc, ar: Allocator, node: *Node) !?[]const u8 {
             }
         }
     }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// eth_getProof + debug_trace*
+
+fn hexList(ar: Allocator, v: json.Value) ![]const []const u8 {
+    if (v != .array) return error.NotAnArray;
+    const out = try ar.alloc([]const u8, v.array.items.len);
+    for (v.array.items, out) |x, *o| o.* = try fx.hexBytes(ar, x.string);
+    return out;
+}
+
+/// The RPC's proof object back into a `proof.AccountProof`.
+fn parseProof(ar: Allocator, v: json.Value) !zest.proof.AccountProof {
+    const o = v.object;
+    var r: zest.proof.AccountProof = .{
+        .address = try fx.hexAddr(str(o.get("address")).?),
+        .account_proof = try hexList(ar, o.get("accountProof").?),
+        .balance = try num(o.get("balance")),
+        .code_hash = try fx.hexHash(str(o.get("codeHash")).?),
+        .nonce = @intCast(try num(o.get("nonce"))),
+        .storage_hash = try fx.hexHash(str(o.get("storageHash")).?),
+    };
+    const sp = o.get("storageProof").?.array.items;
+    const out = try ar.alloc(zest.proof.StorageProof, sp.len);
+    for (sp, out) |x, *d| {
+        d.* = .{ .key = P.u256ToBytes(try fx.hexU256(str(x.object.get("key")).?)), .value = try num(x.object.get("value")), .proof = try hexList(ar, x.object.get("proof").?) };
+    }
+    r.storage_proof = out;
+    return r;
+}
+
+fn checkProofs(ctx: *Ctx, r: *Rpc, ar: Allocator, node: *Node, pre: json.ObjectMap, post: json.ObjectMap) !?[]const u8 {
+    const root = node.tree.header(node.tree.head).?.state_root;
+    const Acct = struct { addr: []const u8, a: ?json.ObjectMap };
+    var accts: std.ArrayList(Acct) = .empty;
+    var it = post.iterator();
+    while (it.next()) |kv| try accts.append(ar, .{ .addr = kv.key_ptr.*, .a = kv.value_ptr.object });
+    var pit = pre.iterator();
+    while (pit.next()) |kv| if (post.get(kv.key_ptr.*) == null) try accts.append(ar, .{ .addr = kv.key_ptr.*, .a = null });
+    var i: usize = 0;
+    while (i < accts.items.len) : (i += 16) {
+        const chunk = accts.items[i..@min(accts.items.len, i + 16)];
+        var calls: std.ArrayList([2][]const u8) = .empty;
+        for (chunk) |c| {
+            var keys: std.ArrayList(u8) = .empty;
+            try keys.append(ar, '[');
+            if (c.a) |a| {
+                var sit = a.get("storage").?.object.iterator();
+                var k: usize = 0;
+                while (sit.next()) |kv| : (k += 1) try keys.print(ar, "{s}\"{s}\"", .{ if (k == 0) "" else ",", kv.key_ptr.* });
+            }
+            try keys.append(ar, ']');
+            try calls.append(ar, .{ "eth_getProof", try std.fmt.allocPrint(ar, "[\"{s}\",{s},\"latest\"]", .{ c.addr, keys.items }) });
+        }
+        const resp = try r.batch(calls.items);
+        for (resp, chunk, 0..) |x, c, k| {
+            const v = result(x) orelse return try fail(ar, "eth_getProof({s}): {f}", .{ calls.items[k][1], json.fmt(x, .{}) });
+            const pr = try parseProof(ar, v);
+            zest.proof.verifyAccount(root, &pr) catch |e| return try fail(ar, "eth_getProof {s}: {t} against the head root", .{ c.addr, e });
+            if (!std.mem.eql(u8, &pr.address, &try fx.hexAddr(c.addr))) return try fail(ar, "eth_getProof {s}: address", .{c.addr});
+            if (c.a) |a| {
+                if (pr.balance != try fx.hexU256(a.get("balance").?.string) or pr.nonce != try fx.hexU256(a.get("nonce").?.string)) return try fail(ar, "eth_getProof {s}: balance / nonce != postState", .{c.addr});
+                const code = try fx.hexBytes(ar, a.get("code").?.string);
+                if (!std.mem.eql(u8, &pr.code_hash, &P.keccak(code))) return try fail(ar, "eth_getProof {s}: codeHash != keccak(postState code)", .{c.addr});
+                const sv = v.object.get("storageProof").?.array.items;
+                var sit = a.get("storage").?.object.iterator();
+                var si: usize = 0;
+                while (sit.next()) |kv| : (si += 1) {
+                    if (!std.mem.eql(u8, sv[si].object.get("key").?.string, kv.key_ptr.*)) return try fail(ar, "eth_getProof {s}: key {s} not echoed as spelled", .{ c.addr, kv.key_ptr.* });
+                    if (pr.storage_proof[si].value != try fx.hexU256(kv.value_ptr.string)) return try fail(ar, "eth_getProof {s}: slot {s} != postState", .{ c.addr, kv.key_ptr.* });
+                }
+                _ = ctx.n_proof_slots.fetchAdd(si, .monotonic);
+            } else if (pr.balance != 0 or pr.nonce != 0 or !std.mem.eql(u8, &pr.code_hash, &P.empty_code_hash)) return try fail(ar, "eth_getProof {s}: deleted account not empty", .{c.addr});
+            _ = ctx.n_proofs.fetchAdd(1, .monotonic);
+        }
+    }
+    // One historical proof: the first pre account at the genesis.
+    var first = pre.iterator();
+    if (first.next()) |kv| {
+        const v = result(try r.call("eth_getProof", try std.fmt.allocPrint(ar, "[\"{s}\",[],\"earliest\"]", .{kv.key_ptr.*}))) orelse return "eth_getProof at earliest: error";
+        const pr = try parseProof(ar, v);
+        const groot = node.tree.header(node.tree.base).?.state_root;
+        zest.proof.verifyAccount(groot, &pr) catch |e| return try fail(ar, "eth_getProof {s} at earliest: {t}", .{ kv.key_ptr.*, e });
+        if (pr.balance != try fx.hexU256(kv.value_ptr.object.get("balance").?.string)) return "eth_getProof at earliest: balance != pre";
+        _ = ctx.n_proofs.fetchAdd(1, .monotonic);
+    }
+    return null;
+}
+
+/// Parse + re-serialize (key order kept): a canonical text for comparisons.
+fn canon(ar: Allocator, text: []const u8) ![]const u8 {
+    return json.Stringify.valueAlloc(ar, try json.parseFromSliceLeaky(json.Value, ar, text, .{}), .{});
+}
+
+/// In-process reference: tx `index` of `n` from its parent state under the callTracer (withLog).
+fn referenceCallTrace(ar: Allocator, node: *Node, n: *const zest.chain.tree.Node, index: usize) ![]const u8 {
+    node.enter();
+    defer node.leave();
+    const cfg = node.spec.configAt(n.header.timestamp) orelse return error.UnsupportedFork;
+    try node.tree.checkout(n.header.parent_hash);
+    defer node.tree.checkout(node.tree.head) catch {};
+    const anc = try node.tree.ancestry(ar, n.header.parent_hash);
+    var ct: zest.evm.tracer.CallTracer = .{ .ar = ar, .cfg = .{ .with_log = true } };
+    const t = ct.tracer();
+    const o = zest.chain.trace.traceTx(std.heap.smp_allocator, ar, &cfg, node.st, &n.block.?, anc.hashes, anc.base, index, &t, &ct.log_base);
+    try node.st.rollbackBlock();
+    _ = try o;
+    var out: std.Io.Writer.Allocating = .init(ar);
+    try ct.writeJson(&out.writer);
+    return out.written();
+}
+
+const GasOk = struct { gas: u64, ok: bool };
+
+/// A -32005 "trace too large" for block `n` is acceptable when the in-process
+/// reference traces of its txs (callTracer JSON) total ≥ a quarter of the cap.
+fn capOk(ctx: *Ctx, ar: Allocator, node: *Node, n: *const zest.chain.tree.Node, v: json.Value, ntx: usize) !bool {
+    const e = v.object.get("error") orelse return false;
+    if (e.object.get("code").?.integer != zest.rpc.jsonrpc.limit_exceeded) return false;
+    var total: usize = 0;
+    for (0..ntx) |i| total += (try referenceCallTrace(ar, node, n, i)).len;
+    if (ctx.verbose) std.debug.print("trace cap: block {d}, reference callTracer JSON {d} bytes (cap {d})\n", .{ n.header.number, total, node.user_opts.trace_max_bytes });
+    if (total < node.user_opts.trace_max_bytes / 4) return false;
+    _ = ctx.n_trace_cap.fetchAdd(1, .monotonic);
+    _ = ctx.n_trace_cap_bytes.fetchMax(total, .monotonic);
+    return true;
+}
+
+fn receiptGas(ar: Allocator, node: *Node, n: *const zest.chain.tree.Node) ![]const GasOk {
+    const encs = try node.chain.receipts(ar, n.header.hash) orelse return error.NoReceipts;
+    const out = try ar.alloc(GasOk, encs.len);
+    var prev: u64 = 0;
+    for (encs, out) |e, *o| {
+        const rc = try zest.rpc.chaindata.decodeReceipt(ar, e);
+        o.* = .{ .gas = rc.cumulative_gas - prev, .ok = rc.status };
+        prev = rc.cumulative_gas;
+    }
+    return out;
+}
+
+fn checkTraces(ctx: *Ctx, r: *Rpc, ar: Allocator, node: *Node) !?[]const u8 {
+    const blocks = try canonicalBlocks(ar, node);
+    const cfg_call = "{\"tracer\":\"callTracer\",\"tracerConfig\":{\"withLog\":true}}";
+    var first_tx = true;
+    for (blocks) |n| {
+        const b = &n.block.?;
+        const rg = try receiptGas(ar, node, n);
+        const bv = try r.call("debug_traceBlockByNumber", try std.fmt.allocPrint(ar, "[\"0x{x}\",{s}]", .{ n.header.number, cfg_call }));
+        const bres = result(bv) orelse {
+            // Over the per-request size cap: allowed only when the real trace is large (the
+            // guard's estimate may be pessimistic, but within 4x of the in-process JSON).
+            if (try capOk(ctx, ar, node, n, bv, b.txs.len)) continue;
+            return try fail(ar, "debug_traceBlockByNumber {d}: {f}", .{ n.header.number, json.fmt(bv, .{}) });
+        };
+        if (bres != .array or bres.array.items.len != b.txs.len) return try fail(ar, "debug_traceBlockByNumber {d}: {d} results, {d} txs", .{ n.header.number, if (bres == .array) bres.array.items.len else 0, b.txs.len });
+        for (b.txs, 0..) |*d, i| {
+            const hp = try std.fmt.allocPrint(ar, "[\"0x{x}\",{s}]", .{ &d.hash, cfg_call });
+            const tv = try r.call("debug_traceTransaction", hp);
+            const tres = result(tv) orelse return try fail(ar, "debug_traceTransaction 0x{x}: {f}", .{ &d.hash, json.fmt(tv, .{}) }); // (a block under the cap: each tx is too)
+            const got = try json.Stringify.valueAlloc(ar, tres, .{});
+            const want = try canon(ar, try referenceCallTrace(ar, node, n, i));
+            if (!std.mem.eql(u8, got, want)) return try fail(ar, "block {d} tx {d}: debug_traceTransaction != in-process traceTx\n     rpc: {s}\n     ref: {s}", .{ n.header.number, i, got, want });
+            // vs the receipt.
+            const top = tres.object;
+            const gas: u64 = @intCast(try num(top.get("gasUsed")));
+            if (gas != rg[i].gas) return try fail(ar, "block {d} tx {d}: callTracer gasUsed {d}, receipt {d}", .{ n.header.number, i, gas, rg[i].gas });
+            if ((top.get("error") == null) != rg[i].ok) return try fail(ar, "block {d} tx {d}: callTracer error vs receipt status {any}", .{ n.header.number, i, rg[i].ok });
+            // The block trace entry.
+            const e = bres.array.items[i].object;
+            if (!std.mem.eql(u8, &try fx.hexHash(str(e.get("txHash")).?), &d.hash)) return try fail(ar, "block {d} trace {d}: txHash", .{ n.header.number, i });
+            if (!std.mem.eql(u8, try json.Stringify.valueAlloc(ar, e.get("result").?, .{}), got)) return try fail(ar, "block {d} tx {d}: traceBlockByNumber entry != traceTransaction", .{ n.header.number, i });
+            _ = ctx.n_traced.fetchAdd(1, .monotonic);
+
+            if (first_tx) {
+                first_tx = false;
+                const sv = try r.call("debug_traceTransaction", try std.fmt.allocPrint(ar, "[\"0x{x}\"]", .{&d.hash}));
+                if (result(sv)) |sr| {
+                    const so = sr.object;
+                    if (so.get("gas").?.integer != rg[i].gas) return try fail(ar, "block {d} tx {d}: struct logger gas {d}, receipt {d}", .{ n.header.number, i, so.get("gas").?.integer, rg[i].gas });
+                    if (so.get("failed").?.bool == rg[i].ok) return try fail(ar, "block {d} tx {d}: struct logger failed vs status", .{ n.header.number, i });
+                    _ = ctx.n_struct.fetchAdd(1, .monotonic);
+                } else {
+                    const code = sv.object.get("error").?.object.get("code").?.integer;
+                    if (code != zest.rpc.jsonrpc.limit_exceeded) return try fail(ar, "struct logger: {f}", .{json.fmt(sv, .{})});
+                    _ = ctx.n_struct_cap.fetchAdd(1, .monotonic);
+                }
+                const pv = try r.call("debug_traceTransaction", try std.fmt.allocPrint(ar, "[\"0x{x}\",{{\"tracer\":\"prestateTracer\",\"tracerConfig\":{{\"diffMode\":true}}}}]", .{&d.hash}));
+                const pres = result(pv) orelse return try fail(ar, "prestateTracer: {f}", .{json.fmt(pv, .{})});
+                if (pres.object.get("pre") == null or pres.object.get("post") == null) return "prestateTracer diffMode: no pre/post";
+                _ = ctx.n_prestate.fetchAdd(1, .monotonic);
+            }
+        }
+        _ = ctx.n_block_traces.fetchAdd(1, .monotonic);
+    }
+    // debug_traceCall = eth_call for the first `--estimates` txs.
+    var done: usize = 0;
+    for (blocks) |n| for (n.block.?.txs) |*d| {
+        if (done >= ctx.estimates) return null;
+        done += 1;
+        const at = try std.fmt.allocPrint(ar, "\"0x{x}\"", .{n.header.number - 1});
+        const obj = try writeCallObject(ar, d, d.tx.gas_limit);
+        const tv = try r.call("debug_traceCall", try std.fmt.allocPrint(ar, "[{s},{s},{{\"tracer\":\"callTracer\"}}]", .{ obj, at }));
+        const cv = try r.call("eth_call", try std.fmt.allocPrint(ar, "[{s},{s}]", .{ obj, at }));
+        const tres = result(tv) orelse {
+            // Same refusal as eth_call (invalid message), else a failure.
+            const capped = if (tv.object.get("error")) |e| e.object.get("code").?.integer == zest.rpc.jsonrpc.limit_exceeded else false;
+            if (result(cv) != null and !capped) return try fail(ar, "debug_traceCall failed where eth_call succeeded: {f}", .{json.fmt(tv, .{})});
+            continue;
+        };
+        if (result(cv)) |c| if (tres.object.get("error") == null) {
+            const out = str(tres.object.get("output")) orelse "0x";
+            if (!std.ascii.eqlIgnoreCase(out, c.string)) return try fail(ar, "debug_traceCall output {s} != eth_call {s}", .{ out, c.string });
+        };
+        _ = ctx.n_trace_calls.fetchAdd(1, .monotonic);
+    };
     return null;
 }

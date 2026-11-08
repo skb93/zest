@@ -41,7 +41,7 @@
 //!  * `eth_call(tx, block?, stateOverrides?, blockOverrides?)`: see
 //!    `call.zig` for the execution rules. Gas defaults to `Options.gas_cap`
 //!    (50M; 2^24 under Osaka, EIP-7825) and is clamped to it. Success → the
-//!    return data; revert → error 3 "execution reverted[: reason]" with `data`
+//!    return data (a create: the deployed code, as geth); revert → error 3 "execution reverted[: reason]" with `data`
 //!    = the revert data; exceptional halt → -32000; invalid message (fees,
 //!    funds, intrinsic gas, …) → -32000 with geth's text. State overrides:
 //!    `balance`, `nonce`, `code`, `state` (in memory only), `stateDiff`; block
@@ -81,6 +81,17 @@
 //!    checked before its receipts are read.
 //!  * `eth_sendRawTransaction`: the pool (`engine.Node.sendRawTransaction`);
 //!    rejections → -32000 with the pool's reason as the message.
+//!  * `eth_getProof(address, storageKeys, block?)` (EIP-1186, geth's object):
+//!    the state at the block as for eth_getBalance (disk mode: the head only,
+//!    else -32000 "historical state not available"); keys as for
+//!    eth_getStorageAt (hex, ≤ 32 bytes, else -32602), echoed as spelled,
+//!    ≤ `max_proof_keys` (1024, else -32602); an absent account / slot gets
+//!    an exclusion proof with zero values (`proof.zig`).
+//!  * `debug_*` (only when `Options.apis.debug`, `--http.api …,debug`; never on
+//!    the Engine API port): `debug.zig`.
+//!
+//! Namespaces: the user port serves `Options.apis` (`--http.api`, default
+//! eth,net,web3); a method of a disabled namespace → -32601.
 
 const std = @import("std");
 const json = std.json;
@@ -99,6 +110,8 @@ const precompiles = @import("../evm/precompiles.zig");
 const engine = @import("engine.zig");
 const rpc = @import("jsonrpc.zig");
 const call_mod = @import("call.zig");
+const debug = @import("debug.zig");
+const proof = @import("../proof.zig");
 const chaindata = @import("chaindata.zig");
 const Receipt = chaindata.Receipt;
 const Node = engine.Node;
@@ -128,6 +141,51 @@ pub const Options = struct {
     /// repeated executions (checked between runs; one run is bounded by
     /// `gas_cap`, the interpreter has no preemption) → -32000 "execution timeout".
     call_timeout_ms: u64 = 5000,
+    /// Namespaces served on the user port (`--http.api`; the Engine API port
+    /// always serves eth / net / web3 and never debug).
+    apis: Apis = .{},
+    /// eth_getProof: storage keys per request.
+    max_proof_keys: usize = 1024,
+    /// debug_trace*: per request, struct-log entries and result bytes (else
+    /// -32005; struct logs: the logger's own JSON size estimate while tracing,
+    /// call frames / prestate accounts estimated by the guard, the final JSON
+    /// written through a capped writer).
+    trace_max_entries: usize = 1_000_000,
+    trace_max_bytes: usize = 128 << 20,
+};
+
+/// JSON-RPC namespaces of the user port.
+pub const Apis = struct {
+    eth: bool = true,
+    net: bool = true,
+    web3: bool = true,
+    debug: bool = false,
+
+    /// `--http.api` list: comma separated names out of eth, net, web3, debug.
+    pub fn parse(list: []const u8) error{UnknownApi}!Apis {
+        var a: Apis = .{ .eth = false, .net = false, .web3 = false, .debug = false };
+        var it = std.mem.tokenizeScalar(u8, list, ',');
+        while (it.next()) |raw| {
+            const name = std.mem.trim(u8, raw, " ");
+            inline for (@typeInfo(Apis).@"struct".field_names) |f| {
+                if (std.mem.eql(u8, name, f)) {
+                    @field(a, f) = true;
+                    break;
+                }
+            } else return error.UnknownApi;
+        }
+        return a;
+    }
+
+    /// Is `method` in an enabled namespace?
+    pub fn allows(a: Apis, method: []const u8) bool {
+        const us = std.mem.indexOfScalar(u8, method, '_') orelse return false;
+        const ns = method[0..us];
+        inline for (@typeInfo(Apis).@"struct".field_names) |f| {
+            if (std.mem.eql(u8, ns, f)) return @field(a, f);
+        }
+        return false;
+    }
 };
 
 /// Limits of the user port (no authentication): request body and JSON-RPC
@@ -135,11 +193,11 @@ pub const Options = struct {
 pub const user_max_body: usize = 5 << 20;
 pub const user_limits: rpc.Limits = .{ .max_batch = 100, .max_depth = 32 };
 
-fn nowNs(io: std.Io) i96 {
+pub fn nowNs(io: std.Io) i96 {
     return std.Io.Clock.awake.now(io).nanoseconds;
 }
 
-const timeout_message = "execution timeout";
+pub const timeout_message = "execution timeout";
 
 /// Per-node caches of the user RPC (owned by `engine.Node`).
 pub const Cache = struct {
@@ -162,7 +220,7 @@ fn userCall(ctx: *anyopaque, ar: Allocator, method: []const u8, params: []const 
     const t0 = nowNs(n.io);
     n.enter();
     defer n.leave();
-    const o = dispatch(n, ar, method, params) catch |e| {
+    const o = dispatchUser(n, ar, method, params) catch |e| {
         n.recordCall(method, t0, true);
         return internal(e);
     };
@@ -223,9 +281,20 @@ pub const Method = enum {
     eth_getBlockReceipts,
     eth_getLogs,
     eth_sendRawTransaction,
+    eth_getProof,
 };
 
-/// Null: not a user method. Must be called with `n.mutex` held.
+/// The user port: the namespaces `n.user_opts.apis` enables (`debug_` → `debug.zig`).
+/// Null: not a method there. Lock held.
+pub fn dispatchUser(n: *Node, ar: Allocator, method: []const u8, params: []const json.Value) !?Outcome {
+    if (!n.user_opts.apis.allows(method)) return null;
+    if (std.mem.startsWith(u8, method, "debug_")) return debug.dispatch(n, ar, method, params);
+    return dispatch(n, ar, method, params);
+}
+
+/// eth_ / net_ / web3_ methods (the Engine API port forwards here: all of
+/// them, whatever `apis` says). Null: not such a method. Must be called with
+/// `n.mutex` held.
 pub fn dispatch(n: *Node, ar: Allocator, method: []const u8, params: []const json.Value) !?Outcome {
     const m = std.meta.stringToEnum(Method, method) orelse return null;
     n.expired_hit = false;
@@ -279,6 +348,7 @@ fn dispatchMethod(n: *Node, ar: Allocator, m: Method, params: []const json.Value
         .eth_getBlockReceipts => try getBlockReceipts(n, ar, params),
         .eth_getLogs => try getLogs(n, ar, params),
         .eth_sendRawTransaction => try n.sendRawTransaction(ar, params),
+        .eth_getProof => try getProof(n, ar, params),
     };
     return o;
 }
@@ -286,41 +356,41 @@ fn dispatchMethod(n: *Node, ar: Allocator, m: Method, params: []const json.Value
 // ---------------------------------------------------------------------------
 // Small helpers
 
-fn bad() Outcome {
+pub fn bad() Outcome {
     return .fail(rpc.invalid_params);
 }
 
-fn badMsg(msg: []const u8) Outcome {
+pub fn badMsg(msg: []const u8) Outcome {
     return .{ .err = .{ .code = rpc.invalid_params, .message = msg } };
 }
 
-fn serverError(msg: []const u8) Outcome {
+pub fn serverError(msg: []const u8) Outcome {
     return .{ .err = .{ .code = rpc.server_error, .message = msg } };
 }
 
-fn quantityResult(ar: Allocator, x: anytype) !Outcome {
+pub fn quantityResult(ar: Allocator, x: anytype) !Outcome {
     return .{ .result = try std.fmt.allocPrint(ar, "\"0x{x}\"", .{x}) };
 }
 
-fn render(ar: Allocator, comptime f: anytype, args: anytype) !Outcome {
+pub fn render(ar: Allocator, comptime f: anytype, args: anytype) !Outcome {
     var out: Writer.Allocating = .init(ar);
     @call(.auto, f, .{&out.writer} ++ args) catch return error.OutOfMemory;
     return .{ .result = out.written() };
 }
 
-fn addressParam(v: json.Value) ?Address {
+pub fn addressParam(v: json.Value) ?Address {
     return pl.fixedData(20, v) catch null;
 }
 
-fn hashParam(v: json.Value) ?Hash {
+pub fn hashParam(v: json.Value) ?Hash {
     return pl.fixedData(32, v) catch null;
 }
 
-fn qty(comptime T: type, v: json.Value) ?T {
+pub fn qty(comptime T: type, v: json.Value) ?T {
     return pl.quantity(T, v) catch null;
 }
 
-fn eql(a: Hash, b: Hash) bool {
+pub fn eql(a: Hash, b: Hash) bool {
     return std.mem.eql(u8, &a, &b);
 }
 
@@ -382,7 +452,7 @@ pub fn isCanonical(n: *Node, hash: Hash) Allocator.Error!bool {
     return eql(c, hash);
 }
 
-const BlockRef = union(enum) {
+pub const BlockRef = union(enum) {
     latest,
     pending,
     safe,
@@ -393,7 +463,7 @@ const BlockRef = union(enum) {
 };
 
 /// A block tag / number / 32-byte hash string / EIP-1898 object.
-fn parseBlockRef(v: json.Value) ?BlockRef {
+pub fn parseBlockRef(v: json.Value) ?BlockRef {
     switch (v) {
         .string => |s| {
             if (std.mem.eql(u8, s, "latest")) return .latest;
@@ -427,11 +497,11 @@ fn parseBlockRef(v: json.Value) ?BlockRef {
     }
 }
 
-const Missing = enum { not_found, hash_not_found, not_canonical, safe_unset, finalized_unset };
+pub const Missing = enum { not_found, hash_not_found, not_canonical, safe_unset, finalized_unset };
 
-const Resolved = union(enum) { hash: Hash, missing: Missing };
+pub const Resolved = union(enum) { hash: Hash, missing: Missing };
 
-fn resolve(n: *Node, ref: BlockRef) Allocator.Error!Resolved {
+pub fn resolve(n: *Node, ref: BlockRef) Allocator.Error!Resolved {
     return switch (ref) {
         .latest, .pending => .{ .hash = n.tree.head },
         .earliest => .{ .hash = n.earliestHash() },
@@ -446,7 +516,7 @@ fn resolve(n: *Node, ref: BlockRef) Allocator.Error!Resolved {
     };
 }
 
-fn missingError(m: Missing) Outcome {
+pub fn missingError(m: Missing) Outcome {
     return switch (m) {
         .not_found => serverError("header not found"),
         .hash_not_found => .{ .err = .{ .code = rpc.resource_not_found, .message = "header for hash not found" } },
@@ -457,9 +527,9 @@ fn missingError(m: Missing) Outcome {
 }
 
 /// Block for a state method: `params[idx]` (absent / null = latest).
-const StateBlock = union(enum) { hash: Hash, err: Outcome };
+pub const StateBlock = union(enum) { hash: Hash, err: Outcome };
 
-fn stateBlock(n: *Node, params: []const json.Value, idx: usize) Allocator.Error!StateBlock {
+pub fn stateBlock(n: *Node, params: []const json.Value, idx: usize) Allocator.Error!StateBlock {
     const ref: BlockRef = if (params.len <= idx or params[idx] == .null) .latest else parseBlockRef(params[idx]) orelse return .{ .err = bad() };
     return switch (try resolve(n, ref)) {
         .hash => |h| .{ .hash = h },
@@ -469,18 +539,18 @@ fn stateBlock(n: *Node, params: []const json.Value, idx: usize) Allocator.Error!
 
 /// Move the working state to `hash` (returns whether it moved: call
 /// `restore` after the read).
-fn enter(n: *Node, hash: Hash) !bool {
+pub fn enter(n: *Node, hash: Hash) !bool {
     if (eql(n.tree.at, hash)) return false;
     if (n.st.backend != null) return error.HistoricalStateUnavailable;
     try n.tree.checkout(hash);
     return true;
 }
 
-fn restore(n: *Node) void {
+pub fn restore(n: *Node) void {
     n.tree.checkout(n.tree.head) catch |e| std.log.err("user rpc: moving the state back to the head: {t}", .{e});
 }
 
-fn enterError(e: anyerror) !Outcome {
+pub fn enterError(e: anyerror) !Outcome {
     return switch (e) {
         error.HistoricalStateUnavailable => serverError("historical state not available"),
         error.OutOfMemory => error.OutOfMemory,
@@ -494,7 +564,7 @@ fn enterError(e: anyerror) !Outcome {
 const Read = enum { balance, nonce, code, storage };
 
 /// geth `decodeHash`: optional 0x, odd length allowed, at most 32 bytes.
-fn storageKey(ar: Allocator, v: json.Value) !union(enum) { key: u256, err: Outcome } {
+pub fn storageKey(ar: Allocator, v: json.Value) !union(enum) { key: u256, err: Outcome } {
     const s = switch (v) {
         .string => |x| x,
         else => return .{ .err = bad() },
@@ -538,6 +608,34 @@ fn stateRead(n: *Node, ar: Allocator, params: []const json.Value, what: Read) !O
         .code => .{ .result = try std.fmt.allocPrint(ar, "\"0x{x}\"", .{st.code(addr)}) },
         .storage => .{ .result = try std.fmt.allocPrint(ar, "\"0x{x}\"", .{&P.u256ToBytes(st.sload(addr, key))}) },
     };
+}
+
+/// eth_getProof(address, storageKeys, block?) (EIP-1186): `proof.prove` at the
+/// block's state (as the state reads: in memory any block of the tree, disk
+/// mode the head only), keys echoed as the request spelled them.
+fn getProof(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
+    if (params.len < 2 or params.len > 3) return bad();
+    const addr = addressParam(params[0]) orelse return bad();
+    if (params[1] != .array) return bad();
+    const ks = params[1].array.items;
+    if (ks.len > n.user_opts.max_proof_keys) return badMsg(try std.fmt.allocPrint(ar, "too many storage keys (max {d})", .{n.user_opts.max_proof_keys}));
+    const slots = try ar.alloc(u256, ks.len);
+    const spelled = try ar.alloc([]const u8, ks.len);
+    for (ks, slots, spelled) |k, *slot, *sp| {
+        switch (try storageKey(ar, k)) {
+            .key => |x| slot.* = x,
+            .err => |o| return o,
+        }
+        sp.* = k.string;
+    }
+    const hash = switch (try stateBlock(n, params, 2)) {
+        .hash => |h| h,
+        .err => |o| return o,
+    };
+    const moved = enter(n, hash) catch |e| return enterError(e);
+    defer if (moved) restore(n);
+    const r = try proof.prove(ar, n.st, addr, slots);
+    return render(ar, proof.writeJson, .{ &r, @as(?[]const []const u8, spelled) });
 }
 
 // ---------------------------------------------------------------------------
@@ -737,7 +835,7 @@ fn writeReceipt(w: *Writer, h: *const blk.Header, b: *const blk.Block, rs: []con
 
 /// Receipts of a known block (decoded into `ar`): empty for the base block,
 /// null if not stored.
-fn blockReceipts(n: *Node, ar: Allocator, node: *const tree_mod.Node) !?[]const Receipt {
+pub fn blockReceipts(n: *Node, ar: Allocator, node: *const tree_mod.Node) !?[]const Receipt {
     const b = node.block orelse return &.{};
     if (b.txs.len == 0) return &.{};
     const encs = try n.chain.receipts(ar, node.header.hash) orelse return null;
@@ -754,7 +852,7 @@ fn firstLogIndex(rs: []const Receipt, i: usize) usize {
 }
 
 /// The canonical location of a mined transaction.
-fn canonicalTx(n: *Node, ar: Allocator, hash: Hash) !?struct { node: *const tree_mod.Node, index: usize } {
+pub fn canonicalTx(n: *Node, ar: Allocator, hash: Hash) !?struct { node: *const tree_mod.Node, index: usize } {
     for (try n.chain.txLocations(ar, hash)) |loc| {
         if (!try isCanonical(n, loc.block)) continue;
         return .{ .node = n.blockNode(loc.block).?, .index = loc.index };
@@ -1155,10 +1253,10 @@ fn blockRewards(n: *Node, ar: Allocator, node: *const tree_mod.Node, pcts: []con
 // ---------------------------------------------------------------------------
 // eth_call / eth_estimateGas / eth_createAccessList
 
-const Parsed = struct { args: call_mod.Args, gas: ?u64 };
+pub const Parsed = struct { args: call_mod.Args, gas: ?u64 };
 
 /// TransactionArgs → `call.Args` (gas left for the caller). Null + message: -32602.
-fn parseCallArgs(ar: Allocator, chain_id: u256, v: json.Value, msg: *[]const u8) !?Parsed {
+pub fn parseCallArgs(ar: Allocator, chain_id: u256, v: json.Value, msg: *[]const u8) !?Parsed {
     msg.* = "invalid transaction arguments";
     const o = switch (v) {
         .object => |x| x,
@@ -1254,7 +1352,7 @@ fn parseCallArgs(ar: Allocator, chain_id: u256, v: json.Value, msg: *[]const u8)
     return .{ .args = a, .gas = gas };
 }
 
-const Override = struct {
+pub const Override = struct {
     addr: Address,
     balance: ?u256 = null,
     nonce: ?u64 = null,
@@ -1264,7 +1362,7 @@ const Override = struct {
     slots: []const struct { key: u256, value: u256 } = &.{},
 };
 
-fn parseOverrides(ar: Allocator, v: json.Value, msg: *[]const u8) !?[]const Override {
+pub fn parseOverrides(ar: Allocator, v: json.Value, msg: *[]const u8) !?[]const Override {
     if (v == .null) return &.{};
     if (v != .object) return null;
     var out: std.ArrayList(Override) = .empty;
@@ -1314,7 +1412,7 @@ fn parseOverrides(ar: Allocator, v: json.Value, msg: *[]const u8) !?[]const Over
     return out.items;
 }
 
-fn applyOverrides(st: *state_mod.State, gpa: Allocator, ovs: []const Override) !void {
+pub fn applyOverrides(st: *state_mod.State, gpa: Allocator, ovs: []const Override) !void {
     for (ovs) |ov| {
         if (ov.balance) |b| {
             const cur = st.balance(ov.addr);
@@ -1341,14 +1439,14 @@ fn applyOverrides(st: *state_mod.State, gpa: Allocator, ovs: []const Override) !
 }
 
 /// One block's execution context for calls.
-const CallCtx = struct {
+pub const CallCtx = struct {
     n: *Node,
     ar: Allocator,
     header: *const blk.Header,
     env: interp.BlockEnv,
     overrides: []const Override,
 
-    fn init(n: *Node, ar: Allocator, hash: Hash, overrides: []const Override) !?CallCtx {
+    pub fn init(n: *Node, ar: Allocator, hash: Hash, overrides: []const Override) !?CallCtx {
         const node = n.blockNode(hash).?;
         const cfg = n.spec.configAt(node.header.timestamp) orelse return null;
         var hashes: []const Hash = &.{};
@@ -1362,19 +1460,29 @@ const CallCtx = struct {
     }
 
     /// Run once on the block's state and roll everything back.
-    fn run(c: *const CallCtx, args: *const call_mod.Args, rec: ?*call_mod.Recorder) !call_mod.Outcome {
+    pub fn run(c: *const CallCtx, args: *const call_mod.Args, rec: ?*call_mod.Recorder) !call_mod.Outcome {
+        return c.runImpl(args, rec, null);
+    }
+
+    /// `run` under a tracer (debug_traceCall); rolled back the same way.
+    pub fn runTraced(c: *const CallCtx, args: *const call_mod.Args, tracer: *const interp.Tracer) !call_mod.Outcome {
+        return c.runImpl(args, null, tracer);
+    }
+
+    fn runImpl(c: *const CallCtx, args: *const call_mod.Args, rec: ?*call_mod.Recorder, tracer: ?*const interp.Tracer) !call_mod.Outcome {
         const st = c.n.st;
         var rolled = false;
         errdefer if (!rolled) st.rollbackBlock() catch |e| std.log.err("user rpc: rollback after a failed call: {t}", .{e});
         try applyOverrides(st, c.n.gpa, c.overrides);
-        const out = try call_mod.execute(c.n.gpa, c.ar, st, call_mod.adjustEnv(c.env, args), args, rec);
+        const env = call_mod.adjustEnv(c.env, args);
+        const out = if (tracer) |t| try call_mod.executeTraced(c.n.gpa, c.ar, st, env, args, t) else try call_mod.execute(c.n.gpa, c.ar, st, env, args, rec);
         rolled = true;
         st.rollbackBlock() catch return error.StateStore;
         return out;
     }
 };
 
-fn invalidMessage(ar: Allocator, st: *state_mod.State, args: *const call_mod.Args, why: call_mod.Invalid) ![]const u8 {
+pub fn invalidMessage(ar: Allocator, st: *state_mod.State, args: *const call_mod.Args, why: call_mod.Invalid) ![]const u8 {
     if (why == .insufficient_funds) {
         const pr = args.prices(0);
         const blob: u256 = if (args.blob_hashes) |hs| @as(u256, evm_tx.blob_gas_per_blob * hs.len) * (args.max_fee_per_blob_gas orelse 0) else 0;
@@ -1384,7 +1492,7 @@ fn invalidMessage(ar: Allocator, st: *state_mod.State, args: *const call_mod.Arg
     return why.message();
 }
 
-fn revertError(ar: Allocator, data: []const u8) !Outcome {
+pub fn revertError(ar: Allocator, data: []const u8) !Outcome {
     return .{ .err = .{
         .code = rpc.execution_reverted,
         .message = try call_mod.revertMessage(ar, data),
@@ -1392,12 +1500,12 @@ fn revertError(ar: Allocator, data: []const u8) !Outcome {
     } };
 }
 
-const halt_message = "execution halted (out of gas or an invalid operation)";
+pub const halt_message = "execution halted (out of gas or an invalid operation)";
 
 /// Shared front of the three call methods: args, block, overrides, state.
-const Prepared = struct { args: call_mod.Args, gas: ?u64, ctx: CallCtx, moved: bool, deadline: i96 = std.math.maxInt(i96) };
+pub const Prepared = struct { args: call_mod.Args, gas: ?u64, ctx: CallCtx, moved: bool, deadline: i96 = std.math.maxInt(i96) };
 
-fn prepare(n: *Node, ar: Allocator, params: []const json.Value, max_params: usize, out_err: *?Outcome) !?Prepared {
+pub fn prepare(n: *Node, ar: Allocator, params: []const json.Value, max_params: usize, out_err: *?Outcome) !?Prepared {
     if (params.len < 1 or params.len > max_params) {
         out_err.* = bad();
         return null;
@@ -1439,7 +1547,7 @@ fn prepare(n: *Node, ar: Allocator, params: []const json.Value, max_params: usiz
     return .{ .args = p.args, .gas = p.gas, .ctx = ctx, .moved = moved, .deadline = nowNs(n.io) + @as(i96, n.user_opts.call_timeout_ms) * std.time.ns_per_ms };
 }
 
-fn defaultGas(n: *const Node, env: *const interp.BlockEnv, given: ?u64) u64 {
+pub fn defaultGas(n: *const Node, env: *const interp.BlockEnv, given: ?u64) u64 {
     var g = given orelse n.user_opts.gas_cap;
     if (g > n.user_opts.gas_cap) g = n.user_opts.gas_cap;
     if (given == null and env.fork.atLeast(.osaka)) g = @min(g, evm_tx.max_tx_gas_osaka);
@@ -2083,8 +2191,14 @@ test "eth: user port over HTTP (no JWT), batch, server stops" {
     try big.append(ar, ']');
     const cl2 = try server.Client.connect(testing.allocator, testing.io, .{ .ip4 = std.Io.net.Ip4Address.loopback(srv.port) });
     defer cl2.close();
-    // (over max_body 4096 first: 413 closes the connection)
-    try testing.expectEqual(@as(u16, 413), (try cl2.post(ar, null, big.items)).status);
+    // Over max_body (4096): 413 from the declared length, before any body byte is read, then
+    // the server closes. Deterministic: only the head is sent, so the server never closes
+    // with unread request bytes (which would make its kernel answer RST and could drop the
+    // 413 before the client reads it); the next read on the connection sees EOF.
+    try testing.expect(big.items.len > 4096);
+    try cl2.sendRaw(try std.fmt.allocPrint(ar, "POST / HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {d}\r\n\r\n", .{big.items.len}));
+    try testing.expectEqual(@as(u16, 413), (try cl2.readResponse(ar)).status);
+    try testing.expectError(error.EndOfStream, cl2.readResponse(ar));
     const cl3 = try server.Client.connect(testing.allocator, testing.io, .{ .ip4 = std.Io.net.Ip4Address.loopback(srv.port) });
     defer cl3.close();
     var b101: std.ArrayList(u8) = .empty;
@@ -2117,4 +2231,173 @@ test "eth: header fields per fork (Shanghai 17, Cancun 20, Prague 21 fields)" {
         for ([_][]const u8{ "parentBeaconBlockRoot", "blobGasUsed", "excessBlobGas" }) |k| try testing.expectEqual(!l.no_blob, v.object.get(k) != null);
         try testing.expect(v.object.get("withdrawalsRoot") != null and v.object.get("baseFeePerGas") != null);
     }
+}
+
+test "eth: getProof (verified, historical, absent, key errors) and debug_* (namespace gate, tracers, blocks, call, limits)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var t: TestChain = undefined;
+    try testChain(&t, ar);
+    defer t.deinit();
+    const h = handler(t.n);
+    const head_root = t.n.tree.header(t.n.tree.head).?.state_root;
+    const c = try fmtA(ar, "0x{x}", .{&t.contract});
+
+    // --- eth_getProof ------------------------------------------------------------
+    const Proof = struct {
+        fn list(a: Allocator, x: json.Value) ![]const []const u8 {
+            const out = try a.alloc([]const u8, x.array.items.len);
+            for (x.array.items, out) |e, *d| d.* = try pl.data(a, e);
+            return out;
+        }
+        fn parse(a: Allocator, v: json.Value) !proof.AccountProof {
+            const o = v.object;
+            var r: proof.AccountProof = .{ .address = addressParam(o.get("address").?).?, .account_proof = try list(a, o.get("accountProof").?), .balance = try hexNum(u256, o.get("balance").?), .code_hash = hashParam(o.get("codeHash").?).?, .nonce = try hexNum(u64, o.get("nonce").?), .storage_hash = hashParam(o.get("storageHash").?).? };
+            const sp = o.get("storageProof").?.array.items;
+            const out = try a.alloc(proof.StorageProof, sp.len);
+            for (sp, out) |e, *d| d.* = .{ .key = P.u256ToBytes(try hexNum(u256, e.object.get("key").?)), .value = try hexNum(u256, e.object.get("value").?), .proof = try list(a, e.object.get("proof").?) };
+            r.storage_proof = out;
+            return r;
+        }
+    };
+    {
+        const v = try rpcResult(ar, h, "eth_getProof", try fmtA(ar, "[\"{s}\",[\"0x0\",\"0x01\",\"0x00000000000000000000000000000000000000000000000000000000000000ff\"],\"latest\"]", .{c}));
+        const r = try Proof.parse(ar, v);
+        try proof.verifyAccount(head_root, &r);
+        try testing.expectEqual(@as(u256, 3), r.storage_proof[0].value); // slot 0 = calldatasize of block 2's call
+        try testing.expectEqual(@as(u256, 0), r.storage_proof[1].value);
+        try testing.expectEqualStrings("0x01", v.object.get("storageProof").?.array.items[1].object.get("key").?.string); // echoed
+        try testing.expect(r.storage_proof[1].proof.len > 0); // exclusion proof
+        // Block 1 (historical, in memory: re-executed): slot 0 still empty, verified against block 1's root.
+        const b1 = (try canonicalHash(t.n, 1)).?;
+        const v1 = try rpcResult(ar, h, "eth_getProof", try fmtA(ar, "[\"{s}\",[\"0x0\"],\"0x1\"]", .{c}));
+        const r1 = try Proof.parse(ar, v1);
+        try proof.verifyAccount(t.n.tree.header(b1).?.state_root, &r1);
+        try testing.expectEqual(@as(u256, 0), r1.storage_proof[0].value);
+        // An absent account: zero fields + an exclusion proof.
+        const va = try rpcResult(ar, h, "eth_getProof", "[\"0x00000000000000000000000000000000000000aa\",[\"0x1\"]]");
+        const ra = try Proof.parse(ar, va);
+        try proof.verifyAccount(head_root, &ra);
+        try testing.expectEqual(@as(u256, 0), ra.balance);
+        try expectCode(ar, h, "eth_getProof", try fmtA(ar, "[\"{s}\",[\"0xzz\"],\"latest\"]", .{c}), -32602);
+        try expectCode(ar, h, "eth_getProof", try fmtA(ar, "[\"{s}\",[\"0x{s}00\"],\"latest\"]", .{ c, z64 }), -32602);
+        try expectCode(ar, h, "eth_getProof", try fmtA(ar, "[\"{s}\",\"0x0\",\"latest\"]", .{c}), -32602);
+        try expectCode(ar, h, "eth_getProof", try fmtA(ar, "[\"{s}\",[],\"0x9\"]", .{c}), -32000);
+        t.n.user_opts.max_proof_keys = 2;
+        try expectCode(ar, h, "eth_getProof", try fmtA(ar, "[\"{s}\",[\"0x0\",\"0x1\",\"0x2\"]]", .{c}), -32602);
+        t.n.user_opts.max_proof_keys = 1024;
+    }
+
+    // --- debug_* --------------------------------------------------------------
+    const tx2 = try fmtA(ar, "0x{x}", .{&t.txs[2]});
+    const ct_cfg = "{\"tracer\":\"callTracer\",\"tracerConfig\":{\"withLog\":true}}";
+    // Not enabled by default (the user port's namespaces), never on the Engine API port.
+    try expectCode(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\"]", .{tx2}), -32601);
+    t.n.user_opts.apis.debug = true;
+    try expectCode(ar, t.n.handler(), "debug_traceTransaction", try fmtA(ar, "[\"{s}\"]", .{tx2}), -32601);
+    try testing.expectError(error.UnknownApi, Apis.parse("eth,admin"));
+    try testing.expect((try Apis.parse("eth,debug")).debug and !(try Apis.parse("eth,debug")).net);
+    t.n.user_opts.apis.net = false;
+    try expectCode(ar, h, "net_version", "[]", -32601);
+    t.n.user_opts.apis.net = true;
+
+    // callTracer = the in-process replay (traceTx from the parent state).
+    const loc = (try canonicalTx(t.n, ar, t.txs[2])).?;
+    const want = blk2: {
+        t.n.enter();
+        defer t.n.leave();
+        const node = loc.node;
+        const cfg = t.n.spec.configAt(node.header.timestamp).?;
+        try t.n.tree.checkout(node.header.parent_hash);
+        const anc = try t.n.tree.ancestry(ar, node.header.parent_hash);
+        var ct: @import("../evm/tracer.zig").CallTracer = .{ .ar = ar, .cfg = .{ .with_log = true } };
+        const tt = ct.tracer();
+        _ = try @import("../chain/trace.zig").traceTx(testing.allocator, ar, &cfg, t.n.st, &node.block.?, anc.hashes, anc.base, loc.index, &tt, &ct.log_base);
+        try t.n.st.rollbackBlock();
+        try t.n.tree.checkout(t.n.tree.head);
+        var out: Writer.Allocating = .init(ar);
+        try ct.writeJson(&out.writer);
+        break :blk2 out.written();
+    };
+    const got = try rpcResult(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\",{s}]", .{ tx2, ct_cfg }));
+    try testing.expectEqualStrings(try json.Stringify.valueAlloc(ar, try json.parseFromSliceLeaky(json.Value, ar, want, .{}), .{}), try json.Stringify.valueAlloc(ar, got, .{}));
+    try testing.expectEqual(@as(usize, 1), got.object.get("logs").?.array.items.len);
+    const rc = try rpcResult(ar, h, "eth_getTransactionReceipt", try fmtA(ar, "[\"{s}\"]", .{tx2}));
+    try testing.expectEqualStrings(rc.object.get("gasUsed").?.string, got.object.get("gasUsed").?.string);
+
+    // Struct logger (default): gas = receipt, SSTORE with its storage, LOG1 present.
+    const sl = try rpcResult(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\"]", .{tx2}));
+    try testing.expectEqual(try hexNum(u64, rc.object.get("gasUsed").?), @as(u64, @intCast(sl.object.get("gas").?.integer)));
+    try testing.expect(!sl.object.get("failed").?.bool);
+    var saw_sstore = false;
+    var saw_log1 = false;
+    for (sl.object.get("structLogs").?.array.items) |e| {
+        if (std.mem.eql(u8, e.object.get("op").?.string, "SSTORE")) saw_sstore = e.object.get("storage") != null;
+        if (std.mem.eql(u8, e.object.get("op").?.string, "LOG1")) saw_log1 = true;
+    }
+    try testing.expect(saw_sstore and saw_log1);
+    // prestateTracer diffMode: the contract's slot 0 goes 0 → 3.
+    const ps = try rpcResult(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\",{{\"tracer\":\"prestateTracer\",\"tracerConfig\":{{\"diffMode\":true}}}}]", .{tx2}));
+    var post_it = ps.object.get("post").?.object.iterator();
+    var slot0: ?[]const u8 = null;
+    while (post_it.next()) |kv| if (std.ascii.eqlIgnoreCase(kv.key_ptr.*, c)) {
+        slot0 = kv.value_ptr.object.get("storage").?.object.get("0x" ++ z64).?.string;
+    };
+    try testing.expectEqualStrings("0x" ++ z62 ++ "03", slot0.?);
+
+    // Blocks: [{txHash, result}] with each = traceTransaction.
+    const b1t = try rpcResult(ar, h, "debug_traceBlockByNumber", "[\"0x1\",{\"tracer\":\"callTracer\"}]");
+    try testing.expectEqual(@as(usize, 2), b1t.array.items.len);
+    for (b1t.array.items, 0..) |e, i| {
+        try testing.expectEqualStrings(try fmtA(ar, "0x{x}", .{&t.txs[i]}), e.object.get("txHash").?.string);
+        const one = try rpcResult(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"0x{x}\",{{\"tracer\":\"callTracer\"}}]", .{&t.txs[i]}));
+        try testing.expectEqualStrings(try json.Stringify.valueAlloc(ar, one, .{}), try json.Stringify.valueAlloc(ar, e.object.get("result").?, .{}));
+    }
+    try testing.expectEqualStrings("CREATE", b1t.array.items[0].object.get("result").?.object.get("type").?.string);
+    const b2h = (try canonicalHash(t.n, 2)).?;
+    const b2t = try rpcResult(ar, h, "debug_traceBlockByHash", try fmtA(ar, "[\"0x{x}\",{s}]", .{ &b2h, ct_cfg }));
+    try testing.expectEqualStrings(try json.Stringify.valueAlloc(ar, got, .{}), try json.Stringify.valueAlloc(ar, b2t.array.items[0].object.get("result").?, .{}));
+    try testing.expectEqual(@as(usize, 0), (try rpcResult(ar, h, "debug_traceBlockByNumber", "[\"0x3\"]")).array.items.len);
+    try testing.expectEqualStrings("genesis is not traceable", (try rpcError(ar, h, "debug_traceBlockByNumber", "[\"0x0\"]")).get("message").?.string);
+    try testing.expectEqualStrings("block #9 not found", (try rpcError(ar, h, "debug_traceBlockByNumber", "[\"0x9\"]")).get("message").?.string);
+    try expectCode(ar, h, "debug_traceBlockByHash", "[\"0x" ++ z64 ++ "\"]", -32000);
+    try testing.expectEqualStrings("transaction not found", (try rpcError(ar, h, "debug_traceTransaction", "[\"0x" ++ z64 ++ "\"]")).get("message").?.string);
+    try testing.expectEqualStrings("tracer not found", (try rpcError(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\",{{\"tracer\":\"4byteTracer\"}}]", .{tx2}))).get("message").?.string);
+    try expectCode(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\",{{\"disableStack\":1}}]", .{tx2}), -32602);
+    try expectCode(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\",{{\"timeout\":\"soon\"}}]", .{tx2}), -32602);
+
+    // traceCall: returns slot 0 (3) at latest; with a stateDiff override 7; at block 1 0.
+    const call_args = try fmtA(ar, "{{\"from\":\"0x{x}\",\"to\":\"{s}\"}}", .{ &t.sender, c });
+    const tc = try rpcResult(ar, h, "debug_traceCall", try fmtA(ar, "[{s},\"latest\",{{\"tracer\":\"callTracer\"}}]", .{call_args}));
+    try testing.expectEqualStrings("0x" ++ z62 ++ "03", tc.object.get("output").?.string);
+    const tco = try rpcResult(ar, h, "debug_traceCall", try fmtA(ar, "[{s},\"latest\",{{\"tracer\":\"callTracer\",\"stateOverrides\":{{\"{s}\":{{\"stateDiff\":{{\"0x{s}\":\"0x{s}07\"}}}}}}}}]", .{ call_args, c, z64, z62 }));
+    try testing.expectEqualStrings("0x" ++ z62 ++ "07", tco.object.get("output").?.string);
+    const tc1 = try rpcResult(ar, h, "debug_traceCall", try fmtA(ar, "[{s},\"0x1\",{{\"tracer\":\"callTracer\"}}]", .{call_args}));
+    try testing.expectEqualStrings("0x" ++ z64, tc1.object.get("output").?.string);
+    const tcs = try rpcResult(ar, h, "debug_traceCall", try fmtA(ar, "[{s}]", .{call_args}));
+    try testing.expect(tcs.object.get("structLogs").?.array.items.len > 5);
+    try expectCode(ar, h, "debug_traceCall", try fmtA(ar, "[{s},\"latest\",{{\"blockOverrides\":{{}}}}]", .{call_args}), -32602);
+
+    // Limits: entries / bytes → -32005; time → "execution timeout" (inside a run and between txs).
+    t.n.user_opts.trace_max_entries = 3;
+    try expectCode(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\"]", .{tx2}), rpc.limit_exceeded);
+    try expectCode(ar, h, "debug_traceBlockByNumber", "[\"0x1\"]", rpc.limit_exceeded);
+    t.n.user_opts.trace_max_entries = 1_000_000;
+    t.n.user_opts.trace_max_bytes = 300;
+    try expectCode(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\",{s}]", .{ tx2, ct_cfg }), rpc.limit_exceeded);
+    try expectCode(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\",{{\"tracer\":\"prestateTracer\"}}]", .{tx2}), rpc.limit_exceeded);
+    // `limit` truncates instead (geth): under the cap, no error.
+    t.n.user_opts.trace_max_bytes = 4096;
+    _ = try rpcResult(ar, h, "debug_traceTransaction", try fmtA(ar, "[\"{s}\",{{\"limit\":1000}}]", .{tx2}));
+    t.n.user_opts.trace_max_bytes = 128 << 20;
+    const loop = try fmtA(ar, "[{{\"from\":\"0x{x}\",\"to\":\"0x00000000000000000000000000000000000000bb\"}},\"latest\",{{\"tracer\":\"callTracer\",\"timeout\":\"0s\",\"stateOverrides\":{{\"0x00000000000000000000000000000000000000bb\":{{\"code\":\"0x5b600056\"}}}}}}]", .{&t.sender});
+    try testing.expectEqualStrings(timeout_message, (try rpcError(ar, h, "debug_traceCall", loop)).get("message").?.string);
+    t.n.user_opts.call_timeout_ms = 0;
+    try testing.expectEqualStrings(timeout_message, (try rpcError(ar, h, "debug_traceBlockByNumber", "[\"0x1\"]")).get("message").?.string);
+    t.n.user_opts.call_timeout_ms = 5000;
+
+    // Nothing left behind: the state is the head's.
+    try testing.expectEqualSlices(u8, &t.n.tree.head, &t.n.tree.at);
+    try testing.expectEqualSlices(u8, &head_root, &(try t.c.st.stateRoot(testing.allocator)));
 }

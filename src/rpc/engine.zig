@@ -23,7 +23,11 @@
 //!    (or INVALID if it is a known-invalid payload); known head → safe and
 //!    finalized must each be zero or a known block on the head's chain (else
 //!    -38002), then head/safe/finalized are updated together and the answer is
-//!    VALID with `payloadId: null`. With payloadAttributes, after the update:
+//!    VALID with `payloadId: null`. The tx pool follows (best effort, after the
+//!    update): a head that moved → `Pool.onNewHead` on the head's state (stale
+//!    nonces dropped, blob txs of blocks a reorg left re-injected from the
+//!    limbo, v0 sidecars converted at Osaka); a new finalized block →
+//!    `Pool.finalize(number)` (limbo sidecars of blocks ≤ it freed). With payloadAttributes, after the update:
 //!    timestamp ≤ head's → -38003; otherwise a block is built on the head
 //!    right away (`chain.builder`, txs from the pool; the state is returned to
 //!    the head) and the answer carries its `payloadId` = the first 8 bytes of
@@ -37,17 +41,28 @@
 //!    pool changed since the job was built, the block is rebuilt on the same
 //!    parent and replaces the old one when its value is not lower. Answer:
 //!    `executionPayload` (V3 shape), `blockValue` (Σ priority fees, wei),
-//!    `blobsBundle` (V1 for V4, V2 = cell proofs for V5; always empty: the pool
-//!    takes no blob txs), `shouldOverrideBuilder: false`, `executionRequests`.
+//!    `blobsBundle` (the block's blob txs' sidecars in block order: V1 = one
+//!    blob proof per blob for V4, V2 = 128 cell proofs per blob for V5;
+//!    0x-hex `commitments` / `proofs` / `blobs`), `shouldOverrideBuilder:
+//!    false`, `executionRequests`.
 //!    Nothing is imported: the CL sends the payload back via newPayload.
 //!  * `eth_sendRawTransaction`: decode, recover the sender and check it against
 //!    the head state (`chain.pool`: chain id, nonce, intrinsic gas, fee cap vs
-//!    the next base fee, balance, replacement +10 %, per-sender cap; blob txs
-//!    rejected) → the tx hash, or -32000 with `data.err` = the reason. Txs
-//!    leave the pool when a block including them is imported (newPayload VALID).
-//!  * `engine_getBlobsV1`: > 128 hashes → -38004; Osaka active at the head →
-//!    -38005 (osaka.md); else one `null` per hash (no blob pool).
-//!  * `engine_getBlobsV2`: > 128 → -38004; else `null` (cannot serve blobs).
+//!    the next base fee, balance, replacement +10 %, per-sender cap) → the tx
+//!    hash, or -32000 with `data.err` = the reason. Blob txs only in the network
+//!    form (`0x03 ‖ rlp([body, blobs, commitments, proofs])` = wrapper v0, or
+//!    `[body, 1, blobs, commitments, cell_proofs]` = v1; KZG-verified) → the
+//!    blob pool (`chain/blobpool.zig`: v1 before Osaka rejected, v0 under Osaka
+//!    converted to cell proofs); a canonical type-3 tx → -32000. Txs leave the
+//!    pool when a block including them is imported (newPayload VALID); blob
+//!    txs then wait in the limbo (sidecars still served) until finality.
+//!  * `engine_getBlobsV1`: params not one array of 32-byte hashes → -32602;
+//!    > 128 hashes → -38004; Osaka active at the head → -38005 (osaka.md);
+//!    else per hash `{blob, proof}` from a v0 sidecar (pool or limbo) or `null`.
+//!  * `engine_getBlobsV2`: > 128 → -38004; `[{blob, proofs: [128 cell
+//!    proofs]}]` in request order, or `null` if any hash is missing or only
+//!    known with a v0 sidecar. `engine_getBlobsV3`: the same objects with
+//!    `null` at each missing position.
 //!  * `engine_exchangeCapabilities`, `engine_getClientVersionV1`.
 //!  * Every other method (`eth_`, `net_`, `web3_`: `eth_chainId`,
 //!    `eth_blockNumber`, `eth_getBlockByNumber`, `eth_call`, `eth_getLogs`, ...)
@@ -99,6 +114,7 @@ const Fork = @import("../evm/interpreter.zig").Fork;
 const State = @import("../evm/state.zig").State;
 const rpc = @import("jsonrpc.zig");
 const eth = @import("eth.zig");
+const debug = @import("debug.zig");
 const chaindata = @import("chaindata.zig");
 const chaindb = @import("../db/chaindb.zig");
 const Hash = P.Hash;
@@ -125,6 +141,7 @@ pub const capabilities = [_][]const u8{
     "engine_getPayloadV5",
     "engine_getBlobsV1",
     "engine_getBlobsV2",
+    "engine_getBlobsV3",
     "engine_getClientVersionV1",
 };
 
@@ -158,12 +175,14 @@ pub const MethodStat = struct {
 };
 const engine_method_names = @typeInfo(Node.Method).@"enum".field_names;
 const eth_method_names = @typeInfo(eth.Method).@"enum".field_names;
-/// Names of `Node.rpc_stats` entries: engine methods, then eth methods, then "other".
-pub const stat_names = engine_method_names ++ eth_method_names ++ [_][]const u8{"other"};
+const debug_method_names = @typeInfo(debug.Method).@"enum".field_names;
+/// Names of `Node.rpc_stats` entries: engine methods, eth methods, debug methods, then "other".
+pub const stat_names = engine_method_names ++ eth_method_names ++ debug_method_names ++ [_][]const u8{"other"};
 
 pub fn statIndex(method: []const u8) usize {
     if (std.meta.stringToEnum(Node.Method, method)) |m| return @intFromEnum(m);
     if (std.meta.stringToEnum(eth.Method, method)) |m| return engine_method_names.len + @intFromEnum(m);
+    if (std.meta.stringToEnum(debug.Method, method)) |m| return engine_method_names.len + eth_method_names.len + @intFromEnum(m);
     return stat_names.len - 1;
 }
 
@@ -385,6 +404,7 @@ pub const Node = struct {
         engine_getPayloadV5,
         engine_getBlobsV1,
         engine_getBlobsV2,
+        engine_getBlobsV3,
         engine_exchangeCapabilities,
         engine_getClientVersionV1,
     };
@@ -401,6 +421,7 @@ pub const Node = struct {
             .engine_getPayloadV5 => n.getPayload(ar, params, 5),
             .engine_getBlobsV1 => n.getBlobs(ar, params, 1),
             .engine_getBlobsV2 => n.getBlobs(ar, params, 2),
+            .engine_getBlobsV3 => n.getBlobs(ar, params, 3),
             .engine_exchangeCapabilities => exchangeCapabilities(ar, params),
             .engine_getClientVersionV1 => n.getClientVersion(ar, params),
         };
@@ -742,6 +763,8 @@ pub const Node = struct {
         }
 
         if (n.disk) try n.drainPending(ar); // a kept payload may be the head
+        const old_head = n.tree.head;
+        const old_fin = n.finalized;
         const head_node = n.tree.get(head) orelse {
             if (n.invalid.get(head)) |lvh| return fcuResult(ar, .invalid, lvh);
             if (n.sync_hook) |hk| {
@@ -776,6 +799,7 @@ pub const Node = struct {
             n.safe = safe;
             n.finalized = fin;
             n.freePrunedArenas();
+            n.poolForkchoice(old_head, old_fin, fc[1]);
         } else {
             for ([_]Hash{ safe, fin }) |h| {
                 if (std.mem.eql(u8, &h, &zero_hash)) continue;
@@ -785,6 +809,7 @@ pub const Node = struct {
             n.tree.setHead(head) catch unreachable;
             n.safe = safe;
             n.finalized = fin;
+            n.poolForkchoice(old_head, old_fin, fin);
         }
 
         if (attrs) |*a| {
@@ -798,6 +823,28 @@ pub const Node = struct {
             return fcuResultId(ar, .valid, head, id);
         }
         return fcuResult(ar, .valid, head);
+    }
+
+    /// The pool follows a forkchoice change (after it was applied): a moved head
+    /// → `Pool.onNewHead` on the head's state (in memory the state is moved there
+    /// first: setHead does not move it); a new finalized block → `Pool.finalize`
+    /// (`fin_eff` = the finalized hash as stored; disk mode may map it to the root).
+    /// Best effort: the forkchoice answer does not depend on it.
+    fn poolForkchoice(n: *Node, old_head: Hash, old_fin: Hash, fin_eff: Hash) void {
+        const head = n.tree.head;
+        if (!std.mem.eql(u8, &old_head, &head)) {
+            n.tree.checkout(head) catch |e| {
+                std.log.err("tx pool: moving the state to the new head: {t}", .{e});
+                return;
+            };
+            const h = n.tree.header(head).?;
+            if (n.spec.configAt(h.timestamp)) |cfg| n.pool.onNewHead(n.st, &cfg, h) catch |e| std.log.err("tx pool: new head: {t}", .{e});
+        }
+        if (!std.mem.eql(u8, &fin_eff, &zero_hash) and !std.mem.eql(u8, &old_fin, &n.finalized)) {
+            const f = n.headerOf(fin_eff) orelse return;
+            n.tree.checkout(head) catch return;
+            n.pool.finalize(n.st, f.number) catch |e| std.log.err("tx pool: finalize: {t}", .{e});
+        }
     }
 
     /// PayloadAttributesV3: timestamp, prevRandao, suggestedFeeRecipient,
@@ -902,9 +949,9 @@ pub const Node = struct {
         return .{ .result = out.written() };
     }
 
-    /// The GetPayloadV4 / V5 response object. The blobs bundle is always empty
-    /// (the pool admits no blob txs); V1 (V4) and V2 (V5, cell proofs) have the
-    /// same three fields.
+    /// The GetPayloadV4 / V5 response object. `blobsBundle` = the built block's
+    /// sidecars in block order (`Built.blobs`): V1 (V4, one blob proof per blob)
+    /// and V2 (V5, 128 cell proofs per blob, blob-major) have the same three fields.
     pub fn writePayload(w: *std.Io.Writer, b: *const builder.Built) std.Io.Writer.Error!void {
         const h = &b.block.header;
         try w.print("{{\"executionPayload\":{{\"parentHash\":\"0x{x}\",\"feeRecipient\":\"0x{x}\",\"stateRoot\":\"0x{x}\",\"receiptsRoot\":\"0x{x}\",", .{ &h.parent_hash, &h.coinbase, &h.state_root, &h.receipts_root });
@@ -916,7 +963,13 @@ pub const Node = struct {
             try w.print("{s}{{\"index\":\"0x{x}\",\"validatorIndex\":\"0x{x}\",\"address\":\"0x{x}\",\"amount\":\"0x{x}\"}}", .{ if (i == 0) "" else ",", wd.index, wd.validator_index, &wd.address, wd.amount_gwei });
         }
         try w.print("],\"blobGasUsed\":\"0x{x}\",\"excessBlobGas\":\"0x{x}\"}},\"blockValue\":\"0x{x}\",", .{ h.blob_gas_used, h.excess_blob_gas, b.block_value });
-        try w.writeAll("\"blobsBundle\":{\"commitments\":[],\"proofs\":[],\"blobs\":[]},\"shouldOverrideBuilder\":false,\"executionRequests\":[");
+        try w.writeAll("\"blobsBundle\":{\"commitments\":[");
+        for (b.blobs.commitments, 0..) |*c, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", c });
+        try w.writeAll("],\"proofs\":[");
+        for (b.blobs.proofs, 0..) |*p, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", p });
+        try w.writeAll("],\"blobs\":[");
+        for (b.blobs.blobs, 0..) |*x, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", x });
+        try w.writeAll("]},\"shouldOverrideBuilder\":false,\"executionRequests\":[");
         for (b.requests, 0..) |r, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", r });
         try w.writeAll("]}");
     }
@@ -942,21 +995,63 @@ pub const Node = struct {
 
     // --- blobs, capabilities, client version ---------------------------------
 
+    /// engine_getBlobsV1 / V2 / V3 (`version` 3 = V2's objects with per-hash nulls).
     fn getBlobs(n: *Node, ar: Allocator, params: []const json.Value, version: u8) !Outcome {
         if (params.len != 1 or params[0] != .array) return .fail(rpc.invalid_params);
         const hs = params[0].array.items;
         if (hs.len > max_blob_request) return .fail(rpc.too_large_request);
-        for (hs) |h| _ = pl.fixedData(32, h) catch return .fail(rpc.invalid_params);
-        if (version == 2) return .{ .result = "null" }; // no blob pool: cannot serve
-        // V1 is retired once Osaka is active (osaka.md); judged at the head's timestamp.
-        const head_ts = n.tree.header(n.tree.head).?.timestamp;
-        if (n.spec.configAt(head_ts)) |cfg| if (cfg.fork.atLeast(.osaka)) return .fail(rpc.unsupported_fork);
+        const hashes = try ar.alloc(Hash, hs.len);
+        for (hs, hashes) |h, *d| d.* = pl.fixedData(32, h) catch return .fail(rpc.invalid_params);
         var out: std.Io.Writer.Allocating = .init(ar);
         const w = &out.writer;
-        w.writeByte('[') catch return error.OutOfMemory;
-        for (0..hs.len) |i| w.writeAll(if (i == 0) "null" else ",null") catch return error.OutOfMemory;
-        w.writeByte(']') catch return error.OutOfMemory;
+        switch (version) {
+            1 => {
+                // V1 is retired once Osaka is active (osaka.md); judged at the head's timestamp.
+                const head_ts = n.tree.header(n.tree.head).?.timestamp;
+                if (n.spec.configAt(head_ts)) |cfg| if (cfg.fork.atLeast(.osaka)) return .fail(rpc.unsupported_fork);
+                const r = try n.pool.blobs.getBlobsV1(ar, hashes);
+                writeBlobsV1(w, r) catch return error.OutOfMemory;
+            },
+            2 => {
+                const r = try n.pool.blobs.getBlobsV2(ar, hashes) orelse return .{ .result = "null" };
+                const opt = try ar.alloc(?pool_mod.blobpool.BlobAndProofV2, r.len);
+                for (opt, r) |*o, x| o.* = x;
+                writeBlobsV2(w, opt) catch return error.OutOfMemory;
+            },
+            else => {
+                const r = try n.pool.blobs.getBlobsV2Partial(ar, hashes);
+                writeBlobsV2(w, r) catch return error.OutOfMemory;
+            },
+        }
         return .{ .result = out.written() };
+    }
+
+    fn writeBlobsV1(w: *std.Io.Writer, r: []const ?pool_mod.blobpool.BlobAndProofV1) std.Io.Writer.Error!void {
+        try w.writeByte('[');
+        for (r, 0..) |x, i| {
+            if (i > 0) try w.writeByte(',');
+            const b = x orelse {
+                try w.writeAll("null");
+                continue;
+            };
+            try w.print("{{\"blob\":\"0x{x}\",\"proof\":\"0x{x}\"}}", .{ b.blob, b.proof });
+        }
+        try w.writeByte(']');
+    }
+
+    fn writeBlobsV2(w: *std.Io.Writer, r: []const ?pool_mod.blobpool.BlobAndProofV2) std.Io.Writer.Error!void {
+        try w.writeByte('[');
+        for (r, 0..) |x, i| {
+            if (i > 0) try w.writeByte(',');
+            const b = x orelse {
+                try w.writeAll("null");
+                continue;
+            };
+            try w.print("{{\"blob\":\"0x{x}\",\"proofs\":[", .{b.blob});
+            for (b.proofs, 0..) |*p, k| try w.print("{s}\"0x{x}\"", .{ if (k == 0) "" else ",", p });
+            try w.writeAll("]}");
+        }
+        try w.writeByte(']');
     }
 
     fn exchangeCapabilities(ar: Allocator, params: []const json.Value) !Outcome {
@@ -995,6 +1090,7 @@ pub const Node = struct {
 
 const testing = std.testing;
 const trie = @import("../trie.zig");
+const server = @import("server.zig");
 
 test "engine: routing and forkchoice edge cases on a genesis-only chain" {
     const gpa = testing.allocator;
@@ -1150,4 +1246,224 @@ test "engine: sendRawTransaction → forkchoiceUpdated(attributes) → getPayloa
     try testing.expectEqualStrings("0x1", (try S.call(ar, h, "eth_blockNumber", "[]")).string);
     // A stale tx (nonce 0 again, now below the account nonce) is refused.
     try testing.expectEqual(@as(i64, -32000), try S.code(ar, h, "eth_sendRawTransaction", try std.fmt.allocPrint(ar, "[\"0x{x}\"]", .{try pool_mod.signDynamicFee(ar, &sk, 1, 0, 3 * gwei, 10 * gwei, 21000, to, 5, "")})));
+}
+
+/// Test helper: JSON-RPC over a real HTTP connection (optional JWT).
+const HttpRpc = struct {
+    cl: *server.Client,
+    io: std.Io,
+    secret: ?*const @import("jwt.zig").Secret,
+    ar: Allocator,
+
+    fn raw(h: *HttpRpc, method: []const u8, params: []const u8) !json.Value {
+        var auth: ?[]const u8 = null;
+        if (h.secret) |s| {
+            var buf: [256]u8 = undefined;
+            const now: i64 = @intCast(@divFloor(std.Io.Clock.real.now(h.io).nanoseconds, std.time.ns_per_s));
+            auth = try std.fmt.allocPrint(h.ar, "Bearer {s}", .{try @import("jwt.zig").sign(&buf, s, now)});
+        }
+        const body = try std.fmt.allocPrint(h.ar, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{s}}}", .{ method, params });
+        const r = try h.cl.post(h.ar, auth, body);
+        if (r.status != 200) return error.HttpStatus;
+        return json.parseFromSliceLeaky(json.Value, h.ar, r.body, .{});
+    }
+
+    fn call(h: *HttpRpc, method: []const u8, params: []const u8) !json.Value {
+        const v = try h.raw(method, params);
+        return v.object.get("result") orelse {
+            std.debug.print("{s} → {f}\n", .{ method, std.json.fmt(v, .{}) });
+            return error.RpcError;
+        };
+    }
+
+    fn code(h: *HttpRpc, method: []const u8, params: []const u8) !i64 {
+        const v = try h.raw(method, params);
+        const e = v.object.get("error") orelse return 0;
+        return e.object.get("code").?.integer;
+    }
+};
+
+test "engine: blob txs end to end over HTTP (network form v0/v1 per fork → payload bundle → getBlobs → newPayload VALID → head / reorg / finality)" {
+    const gpa = testing.allocator;
+    const blobtx = @import("../chain/blobtx.zig");
+    const jwt = @import("jwt.zig");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var sks: [3][32]u8 = undefined;
+    var addrs: [3]P.Address = undefined;
+    for (&sks, &addrs, 0..) |*k, *a, i| {
+        k.* = @splat(@intCast(0x91 + i));
+        a.* = try pool_mod.testAddress(k);
+    }
+    const gwei: u256 = 1_000_000_000;
+    const z = "0x0000000000000000000000000000000000000000000000000000000000000000";
+    const secret: jwt.Secret = @splat(0x5a);
+    for ([_]bool{ true, false }) |osaka| {
+        var c: builder.Chain = undefined;
+        try builder.testChain(&c, ar, &addrs);
+        defer c.st.deinit();
+        const acts = [_]spec_mod.Activation{.{ .name = if (osaka) "Osaka" else "Prague", .time = 0, .rules = if (osaka) .osaka else .prague, .blobs = .{ .target = 6, .max = 9, .update_fraction = 5_007_716 } }};
+        const n = try Node.create(gpa, testing.io, .{ .chain_id = 1, .forks = &acts }, &c.st, c.genesis);
+        defer n.destroy();
+        // Both listeners on ephemeral loopback ports (port 0, the bound port read back).
+        const esrv = try server.Server.start(gpa, testing.io, .{ .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) }, .secret = secret }, n.handler());
+        defer esrv.stop();
+        const usrv = try server.Server.start(gpa, testing.io, .{ .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) }, .secret = null, .max_body = eth.user_max_body, .limits = eth.user_limits }, eth.handler(n));
+        defer usrv.stop();
+        const ecl = try server.Client.connect(gpa, testing.io, .{ .ip4 = std.Io.net.Ip4Address.loopback(esrv.port) });
+        defer ecl.close();
+        const ucl = try server.Client.connect(gpa, testing.io, .{ .ip4 = std.Io.net.Ip4Address.loopback(usrv.port) });
+        defer ucl.close();
+        var e: HttpRpc = .{ .cl = ecl, .io = testing.io, .secret = &secret, .ar = ar };
+        var u: HttpRpc = .{ .cl = ucl, .io = testing.io, .secret = null, .ar = ar };
+
+        // Txs in both wrapper versions: the fork's own is kept, Osaka converts v0, Prague refuses v1.
+        const own: u8 = if (osaka) 1 else 0;
+        const other: u8 = 1 - own;
+        const t0 = try blobtx.makeNetworkTx(ar, &sks[0], 1, 0, 5 * gwei, 100 * gwei, 1000, 2, 11, own);
+        const t1 = try blobtx.makeNetworkTx(ar, &sks[1], 1, 0, 3 * gwei, 100 * gwei, 1000, 1, 12, other);
+        const t2 = try blobtx.makeNetworkTx(ar, &sks[2], 1, 0, 2 * gwei, 100 * gwei, 1000, 1, 13, own);
+        const send = struct {
+            fn f(h: *HttpRpc, raw: []const u8) !json.Value {
+                return h.raw("eth_sendRawTransaction", try std.fmt.allocPrint(h.ar, "[\"0x{x}\"]", .{raw}));
+            }
+        }.f;
+        try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "0x{x}", .{&P.keccak(t0.envelope)}), (try send(&u, t0.raw)).object.get("result").?.string);
+        const r1 = try send(&u, t1.raw);
+        if (osaka) {
+            try testing.expect(r1.object.get("result") != null); // v0 accepted, converted
+        } else {
+            try testing.expectEqual(@as(i64, -32000), r1.object.get("error").?.object.get("code").?.integer); // v1 before Osaka
+        }
+        _ = try send(&u, t2.raw);
+        // The canonical form (no sidecar) is refused.
+        try testing.expectEqual(@as(i64, -32000), (try send(&u, (try blobtx.makeNetworkTx(ar, &sks[2], 1, 1, gwei, 100 * gwei, 1000, 1, 14, own)).envelope)).object.get("error").?.object.get("code").?.integer);
+
+        // Expected block order: tip 5 (t0), tip 3 (t1, Osaka only), tip 2 (t2).
+        var want_blobs: std.ArrayList(*const @import("../crypto/kzg.zig").Blob) = .empty;
+        var want_hashes: std.ArrayList(Hash) = .empty;
+        const included = if (osaka) &[_]@TypeOf(t0){ t0, t1, t2 } else &[_]@TypeOf(t0){ t0, t2 };
+        for (included) |x| for (x.sidecar.blobs, x.sidecar.commitments) |*b, *cm| {
+            try want_blobs.append(ar, b);
+            try want_hashes.append(ar, blobtx.versionedHash(cm));
+        };
+        const hashes_json = blk2: {
+            var s: std.ArrayList(u8) = .empty;
+            try s.append(ar, '[');
+            for (want_hashes.items, 0..) |hh, i| try s.print(ar, "{s}\"0x{x}\"", .{ if (i == 0) "" else ",", &hh });
+            try s.append(ar, ']');
+            break :blk2 s.items;
+        };
+        const blobs_req = try std.fmt.allocPrint(ar, "[{s}]", .{hashes_json});
+
+        // getBlobs from the pool before inclusion.
+        if (osaka) {
+            const g2 = try e.call("engine_getBlobsV2", blobs_req);
+            try testing.expectEqual(want_blobs.items.len, g2.array.items.len);
+            for (g2.array.items, want_blobs.items) |x, wb| {
+                try testing.expectEqualSlices(u8, wb, try pl.data(ar, x.object.get("blob").?));
+                try testing.expectEqual(@as(usize, 128), x.object.get("proofs").?.array.items.len);
+            }
+            try testing.expectEqual(@as(i64, -38005), try e.code("engine_getBlobsV1", blobs_req));
+            // One unknown hash: V2 → null, V3 → null at that position only.
+            const mixed = try std.fmt.allocPrint(ar, "[[\"0x{x}\",\"{s}\"]]", .{ &want_hashes.items[0], z });
+            try testing.expect((try e.call("engine_getBlobsV2", mixed)) == .null);
+            const g3 = try e.call("engine_getBlobsV3", mixed);
+            try testing.expect(g3.array.items[0] == .object and g3.array.items[1] == .null);
+        } else {
+            const g1 = try e.call("engine_getBlobsV1", blobs_req);
+            for (g1.array.items, want_blobs.items) |x, wb| {
+                try testing.expectEqualSlices(u8, wb, try pl.data(ar, x.object.get("blob").?));
+                try testing.expectEqual(@as(usize, 48), (try pl.data(ar, x.object.get("proof").?)).len);
+            }
+            try testing.expect((try e.call("engine_getBlobsV2", blobs_req)) == .null); // v0 sidecars only
+        }
+        try testing.expectEqual(@as(i64, -38004), try e.code("engine_getBlobsV2", try std.fmt.allocPrint(ar, "[[{s}]]", .{blk2: {
+            var s: std.ArrayList(u8) = .empty;
+            for (0..129) |i| try s.print(ar, "{s}\"{s}\"", .{ if (i == 0) "" else ",", z });
+            break :blk2 s.items;
+        }})));
+
+        // fcU with attributes → getPayload: the bundle in block order, KZG-valid.
+        const gh = try std.fmt.allocPrint(ar, "0x{x}", .{&c.genesis.hash});
+        const attrs = "{{\"timestamp\":\"0x{x}\",\"prevRandao\":\"" ++ z ++ "\",\"suggestedFeeRecipient\":\"0x00000000000000000000000000000000000000fe\",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"" ++ z ++ "\"}}";
+        const fcu_a = try std.fmt.allocPrint(ar, "[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"" ++ z ++ "\",\"finalizedBlockHash\":\"" ++ z ++ "\"}}," ++ attrs ++ "]", .{ gh, 1012 });
+        const id = (try e.call("engine_forkchoiceUpdatedV3", fcu_a)).object.get("payloadId").?.string;
+        const idp = try std.fmt.allocPrint(ar, "[\"{s}\"]", .{id});
+        try testing.expectEqual(@as(i64, -38005), try e.code(if (osaka) "engine_getPayloadV4" else "engine_getPayloadV5", idp));
+        const gp = try e.call(if (osaka) "engine_getPayloadV5" else "engine_getPayloadV4", idp);
+        const bundle = gp.object.get("blobsBundle").?.object;
+        const nb = want_blobs.items.len;
+        const cms = bundle.get("commitments").?.array.items;
+        const prs = bundle.get("proofs").?.array.items;
+        const bls = bundle.get("blobs").?.array.items;
+        try testing.expectEqual(nb, cms.len);
+        try testing.expectEqual(nb, bls.len);
+        try testing.expectEqual(if (osaka) nb * 128 else nb, prs.len);
+        const sc_blobs = try ar.alloc(@import("../crypto/kzg.zig").Blob, nb);
+        const sc_cms = try ar.alloc([48]u8, nb);
+        const sc_prs = try ar.alloc([48]u8, prs.len);
+        for (bls, sc_blobs, want_blobs.items) |x, *d, wb| {
+            d.* = try pl.fixedData(131072, x);
+            try testing.expectEqualSlices(u8, wb, d);
+        }
+        for (cms, sc_cms, want_hashes.items) |x, *d, wh| {
+            d.* = try pl.fixedData(48, x);
+            try testing.expectEqualSlices(u8, &wh, &blobtx.versionedHash(d));
+        }
+        for (prs, sc_prs) |x, *d| d.* = try pl.fixedData(48, x);
+        const sc: blobtx.Sidecar = .{ .version = own, .blobs = sc_blobs, .commitments = sc_cms, .proofs = sc_prs };
+        try blobtx.verify(gpa, &sc, want_hashes.items);
+        const ep = gp.object.get("executionPayload").?;
+        try testing.expectEqual(@as(usize, included.len), ep.object.get("transactions").?.array.items.len);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "0x{x}", .{nb * 131072}), ep.object.get("blobGasUsed").?.string);
+
+        // getBlobs with the bundle's hashes = the bundle (served from the pool).
+        if (osaka) {
+            const g2 = try e.call("engine_getBlobsV2", blobs_req);
+            for (g2.array.items, 0..) |x, i| {
+                try testing.expectEqualStrings(bls[i].string, x.object.get("blob").?.string);
+                for (x.object.get("proofs").?.array.items, prs[i * 128 ..][0..128]) |p1, p2| try testing.expectEqualStrings(p2.string, p1.string);
+            }
+        } else {
+            const g1 = try e.call("engine_getBlobsV1", blobs_req);
+            for (g1.array.items, 0..) |x, i| try testing.expectEqualStrings(prs[i].string, x.object.get("proof").?.string);
+        }
+
+        // newPayloadV4 with those versioned hashes: VALID (one flipped → INVALID first).
+        const reqs = try std.fmt.allocPrint(ar, "{f}", .{std.json.fmt(gp.object.get("executionRequests").?, .{})});
+        var bad = try ar.dupe(u8, hashes_json);
+        bad[bad.len - 3] = if (bad[bad.len - 3] == '0') '1' else '0';
+        const np_bad = try std.fmt.allocPrint(ar, "[{f},{s},\"{s}\",{s}]", .{ std.json.fmt(ep, .{}), bad, z, reqs });
+        try testing.expectEqualStrings("INVALID", (try e.call("engine_newPayloadV4", np_bad)).object.get("status").?.string);
+        const np = try std.fmt.allocPrint(ar, "[{f},{s},\"{s}\",{s}]", .{ std.json.fmt(ep, .{}), hashes_json, z, reqs });
+        try testing.expectEqualStrings("VALID", (try e.call("engine_newPayloadV4", np)).object.get("status").?.string);
+        // Included → limbo: no longer pending, sidecars still served.
+        try testing.expectEqual(@as(usize, 0), n.pool.blobs.count);
+        try testing.expectEqual(included.len, n.pool.blobs.limbo.items.len);
+        const bh = ep.object.get("blockHash").?.string;
+        const fcu = "[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"{s}\",\"finalizedBlockHash\":\"{s}\"}},null]";
+        try testing.expectEqualStrings("VALID", (try e.call("engine_forkchoiceUpdatedV3", try std.fmt.allocPrint(ar, fcu, .{ bh, z, z }))).object.get("payloadStatus").?.object.get("status").?.string);
+        try testing.expectEqualStrings("0x1", (try u.call("eth_blockNumber", "[]")).string);
+        try testing.expectEqual(included.len, n.pool.blobs.limbo.items.len); // onNewHead: still included
+        if (osaka) {
+            try testing.expect((try e.call("engine_getBlobsV2", blobs_req)) != .null);
+            // Finality frees the limbo: the sidecars are gone.
+            _ = try e.call("engine_forkchoiceUpdatedV3", try std.fmt.allocPrint(ar, fcu, .{ bh, bh, bh }));
+            try testing.expectEqual(@as(usize, 0), n.pool.blobs.limbo.items.len);
+            try testing.expect((try e.call("engine_getBlobsV2", blobs_req)) == .null);
+            const g3 = try e.call("engine_getBlobsV3", blobs_req);
+            for (g3.array.items) |x| try testing.expect(x == .null);
+        } else {
+            // Reorg back to the genesis: the block's blob txs return to the pool, the next build includes them again.
+            _ = try e.call("engine_forkchoiceUpdatedV3", try std.fmt.allocPrint(ar, fcu, .{ gh, z, z }));
+            try testing.expectEqual(included.len, n.pool.blobs.count);
+            try testing.expectEqual(@as(usize, 0), n.pool.blobs.limbo.items.len);
+            const id2 = (try e.call("engine_forkchoiceUpdatedV3", try std.fmt.allocPrint(ar, "[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"" ++ z ++ "\",\"finalizedBlockHash\":\"" ++ z ++ "\"}}," ++ attrs ++ "]", .{ gh, 1013 }))).object.get("payloadId").?.string;
+            const gp2 = try e.call("engine_getPayloadV4", try std.fmt.allocPrint(ar, "[\"{s}\"]", .{id2}));
+            try testing.expectEqual(nb, gp2.object.get("blobsBundle").?.object.get("blobs").?.array.items.len);
+            try testing.expect((try e.call("engine_getBlobsV1", blobs_req)).array.items[0] != .null);
+        }
+    }
 }

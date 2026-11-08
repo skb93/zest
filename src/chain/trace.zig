@@ -25,10 +25,7 @@ const Hash = @import("../primitives.zig").Hash;
 /// (geth's log `index` is block-wide).
 pub fn traceTx(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State, block: *const blk.Block, hashes: []const Hash, hashes_base: u64, index: usize, tracer: *const interp.Tracer, log_base: ?*usize) !txm.Outcome {
     if (index >= block.txs.len) return error.TxIndexOutOfRange;
-    const h = &block.header;
-    const env = blk.blockEnv(cfg, h, hashes, hashes_base);
-    if (cfg.fork.atLeast(.cancun)) _ = try blk.systemCall(gpa, ar, st, env, blk.beacon_roots_address, &h.parent_beacon_block_root);
-    if (cfg.fork.atLeast(.prague)) _ = try blk.systemCall(gpa, ar, st, env, blk.history_storage_address, &h.parent_hash);
+    const env = try blockStart(gpa, ar, cfg, st, block, hashes, hashes_base);
     var logs: std.ArrayList(state_mod.Log) = .empty;
     for (block.txs[0..index]) |*d| {
         switch (try txm.applyWithLogs(gpa, st, env, &d.tx, &logs, ar)) {
@@ -38,4 +35,16 @@ pub fn traceTx(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State
     }
     if (log_base) |p| p.* = logs.items.len;
     return txm.applyTraced(gpa, st, env, &block.txs[index].tx, tracer);
+}
+
+/// The block-start part of `block.execute` on the parent state (EIP-4788 since
+/// Cancun, EIP-2935 since Prague): returns the block's environment. Tracing a
+/// whole block = this, then `transaction.applyTraced` for every transaction in
+/// order (`debug_traceBlockBy*`: one pass instead of `traceTx` per index).
+pub fn blockStart(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State, block: *const blk.Block, hashes: []const Hash, hashes_base: u64) !interp.BlockEnv {
+    const h = &block.header;
+    const env = blk.blockEnv(cfg, h, hashes, hashes_base);
+    if (cfg.fork.atLeast(.cancun)) _ = try blk.systemCall(gpa, ar, st, env, blk.beacon_roots_address, &h.parent_beacon_block_root);
+    if (cfg.fork.atLeast(.prague)) _ = try blk.systemCall(gpa, ar, st, env, blk.history_storage_address, &h.parent_hash);
+    return env;
 }
