@@ -30,9 +30,13 @@ extern fn secp256k1_ecdsa_sign_recoverable(ctx: *const Context, sig: *Recoverabl
 extern fn secp256k1_ecdsa_recoverable_signature_serialize_compact(ctx: *const Context, out64: *[64]u8, recid: *c_int, sig: *const RecoverableSig) c_int;
 extern fn secp256k1_ecdsa_recoverable_signature_parse_compact(ctx: *const Context, sig: *RecoverableSig, in64: *const [64]u8, recid: c_int) c_int;
 extern fn secp256k1_ecdsa_recover(ctx: *const Context, pk: *PubKey, sig: *const RecoverableSig, msg32: *const [32]u8) c_int;
+const PlainSig = extern struct { data: [64]u8 };
+extern fn secp256k1_ecdsa_signature_parse_compact(ctx: *const Context, sig: *PlainSig, in64: *const [64]u8) c_int;
+extern fn secp256k1_ecdsa_verify(ctx: *const Context, sig: *const PlainSig, msg32: *const [32]u8, pk: *const PubKey) c_int;
 
 const SECP256K1_CONTEXT_NONE: c_uint = 1;
 const SECP256K1_EC_UNCOMPRESSED: c_uint = 1 << 1;
+const SECP256K1_EC_COMPRESSED: c_uint = (1 << 1) | (1 << 8);
 
 /// Signing and key generation need a context with the generator tables built (the static
 /// context only verifies / multiplies arbitrary points). Created once, never freed.
@@ -131,9 +135,52 @@ pub fn recover(sig: *const Signature, msg: *const [32]u8) Error!PublicKey {
     return serialize(&pk);
 }
 
+/// 33-byte SEC1 compressed form (the ENR "secp256k1" entry).
+pub fn compress(pub64: *const PublicKey) Error![33]u8 {
+    const pk = try parse(pub64);
+    var out: [33]u8 = undefined;
+    var len: usize = out.len;
+    _ = secp256k1_ec_pubkey_serialize(secp256k1_context_static, &out, &len, &pk, SECP256K1_EC_COMPRESSED);
+    std.debug.assert(len == 33);
+    return out;
+}
+
+/// Inverse of `compress` (rejects points not on the curve and other prefixes).
+pub fn decompress(c: *const [33]u8) Error!PublicKey {
+    if (c[0] != 0x02 and c[0] != 0x03) return error.InvalidPublicKey;
+    var pk: PubKey = undefined;
+    if (secp256k1_ec_pubkey_parse(secp256k1_context_static, &pk, c, c.len) != 1) return error.InvalidPublicKey;
+    return serialize(&pk);
+}
+
+/// Verify a 64-byte `r ‖ s` signature over `msg` (the ENR "v4" scheme). High-s is rejected,
+/// as go-ethereum's `VerifySignature` does.
+pub fn verify(sig: *const [64]u8, msg: *const [32]u8, pub64: *const PublicKey) bool {
+    const pk = parse(pub64) catch return false;
+    var s: PlainSig = undefined;
+    if (secp256k1_ecdsa_signature_parse_compact(secp256k1_context_static, &s, sig) != 1) return false;
+    return secp256k1_ecdsa_verify(secp256k1_context_static, &s, msg, &pk) == 1;
+}
+
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test "compressed keys and plain verify" {
+    const k = hex.bytes(32, "b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291");
+    const p = try publicKey(&k);
+    const c = try compress(&p);
+    try testing.expectEqualSlices(u8, &hex.bytes(33, "03ca634cae0d49acb401d8a4c6b6fe8c55b70d115bf400769cc1400f3258cd3138"), &c);
+    try testing.expectEqual(p, try decompress(&c));
+    var bad = c;
+    bad[0] = 0x04;
+    try testing.expectError(error.InvalidPublicKey, decompress(&bad));
+    var msg: [32]u8 = @splat(0x33);
+    const sig = try sign(&k, &msg);
+    try testing.expect(verify(sig[0..64], &msg, &p));
+    msg[5] ^= 1;
+    try testing.expect(!verify(sig[0..64], &msg, &p));
+}
 const hex = @import("hex.zig");
 
 test "public key, ECDH symmetry, sign/recover round trip" {

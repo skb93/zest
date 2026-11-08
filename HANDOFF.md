@@ -13,9 +13,9 @@ State as of 2026-11-07 (commit after this file lands). Read `README.md` first.
 | `src/chain/payload.zig` | Engine API `engine_newPayloadV4`: JSON params → payload, payload → block (blockHash + blob versioned hashes), VALID / INVALID / -32602 / -38005 |
 | `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet`, `fromFixture` (EEST networks) |
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution) |
-| `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn` (see known gaps 7). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e) — consolidate onto the spec |
+| `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params (see known gaps 7). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`) |
-| `tools/` | `zest-p2p-probe`, `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP); `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
+| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP); `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -227,10 +227,63 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    `sudo python3 -I tools/reth-enode.py` → `zest-p2p-probe <enode with 192.168.86.69:30333>`.
    Probe status: zest's own Status claims a genesis-only node (eth/69: blocks 0..0; eth/68: td 2^34) with the
    Frontier fork id `0xfc64ec04`/1150000, which an up-to-date peer accepts as syncing (EIP-2124 rule 2). The
-   probe never answers Ping and sends nothing after Status except Disconnect.
-   Open: discv4 (and v5), a listener (`Conn.accept` exists, untested on a socket), Ping/Pong handling in a
-   long-lived session, eth/68 GetBlockHeaders/GetBlockBodies/Receipts, snap/1, peer management, read
-   timeouts via `std.Io` (the probe uses SO_RCVTIMEO).
+   probe never answered Ping and sent nothing after Status except Disconnect (fixed in 7b: it now runs on
+   `session.Peer`).
+   **7b. discv4, eth download, Hoodi (11-08):**
+   | file | what |
+   |---|---|
+   | `enr.zig` | EIP-778 records, "v4" scheme: decode + verify (≤ 300 B, keys strictly sorted, `id`=v4, compressed `secp256k1`, ip/tcp/udp(6), `eth` = `[[hash, next], …]`), `encode` (signs; RFC 6979 so the EIP vector re-encodes byte for byte), text `enr:` form |
+   | `discv4.zig` | packet codec (hash check, signer recovery, type, RLP with EIP-8 extras and trailing data ignored, `now` → error.Expired), all six packet types incl. EIP-868 enr-seq, `logDistance`, Kademlia `Table` (k=16, 256 buckets, LRU order, `closest`), `Ip.isPublicV4` |
+   | `disc.zig` | `Service`: one UDP socket (`std.Io.net` `bind` + `receiveTimeout`), bonding (ping → pong + their ping answered), `queryNeighbors`, `requestEnrs` (record must be signed by the responder's key), `lookup` (α=3 of the k closest unqueried per round); `max_nodes` cap; contact policy below |
+   | `eth.zig` | GetBlockHeaders/BlockHeaders/GetBlockBodies/BlockBodies codecs, `parseHeader` (15–21 fields, so pre-Prague headers too; `chain/block.zig` is Prague-only), `verifyHeaders`, `verifyBody` |
+   | `session.zig` | `Peer`: `connectTimeout` (raw Linux non-blocking connect + poll — Zig 0.17's `IpAddress.connect` *panics* with a timeout: "TODO implement netConnectIpPosix with timeout"), `TimedReader` (an `Io.Reader` whose reads go through `io.operateTimeout(.net_read)`; error.Timeout in `readError()`), Hello, Status (genesis-only node; peer validated by EIP-2124 at wall-clock time), `getHeaders`/`getBodies` with request ids; while waiting it answers Ping, answers GetBlockHeaders/Bodies/Receipts/PooledTxs with empty lists, skips gossip, ignores stale ids |
+   | `hoodi.zig` | chain/network id 560048, genesis hash, fork times, bootnodes, genesis header builder (Cancun layout) |
+   | `tools/p2p_crawl.zig` | `zest-p2p-crawl [--genesis genesis.json] [--out DIR] [--max-nodes ≤200] [--max-secs ≤300] [--dial ≤5] [--headers 1000] [--skip k16,…] [--dial-boot 1] [--recent 1]` |
+
+   Contact policy (`disc.Service`, outbound client): sends only to public unicast IPv4 (RFC 1918, CGNAT,
+   loopback, link-local, multicast, documentation ranges refused — so never the LAN, incl. the local reth),
+   never to our own external address (learnt from the bootnodes' Pong `to`), and answers a packet only if
+   it comes from the exact endpoint of a node we pinged first (`accept_unsolicited` is for tests). The crawl
+   tool dials one TCP connection at a time. Probe gaps from 7 closed: Pings answered (`--hold`), read
+   deadlines via `std.Io`, Hoodi Status with `--hoodi`.
+
+   Vectors / tests: the five EIP-8 discovery packets (ping v4 + v555, pong, findnode, neighbours: every
+   field), EIP-778 record (decode, node id, signature bytes, byte-exact re-encode), round trip of every
+   packet type, table vs brute-force sort, loopback 3-node discovery (bond, Neighbors, ENR, lookup),
+   unsolicited-ping test, eth codec + chain/body checks, a session against a scripted RLPx peer over
+   loopback TCP (Ping, unservable request, gossip, stale id, headers, 300 ms timeout), Hoodi fork ids
+   (genesis `0xbef71d30`/next Prague, Prague `0x0929e24e`). Input mutations: every flipped hash byte →
+   BadHash; any flipped byte after the hash (hash recomputed) → never the signer; expiry +1 s → Expired;
+   every flipped ENR byte → rejected; every flipped body byte → rejected; forked header → BrokenChain.
+   Code mutations (each caught): hash check removed (discv4 mutations test), ENR signature check removed
+   (ENR mutations test), parent-link check removed (header chain test), withdrawals-root check removed
+   (body test), expiry check removed (discv4 mutations + round trip), private-IP filter removed
+   (unsolicited/contact test). Loopback interop with `tools/rlpx-testpeer.py` still passes.
+
+   **Hoodi parameters:** from eth-clients/hoodi `metadata/genesis.json` + `enodes.yaml` (fetched 11-08):
+   chain id 560048, genesis time 1742212800, Shanghai/Cancun at genesis, Prague 1742999832, Osaka
+   1761677592, BPO1 1762365720, BPO2 1762955544. `zest-p2p-crawl --genesis` recomputes the state root of
+   the 335-account alloc (`0xda87d7f5f91c51508791bbcbd4aa5baf04917830b86985eeb9ad3d5bfb657576`) and the
+   genesis header hash `0xbbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b` (match).
+   ForkID now: `0x23aa1351`, next 0 — the same as the ENR `eth` entry of EF bootnode dcl1; 11, 5, 20
+   and 7 ENRs per run carried it (dcl1 included; the runs overlap). (The most common other ids: `0x22d523b2`, mainnet `0x07c9462e`,
+   `0x62ebcfaf`, `0xd38cc282`, which have not been identified.)
+
+   **Live runs (11-08, 4 runs, our node key random per run):** 6 bootnodes → 5 bonded (the Lodestar one
+   never answered UDP); 200 nodes seen after 34–51 s (3–4 lookups), 98–181 bonded, 47–165 ENRs (0–1 bad),
+   5–20 current-Hoodi nodes with a TCP port per run. Dialled 5+4+5+5 = 19 (sequentially, 18 distinct
+   Hoodi ENR nodes + the Lodestar bootnode): **every Hoodi peer completed the RLPx handshake and then sent
+   `Disconnect(too_many_peers)`** as its first frame; the bootnode closed TCP (EndOfStream). Run 4
+   picked the newest ENR seqs (recently restarted nodes): same result. So no Hello, client id or Status from a
+   real peer yet, and headers 0..1,000 were **not** downloaded live; download + verification are tested
+   only against the scripted peer. Traffic per run: UDP 50–81 KB out / 83–136 KB in, TCP ~2–3 KB each way.
+   Retry: `zest-p2p-crawl --genesis …/genesis.json --out DIR` (add `--skip` with the key prefixes
+   of full peers from earlier runs); a real client would keep dialling dozens of peers until a slot opens.
+   That needs a larger dial budget than this run was allowed (≤ 5 per run).
+
+   Open: a listener (inbound would get a slot from peers that dial *us*: needs an open port), discv5,
+   peer management (retry / many dials), snap/1, receipts, the sync pipeline (headers → bodies → execution
+   on the disk store), consolidate ForkID onto `chain/spec.zig`.
 
 ## Differential fuzzing (`zig build fuzz` → `zig-out/bin/zest-fuzz`, 11-07)
 Zig 0.17.1's built-in `zig build test --fuzz` fails here ("corrupted coverage file: pcs_len was zero"), so
