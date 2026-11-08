@@ -1053,6 +1053,62 @@ pub const Db = struct {
     }
 
     // ------------------------------------------------------------------
+    // Snap sync support (`snapshot.zig`; additive, agent 30, 2026-11-08)
+    // ------------------------------------------------------------------
+
+    /// Key of the branch record at nibble `path` of the account trie
+    /// (`storage` null) or of `storage`'s storage trie.
+    pub fn snapRecordKey(ar: Allocator, storage: ?*const Hash, path: []const u8) ![]u8 {
+        return nodeKey(ar, if (storage) |k| .{ .storage = k } else .accounts, path);
+    }
+
+    /// The record value a freshly built branch gets (`builder.Built`).
+    pub fn snapRecordValue(db: *const Db, out: *std.ArrayList(u8), ar: Allocator, b: bld.Built) !void {
+        try encodeRecord(out, ar, b, db.opts.ref_min);
+    }
+
+    /// Reference (and leaf count) of the node that sits in the slot at nibble
+    /// path `path` of the local trie, from the flat state and the branch
+    /// records (as committed in the open transaction); null if no key has
+    /// that prefix. For `path` = "" this is the root node's reference.
+    pub fn snapSlotRef(db: *Db, gpa: Allocator, storage: ?*const Hash, path: []const u8) !?struct { ref: NodeRef, count: u64 } {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
+        const t = try db.tx();
+        const sp: Space = if (storage) |k| .{ .storage = k } else .accounts;
+        const job: Job = .{ .sp = sp, .changed = &.{} };
+        var w: Walk = .{ .db = db, .t = t, .ar = ar, .job = &job };
+        defer w.deinit();
+        const pre = try nodeKey(ar, sp, path);
+        const base_len = pre.len - path.len;
+        const c = try t.cursor(db.nodesDbi(sp));
+        const kv = try c.get(.set_range, pre, null);
+        var top: ?struct { path: []const u8, rec: Record } = null;
+        if (kv) |x| if (std.mem.startsWith(u8, x.key, pre)) {
+            top = .{ .path = try ar.dupe(u8, x.key[base_len..]), .rec = try decodeRecord(ar, try ar.dupe(u8, x.val)) };
+        };
+        c.close();
+        if (top) |tp| try w.emitAround(path, tp.path, tp.rec) else try w.scan(path, path, null);
+        if (w.items.items.len == 0) return null;
+        var b = bld.Builder.init(ar);
+        defer b.deinit();
+        const r = try b.node(w.items.items, path.len, 0);
+        return .{ .ref = r.ref, .count = r.count };
+    }
+
+    /// Commit the open transaction as a new base whose state was written
+    /// directly (snap sync: flat tables + records built by `snapshot.zig`,
+    /// root already checked): head = (number, hash, root), changesets dropped.
+    pub fn snapCommitBase(db: *Db, number: u64, hash: Hash, root: Hash) !void {
+        if (db.pending.active) return error.UncommittedBlock;
+        const t = try db.writeTxn();
+        try t.drop(db.undo);
+        try db.writeHead(t, .{ .number = number, .hash = hash, .state_root = root });
+        try db.commitTxn();
+    }
+
+    // ------------------------------------------------------------------
     // Reference implementation and consistency checks (tests, --verify-root)
     // ------------------------------------------------------------------
 
