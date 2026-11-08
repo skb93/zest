@@ -49,6 +49,19 @@ pub fn isLoopback(a: net.IpAddress) bool {
     };
 }
 
+/// `address.listen` with SO_REUSEADDR (TIME_WAIT re-binds) but without SO_REUSEPORT, which
+/// std's `reuse_address` also sets: with it, any process of the same user could bind the same
+/// port and get a share of the connections (the CL's JWTs, forged answers) — security review S17.
+pub fn listenExclusive(io: std.Io, address: net.IpAddress) !net.Server {
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    errdefer listener.deinit(io);
+    const linux = std.os.linux;
+    var zero: i32 = 0;
+    if (linux.errno(linux.setsockopt(listener.socket.handle, linux.SOL.SOCKET, linux.SO.REUSEPORT, @ptrCast(&zero), @sizeOf(i32))) != .SUCCESS)
+        return error.SetSockOptFailed;
+    return listener;
+}
+
 pub const Stats = struct {
     connections: std.atomic.Value(usize) = .init(0),
     requests: std.atomic.Value(usize) = .init(0),
@@ -83,18 +96,8 @@ pub const Server = struct {
         if (!opts.allow_non_loopback and !isLoopback(opts.address)) return error.NonLoopbackAddress;
         const s = try gpa.create(Server);
         errdefer gpa.destroy(s);
-        var listener = try opts.address.listen(io, .{ .reuse_address = true });
+        var listener = try listenExclusive(io, opts.address);
         errdefer listener.deinit(io);
-        // std's `reuse_address` sets SO_REUSEPORT as well as SO_REUSEADDR: any process of the same
-        // user could then bind this port too and get a share of the CL's connections (JWTs,
-        // forged answers) — security review S17. Keep SO_REUSEADDR (TIME_WAIT re-binds), drop
-        // SO_REUSEPORT before anything can join.
-        {
-            const linux = std.os.linux;
-            var zero: i32 = 0;
-            if (linux.errno(linux.setsockopt(listener.socket.handle, linux.SOL.SOCKET, linux.SO.REUSEPORT, @ptrCast(&zero), @sizeOf(i32))) != .SUCCESS)
-                return error.SetSockOptFailed;
-        }
         s.* = .{ .gpa = gpa, .io = io, .opts = opts, .handler = handler, .listener = listener, .port = listener.socket.address.getPort() };
         s.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{s});
         return s;

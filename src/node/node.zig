@@ -304,7 +304,7 @@ fn readOrCreateJwt(gpa: Allocator, io: Io, cfg: *const Config) !zest.rpc.jwt.Sec
         error.FileNotFound => blk: {
             if (cfg.jwt_path != null) return e;
             var raw: [32]u8 = undefined;
-            io.random(&raw);
+            try io.randomSecure(&raw); // no weaker fallback for a long-lived secret (review S13)
             var hex: [66]u8 = undefined;
             _ = std.fmt.bufPrint(&hex, "0x{x}", .{&raw}) catch unreachable;
             const f = try cwd.createFile(io, path, .{ .permissions = .fromMode(0o600) });

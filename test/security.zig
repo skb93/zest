@@ -581,3 +581,36 @@ test "poc S11: GetBlockBodies naming one 1 MiB block 1024 times: ~37 KB in, >2 M
     std.debug.print("\n[S11] bodies: {d} B request -> {d} B answer ({d} items, x{d}); headers: {d} B -> {d} B; no rate limit per peer in peers.sessionLoop\n", .{ req.len, a.payload.len, a.items, a.payload.len / req.len, hreq.len, ha.payload.len });
     try testing.expect(a.payload.len >= 2 << 20);
 }
+
+// ---------------------------------------------------------------------------
+// S19: blob pool — KZG verification and v0→v1 cell-proof conversion run before the cheap checks.
+
+test "poc S19: an unfunded sender's 6-blob version-0 sidecar costs full KZG work before InsufficientFunds" {
+    const blobtx = zest.chain.blobtx;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var st: State = undefined;
+    var head: blk.Header = undefined;
+    var cfg: blk.Config = undefined;
+    poolEnv(&st, &head, &cfg);
+    defer st.deinit();
+    head.excess_blob_gas = 0;
+    var pool = pool_mod.Pool.init(testing.allocator, .{});
+    defer pool.deinit();
+    const sk: [32]u8 = @splat(0x5c); // never funded
+    // Built once (the attacker can replay the same bytes: nothing is remembered on rejection).
+    const t = try blobtx.makeNetworkTx(ar, &sk, 1, 0, 1, 1000, 1000, 6, 7, 0);
+    const reps = 3;
+    var e: ?anyerror = null;
+    const t0 = std.Io.Clock.awake.now(testing.io).nanoseconds;
+    for (0..reps) |_| {
+        _ = pool.add(&st, &cfg, &head, t.raw) catch |x| {
+            e = x;
+        };
+    }
+    const ms = @divFloor(std.Io.Clock.awake.now(testing.io).nanoseconds - t0, std.time.ns_per_ms * reps);
+    std.debug.print("\n[S19] {d} B eth_sendRawTransaction (6 blobs, version-0 sidecar, unfunded sender) -> {any} after {d} ms of KZG work each (under the node mutex on the RPC path)\n", .{ t.raw.len, e, ms });
+    try testing.expectEqual(@as(?anyerror, error.InsufficientFunds), e);
+    try testing.expect(ms >= 20);
+}

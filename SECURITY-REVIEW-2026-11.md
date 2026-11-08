@@ -1,6 +1,8 @@
 # zest — external-style security review (2026-11-08)
 
-Reviewer: Claude (agent 33), worktree branch `worktree-agent-a9c8742a643626279`, base `main` c981824.
+Reviewer: Claude (agent 33), worktree branch `worktree-agent-a9c8742a643626279`; reviewed on `main`
+c981824, then main e12482c merged in (node binary, blob pool, snap/1) and its new surface added
+(S18–S20, S6 update).
 Method: read the network-facing code as an attacker would, then **confirm every finding with a
 proof-of-concept** (unit test or loopback scripted peer / local HTTP on 127.0.0.1:49100–49199; no
 traffic left the host). A finding without a PoC is labelled *suspected*. Fixes were made where they
@@ -19,7 +21,11 @@ shared host.
 Everything reachable from the network on `main` c981824:
 * devp2p: `src/p2p/` — discv4 + ENR (`disc.zig`, `discv4.zig`, `enr.zig`), RLPx (`rlpx.zig`, `ecies.zig`,
   `conn.zig`), Snappy, Hello/Status/eth (`proto.zig`, `eth.zig`, `session.zig`), serving (`serve.zig`),
-  peer manager (`peers.zig`). (`snap*` and the blob pool are not on main: not reviewed.)
+  peer manager (`peers.zig`); after the merge of e12482c: snap/1 (`p2p/snap.zig`, `sync/snap.zig`,
+  `sync/rangeproof.zig`, read for pivot choice, size limits and loop bounds).
+* Node binary (`src/node/`, `tools/zest.zig`): CLI defaults, JWT file creation, metrics listener, the
+  CL-driven sync driver (`node/sync.zig`).
+* Blob pool (`src/chain/blobpool.zig`, `blobtx.zig`) as reached by `eth_sendRawTransaction`.
 * Sync: `src/sync/download.zig`, `pipeline.zig`, `store.zig`.
 * Engine API: `src/rpc/server.zig`, `jwt.zig`, `jsonrpc.zig`, `engine.zig`.
 * User JSON-RPC: `src/rpc/eth.zig`, `call.zig`, `chaindata.zig`.
@@ -60,9 +66,12 @@ process, which can reach loopback).
 | S10 | **high** (A2 pre-method; user port pre-everything) | `rpc/jsonrpc.zig`: std.json inflates a 5 MiB body of small values to ~1 GiB before any check | **fixed** (user port) | `jsonrpc: value-count limit before parsing (security review S10)`; secpoc `S10 (fixed)` |
 | S17 | medium (local same-uid process) | `rpc/server.zig`: std's `listen(.reuse_address = true)` also sets **SO_REUSEPORT** — a second process of the same user can bind the Engine API / user port and the kernel hands it a share of the CL's connections (fresh JWTs, forged answers) | **fixed** | `server: a second listener cannot share the port (no SO_REUSEPORT, security review S17)` |
 | S11 | low (A1) | `p2p/serve.zig` + `peers.zig`: no per-peer request rate limit; one 40-byte GetBlockBodies → up to the largest body (≥ 2 MiB soft cap per answer) | recommended | secpoc `poc S11` |
-| S12 | low (latent) | `rpc/engine.zig` fcU: `n.tree.setHead(head) catch unreachable` — fine in memory, reachable (UB in ReleaseFast) once `Node` runs on the disk tree (`LmdbMapFull`, I/O, `InvalidForkChoice` vs the tree's own safe/finalized) | recommended (node wiring) | suspected (code reading) |
-| S13 | low / info | `tools/engine.zig` + `jwt.zig`: secret file mode not checked (world-readable accepted), all-zero secret accepted; a token is replayable for ±60 s (the spec allows it) | recommended | suspected (code reading) |
+| S12 | info | `rpc/engine.zig` fcU: `n.tree.setHead(head) catch unreachable` — would be UB on a disk-tree error | resolved on main (e12482c: disk mode goes through `setForkChoice` with errors mapped; the `catch unreachable` is now in the in-memory branch only, where it cannot fail) | code reading |
+| S13 | low / info | JWT secret: `zest` creates `jwt.hex` 0600 (good) but drew it from `io.random` (CSPRNG *with a weaker fallback*); an existing file's mode is not checked, all-zero secrets accepted (also `zest-engine`); tokens replayable for ±60 s (spec) | partly fixed (`io.randomSecure`), rest recommended | code reading |
 | S14 | low | `rpc/server.zig`: responses are written without a deadline: a client that never reads a large answer keeps its slot (bounded by S1's cap) | recommended | suspected |
+| S18 | **critical** for snap use (A1, design) | `sync/snap.zig` pivot: the highest head any snap peer *announces* − 8, header from two agreeing peers → two Sybils choose the state root zest downloads, verifies against and commits as its base; one peer announcing `latest = 2^64−2` stalls pivot choice (30 s rounds until `max_ms`, 1 h) | recommended (snap owner: take the pivot from the CL via `pivot_fn`) | code reading (same mechanism as the S6 PoC) |
+| S19 | **high** (A2 if exposed; A1 once blob gossip exists) | `chain/blobpool.zig` `add`: sidecar KZG verification and the version-0 → cell-proof conversion run **before** the nonce / gap / sender-cap / cumulative-balance / capacity checks — an unfunded key buys full KZG work per request, under the node mutex | recommended (blob pool owner: reorder) | secpoc `poc S19` |
+| S20 | medium (local) | `node/metrics.zig`: one accept thread, no read deadline → one idle connection stops `/metrics` for good; listener shared via SO_REUSEPORT (S17) | **fixed** | `metrics: an idle connection no longer stops the endpoint (security review S20)` |
 | S15 | info | `p2p/disc.zig`: nodes from Neighbors enter the Kademlia table without an endpoint proof (geth adds them only after bonding); `max_nodes` stops all learning once reached | recommended | (S5 test covers the flood) |
 | S16 | info | in memory, a historical state read (`eth_getBalance` at an old block, …) re-executes up to ~2×31 blocks under the node mutex (snapshot every 32) | note | — |
 
@@ -174,6 +183,18 @@ so any peer's data is checked against a trusted hash and "confirmation" is not n
 (prune changesets) beyond what the CL finalized; ban by (IP, key) and do not ban a peer for being the
 minority until its chain is shown wrong against the anchor. Until then, treat `zest-p2p-sync` as a
 test tool only.
+**Update after merging main e12482c (node binary):** the node's default `--sync-target cl` walks
+headers *backwards by hash* from the CL's head (`node/sync.zig`), so for gaps up to `skeleton_max`
+(65,536 blocks) peer data is checked against the CL anchor before execution — the fix recommended
+above, for short gaps. For longer gaps (any initial sync of Hoodi/mainnet from genesis) it switches
+to the forward downloader **with two-peer confirmation**, executes and commits everything up to the
+walked headers, and only then compares the tip with the lowest walked header's parent
+(`forwardStep`: `PeersChainDiffersFromCl`). By then a Sybil pair's chain has been executed, made the
+head and (pipeline `finalize_every`/`finalize_lag`) finalized below the reorg window, so the job fails
+and the node cannot reorg back: S6 still applies to every long sync. Recommendation: keep walking
+backwards by hash to the local head (headers to disk if they do not fit in memory, geth's skeleton),
+or at least check each forward segment against sparse anchored checkpoints (the walked headers' hashes
+are known) before it is queued for execution; never finalize above what the CL finalized.
 
 ### S7 — unconfirmed bodies have no byte budget (recommended, sync owner)
 `makeBodyTasks` fetches bodies for every linked header (up to `lookahead` = 8,192 above the commit
@@ -238,14 +259,19 @@ dialled can do it (TCP, no spoofing), so it is bandwidth/disk-read exhaustion, n
 **Recommendation:** a per-peer token bucket on served bytes/requests (e.g. 2 MiB/s, burst 8 MiB) and
 de-duplicated hashes per request; disconnect peers that exceed it persistently.
 
-### S12 — `catch unreachable` on setHead (recommended, node wiring)
+### S12 — `catch unreachable` on setHead (resolved on main)
+(Original note, for the record; main e12482c now persists disk-mode fork choice through
+`setForkChoice` with its errors mapped, leaving the `catch unreachable` only in the in-memory branch.)
 `engine.zig` forkchoiceUpdated: `n.tree.setHead(head) catch unreachable`. `Tree.setHead` =
 `setForkChoice(head, t.safe, t.finalized)`: in memory only `UnknownBlock` (checked just before), but in
 disk mode it persists the fork choice (LMDB errors incl. `LmdbMapFull`) and checks the *tree's* safe/
 finalized ancestry — unreachable becomes reachable (UB in ReleaseFast) once `Node` gets `--db`. Map
 the error to -32603 (and keep `n.safe/finalized` unchanged) when wiring the disk tree.
 
-### S13 — JWT secret handling (recommended)
+### S13 — JWT secret handling (partly fixed)
+Node binary (`src/node/node.zig` `readOrCreateJwt`): the file is created 0600 — good — but the 32
+bytes came from `io.random`, which std documents as a CSPRNG seeded by `randomSecure` "or a less
+secure mechanism upon failure"; now `io.randomSecure` (fails instead of falling back). Rest below.
 `zest-engine` reads the secret file without checking its mode (a 0644 `jwt.hex` is accepted), accepts
 an all-zero secret, and the ±60 s `iat` window allows replay of a captured token for up to 2 minutes
 (spec-conformant; geth/reth behave the same). Recommend: warn (or refuse) when the file is group/world
@@ -257,6 +283,39 @@ as other clients do.
 (`eth_getLogs` up to 20,000 logs, a batch of blocks) and never reads blocks its thread once the socket
 buffers fill. Bounded by S1's cap. Use `operateTimeout(.net_write)` (or poll + nonblocking) with the
 request deadline.
+
+### S18 — snap pivot chosen by peers (recommended, snap owner)
+`Syncer.choosePivot` (without `pivot_fn`): `best = max(latest)` over the snap sessions' announced
+heads (Status / BlockRangeUpdate, any value but exactly 2^64−1), pivot = best − 8, then the header of
+that number from **two peers that must agree**. Everything after (ranges, proofs, healing) is verified
+against that header's state root, so a Sybil pair that announces a head and answers the header
+request decides the whole state zest commits as its base (`snapCommitBase`). A single peer announcing
+`latest = 2^64−2` makes every round ask for a block nobody has (30 s per round, until `max_ms`). The
+range proofs themselves looked sound (`rangeproof.zig`: strictly increasing keys, no empty values,
+proof nodes by hash, 64-nibble paths, rebuild-and-compare; bloated proofs allowed as geth); response
+sizes are bounded by the 16 MiB message cap and `*_bytes` asks; healing is bounded by
+`max_heal_rounds` (12) and `max_ms`. **Recommendation:** in the node, set `pivot_fn` from the CL
+(the finalized or a recent safe block hash from forkchoiceUpdated, header fetched by hash and checked
+against it), and ignore announced heads beyond what the CL has seen.
+
+### S19 — blob pool does the expensive work first (recommended, blob pool owner)
+`Pool.add` → `BlobPool.add`: versioned-hash checks, then `blobtx.verify` (all blob / cell proofs) and,
+under Osaka with `convert_legacy` (default on), `toCellProofs` (128 cell proofs per blob), and only
+then nonce, gap, sender cap, cumulative balance and capacity. `Pool.add` does not check the balance
+before handing over. PoC (`poc S19`): an unfunded key's 6-blob version-0 network tx (~800 KB, fits the
+user port's 5 MiB as hex) → `error.InsufficientFunds` after **S19_MS ms** of KZG work per request,
+repeatable with the same bytes (nothing is remembered on rejection), under the node mutex on the RPC
+path. **Recommendation:** run every stateless-cheap and state check (nonce window, gap, sender cap,
+cumulative balance, replacement bump, capacity/priority) before `blobtx.verify` / `toCellProofs`;
+cache the hashes of recently rejected sidecars; consider refusing version-0 sidecars under Osaka on
+the RPC (geth accepts conversion only for local submissions); rate-limit per connection.
+
+### S20 — metrics endpoint (fixed)
+`node/metrics.zig` served scrapes on its single accept thread with no read deadline: a client that
+connects and sends nothing stops the endpoint until it disconnects (any local process; loopback
+only). Fix: reads through `TimedReader` with `read_timeout_ms` (5 s), listener via
+`server.listenExclusive` (no SO_REUSEPORT, S17). Regression test: an idle connection is open while a
+scrape is served within the timeout; a second listener on the port is `AddressInUse`.
 
 ### S15 / S16 — notes
 S15: geth only inserts nodes into its table after an endpoint proof (ping/pong); zest inserts
@@ -276,19 +335,25 @@ P6) rather than security, as long as the JWT secret stays secret (S13).
 
 | file | change |
 |---|---|
-| `src/rpc/server.zig` (S17) | `Server.start` clears SO_REUSEPORT on the listener after `listen`; regression test (ports 49120–49129) |
+| `src/rpc/server.zig` (S17) | `pub fn listenExclusive` (listen with SO_REUSEADDR, then clear SO_REUSEPORT), used by `Server.start`; regression test (ports 49120–49129) |
+| `src/node/metrics.zig` (S20) | listener via `listenExclusive`; requests read through `TimedReader` with `read_timeout_ms` = 5 s; regression test |
+| `src/node/node.zig` (S13) | `readOrCreateJwt`: `io.randomSecure` instead of `io.random` |
 | `src/rpc/server.zig` | `Options.max_connections` (64), `request_timeout_ms` (30 s), `idle_timeout_ms` (120 s); `Stats.refused`; `acceptLoop` closes connections over the cap; `connLoop` reads through `session.TimedReader` with an idle deadline then a per-request deadline; regression test (S1, ports 49100–49109) |
 | `src/p2p/disc.zig` | `k_nodes_per_findnode` (16), `Peer.findnode_got` reset in `findNode`, Neighbors handling stops at the cap; regression test (S5) |
 | `src/p2p/peers.zig` | `Config.max_per_ip` (1) / `max_per_subnet` (2, /24), `Manager.ipRoom`, checked in `pickCandidate` (off with `allow_private`); regression test (S6 mitigation) |
 | `src/rpc/eth.zig` | `max_filter_addresses` / `max_filter_alternatives` (1,000) in `parseFilter`; `BloomProbe` + `Filter.address_probes/topic_probes` used by `mayMatch` (`bloomHas` unchanged, still pub); `max_reward_percentiles` (100) in `feeHistory`; `user_limits.max_values = 50_000`; regression tests (S8, S9) |
 | `src/rpc/jsonrpc.zig` | `Limits.max_values`, `shapeWithin` (depth + value count in one scan; `depthWithin` now calls it), checked in `handleLimited` → -32600 "too many values"; regression test (S10) |
 | `build.zig` | `zig build secpoc` step (`test/security.zig`), not part of `test` |
-| `test/security.zig` | PoCs S2a, S2b, S3, S4, S6, S7, S11 (assert the weakness) + post-fix checks S1, S8, S9, S10 |
+| `test/security.zig` | PoCs S2a, S2b, S3, S4, S6, S7, S11, S19 (assert the weakness) + post-fix checks S1, S8, S9, S10 |
 
 ## Recommendations for other owners (summary)
+* **Blob pool:** S19 (cheap checks before KZG; rejected-sidecar cache; no v0 conversion for remote
+  submissions).
+* **Snap:** S18 (pivot from the CL via `pivot_fn`; ignore implausible announced heads).
 * **Pool / builder:** S2 (size cap, cumulative balance, pending/queued split with caps, eviction, byte
   budget, revalidation on new heads).
-* **Sync:** S6 (anchor to the CL head, backward skeleton; no local finalization beyond the CL's; ban
+* **Sync / node sync driver:** S6 (the node's CL mode anchors gaps ≤ 65,536 blocks; extend the backward
+  walk to the local head instead of the two-peer forward downloader for long gaps; no local finalization beyond the CL's; ban
   logic that cannot be turned on honest peers), S7 (body byte budget / window).
 * **EVM state:** S3 (scratch arena for code written by calls and rolled-back blocks).
 * **RPC / node wiring:** S4 (user reads off the engine lock, or engine priority + user concurrency 1),
@@ -297,10 +362,11 @@ P6) rather than security, as long as the JWT secret stays secret (S13).
 * **p2p:** S11 (per-peer serving rate limit), S15 (table insert only after endpoint proof).
 
 ## Top 5 before any public exposure
-1. **Sync anchoring (S6, S7):** p2p sync must follow a CL-provided head backwards; today two node keys
-   decide what zest executes and commits. Until then, no p2p sync outside test networks.
-2. **Do not expose `--http`** until S2 (pool flooding / size), S3 (arena growth) and S4 (engine lock
-   sharing) are fixed; S8–S10 are fixed but those three alone let one unauthenticated client fill
+1. **Sync and snap anchoring (S6, S7, S18):** the node's CL mode is anchored only for gaps ≤ 65,536
+   blocks; initial sync (forward downloader) and snap's pivot are still decided by two peer keys.
+   Until both follow CL-provided hashes, no p2p / snap sync outside test networks.
+2. **Do not expose `--http`** until S2 (pool flooding / size), S19 (blob KZG before cheap checks), S3
+   (arena growth) and S4 (engine lock sharing) are fixed; S8–S10 are fixed but those three alone let one unauthenticated client fill
    memory or stall the CL.
 3. **User RPC off the engine mutex (S4):** a validator's newPayload must never wait on a user call.
 4. **Pool hardening (S2)** before any tx gossip is added: with eth/68 tx announcements the pool becomes

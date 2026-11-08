@@ -6,7 +6,13 @@ const std = @import("std");
 const http = std.http;
 const net = std.Io.net;
 const Allocator = std.mem.Allocator;
-const isLoopback = @import("../rpc/server.zig").isLoopback;
+const rpc_server = @import("../rpc/server.zig");
+const isLoopback = rpc_server.isLoopback;
+const TimedReader = @import("../p2p/session.zig").TimedReader;
+
+/// A scrape's request head must arrive within this (one accept thread serves every scrape:
+/// without a deadline one idle connection stopped the endpoint for good — security review S20).
+pub const read_timeout_ms = 5_000;
 
 pub const Source = struct {
     ctx: *anyopaque,
@@ -27,7 +33,7 @@ pub const Server = struct {
         if (!isLoopback(address)) return error.NonLoopbackAddress;
         const s = try gpa.create(Server);
         errdefer gpa.destroy(s);
-        var listener = try address.listen(io, .{ .reuse_address = true });
+        var listener = try rpc_server.listenExclusive(io, address);
         errdefer listener.deinit(io);
         s.* = .{ .gpa = gpa, .io = io, .source = source, .listener = listener, .port = listener.socket.address.getPort() };
         s.thread = try std.Thread.spawn(.{}, loop, .{s});
@@ -59,7 +65,8 @@ pub const Server = struct {
     fn serve(s: *Server, stream: net.Stream) !void {
         var in_buf: [8192]u8 = undefined;
         var out_buf: [8192]u8 = undefined;
-        var r = stream.reader(s.io, &in_buf);
+        var r: TimedReader = .init(s.io, stream, &in_buf);
+        r.setTimeout(read_timeout_ms);
         var w = stream.writer(s.io, &out_buf);
         var hs = http.Server.init(&r.interface, &w.interface);
         var req = try hs.receiveHead();
@@ -126,4 +133,38 @@ test "metrics: GET /metrics on loopback, 404 elsewhere, non-loopback refused" {
         } else try std.testing.expect(std.mem.startsWith(u8, all, "HTTP/1.1 404"));
     }
     try std.testing.expectEqual(@as(u64, 1), s.scrapes.load(.monotonic));
+}
+
+test "metrics: an idle connection no longer stops the endpoint (security review S20)" {
+    // Before the fix the single accept thread waited in receiveHead with no deadline: one
+    // connected-but-silent client (any local process) blocked every later scrape for good.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const Src = struct {
+        fn write(_: *anyopaque, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try gauge(w, "zest_up", "Up.", @as(u64, 1));
+        }
+    };
+    var dummy: u8 = 0;
+    const s = try Server.start(gpa, io, .{ .ip4 = net.Ip4Address.loopback(0) }, .{ .ctx = &dummy, .write = Src.write });
+    defer s.stop();
+    const addr: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(s.port) };
+    const idle = try addr.connect(io, .{ .mode = .stream });
+    defer idle.close(io);
+    const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var wb: [256]u8 = undefined;
+    var sw = stream.writer(io, &wb);
+    try sw.interface.writeAll("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n");
+    try sw.interface.flush();
+    var rb: [4096]u8 = undefined;
+    var sr = stream.reader(io, &rb);
+    const all = try sr.interface.allocRemaining(gpa, .limited(1 << 16));
+    defer gpa.free(all);
+    const waited_ms = @divFloor(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+    try std.testing.expect(std.mem.startsWith(u8, all, "HTTP/1.1 200"));
+    try std.testing.expect(waited_ms < read_timeout_ms + 3000);
+    // And the port is not shareable (S17).
+    try std.testing.expectError(error.AddressInUse, Server.start(gpa, io, addr, .{ .ctx = &dummy, .write = Src.write }));
 }

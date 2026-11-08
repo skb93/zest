@@ -102,7 +102,8 @@ mainnet last, and mainnet only as a non-validating follower.
 - [~] External-style security review of p2p/RPC/engine attack surface (11-08, agent 33:
       `SECURITY-REVIEW-2026-11.md`, PoCs in `zig build secpoc`; fixed: HTTP connection cap + read deadlines,
       discv4 Neighbors flood, per-IP/24 dial limits, getLogs filter size, feeHistory percentiles, JSON value
-      cap; open: sync anchoring (S6/S7), tx pool flooding (S2), eth_call State-arena growth (S3), user RPC on
-      the engine mutex (S4)); JSON-RPC batch-size / nesting caps ✅ (agent 22);
+      cap, listeners without SO_REUSEPORT, metrics read deadline; open: long-gap sync + snap pivot anchoring
+      (S6/S7/S18), tx pool flooding (S2), blob KZG before cheap checks (S19), eth_call State-arena growth
+      (S3), user RPC on the engine mutex (S4)); JSON-RPC batch-size / nesting caps ✅ (agent 22);
       re-fuzz decoders the peer manager / downloader / user RPC add (snap/1, receipts, tx gossip)
 - [ ] Release build, reproducible version string, upgrade notes
