@@ -6,6 +6,7 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | path | what |
 |---|---|
 | `src/rlp.zig`, `src/trie.zig` | strict RLP, MPT root builder |
+| `src/proof.zig`, `src/evm/tracer.zig`, `src/chain/trace.zig` | eth_getProof core (memory + disk, verifier, JSON), debug_trace tracers (struct logger, callTracer, prestateTracer), historical tx replay (item 5e) |
 | `src/evm/` | interpreter (`interpreter.zig`), journaled state (`state.zig`), tx processing (`transaction.zig`), precompiles |
 | `src/crypto/` | BN254 (generic tower; `reference` oracle + `fast`), BLS12-381 (blst), KZG (c-kzg shim), P-256 |
 | `src/chain/` | tx decoding + sender recovery (`tx.zig`), header/body decode, validation, block execution (`block.zig`) |
@@ -17,7 +18,7 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`) (see known gaps 7, 7b, 7c). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`); user JSON-RPC: `eth.zig` (eth_/net_/web3_ methods, item 5d), `call.zig` (eth_call execution), `chaindata.zig` (receipts + tx-lookup interface: `Mem`, `ChainDb`) |
 | `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider) — known gaps 7c, 7d |
-| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-rpctest` (user JSON-RPC over HTTP, item 5d), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
+| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-rpctest` (user JSON-RPC over HTTP, item 5d), `zest-tracetest` (geth tracer goldens, item 5e), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -465,11 +466,87 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      cases; estimateGas returning the lower bound → 1 unit test, 618 / 638 (the rest: plain-transfer shortcut or no
      answer); receipts' `cumulativeGasUsed` + 1 → 1 unit test, 621 / 638 (receipts root / gasUsed checks; the
      survivors have no receipts).
-   * Open: eth_getProof, debug_* (traces), eth_simulateV1, filters/subscriptions (eth_newFilter, WebSocket),
+   * Open: eth_getProof / debug_* routes (cores done: item 5e), eth_simulateV1, filters/subscriptions (eth_newFilter, WebSocket),
      txpool_*, a bloom index for long log ranges (today: per-block header bloom), receipts expiry, concurrent reads,
      `eth_call` failure reasons (the interpreter reports only "failure": the message says "execution halted (out of
      gas or an invalid operation)" where geth names the halt), state-override code is copied into the state arena
      (grows with repeated overrides until the node exits).
+5e. ✅ **Cores of `eth_getProof` and `debug_trace*` (11-08, agent 34; no RPC routes — the RPC owner wires them)**.
+   * **Proofs (EIP-1186), `src/proof.zig`**: `prove(ar, st, addr, slots) !AccountProof` (disk when `st.backend`, else
+     memory), `proveMemory` (the State's incremental tries: `mpt.Trie.prove`, root first, hash-referenced nodes + the
+     root, geth `Trie.Prove`; a state without tries builds temporary ones; witness mode proves from the witness nodes),
+     `proveDisk` (`statedb.Db.proveAccount` / `proveStorage`: the root walk runs with the key as the only "changed"
+     key overlaid with its *current* value, so it descends exactly the records on the key's path, emits every subtree
+     off the path as an opaque item and the small subtree around the key as flat leaves; each node on the path is then
+     rebuilt with `bld.Builder.node` at its depth — works for any `record_min`, i.e. when records stop above the key).
+     Absent account → exclusion proof, balance/nonce 0, empty code hash + storage root, its slots 0 with `[]` proofs;
+     absent slot → exclusion proof; empty trie → `[]`. `verifyProof(root, key, proof)` / `verifyAccount(root, &r)`: an
+     independent verifier (no `NodeMap`, no `mpt.lookup`; strict: element i must be the i-th hash-referenced node,
+     every element used). `writeJson(w, &r, key_strings)` = geth's object (keys echoed as the request spelled them).
+     Tests: "proof: memory and disk proofs identical…" (record_min 2/4/16/64, 3–300 accounts, 12 rounds): **1,468
+     account proofs (96 exclusion), 26,072 slot proofs, 76,066 nodes, memory = disk byte for byte, all verified; 6,338
+     mutated proofs rejected** (node dropped at the end / in the middle, value changed, storage node dropped). Real
+     data: `zest-blocktest --prove` proves every pre/post account of each EEST chain (+ 2 absent, + every fixture slot,
+     + 2 absent slots) at the final head and checks it against the head's state root and `postState`: Osaka 21,667
+     cases, **338,242 account + 2,304,843 slot proofs verified** in memory, on disk (`--db --cold`, record_min 64) and on
+     disk with `--record-min 2` — 0 failures.
+   * **Tracer hooks, `src/evm/interpreter.zig`**: `Evm.tracer: ?*const Tracer` (vtable: `tx_start`, `tx_end`, `step`,
+     `step_end(depth, cost, fault)`, `enter`, `exit`, `log`). `execute` runs `run(fork, traced=true)` only when a tracer
+     is set (a second comptime instantiation; the untraced one is unchanged). Per step: pc, op, gas before, depth,
+     stack, memory, return data; its cost = gas before − gas at the next step of the frame, except CALL* (cost fixed when
+     the child gas is deducted: geth includes the forwarded gas, not the stipend) and CREATE* (static + dynamic, not the
+     forwarded gas). Faults geth records on the step: out of gas (cost = charged so far + the failed charge, from
+     `trace_oog`, written only by the traced `chargeT` and by `Frame.useGas` when a tracer is set), stack under/overflow
+     (static cost, geth's text with lengths), undefined opcodes (zest's stack check fails them: reclassified as invalid
+     opcode, cost 0). Frames: `Evm.call`/`create` → `callTraced`/`createTraced` (geth's from/to for DELEGATECALL /
+     CALLCODE, the would-be CREATE address, create output = deployed code), plus the frames geth enters before its
+     depth / balance / nonce checks (in `opCall`/`opCreate`) and SELFDESTRUCT. `transaction.applyTraced(gpa, st, env,
+     tx, &tracer)` (OnTxStart before any state change; OnTxEnd with the receipt's gas used). Historical txs:
+     `chain/trace.zig` `traceTx(gpa, ar, cfg, st, block, hashes, base, index, &tracer, &call_tracer.log_base)` on the
+     parent state (block-start system calls + txs 0..i-1 untraced), then `State.rollbackBlock`.
+   * **Zero cost when off**: `instructions:u` of `zest-import mainnet-50 --repeat 4` minus `--repeat 1` (taskset 36,38):
+     base 50,476,578,044, with the hooks 50,483,330,257 → **+0.013 %** (≤ 0.1 % required). Found by measuring: a
+     thread-local store on `chargeGas`'s failure path alone cost **+2.8 %** (the TLS address in all 13 inlined sites
+     upset `run`); it now lives only in the traced instantiation.
+   * **Tracers, `src/evm/tracer.zig`** (geth master 2026-11 JSON): `StructLogger` (enableMemory, disableStack,
+     disableStorage, enableReturnData, limit; storage captured on SLOAD/SSTORE steps without a fault, cumulative per
+     contract; `refund` from the state), `CallTracer` (onlyTopCall, withLog; error / revertReason via geth's
+     `UnpackRevert` incl. Panic codes; failed frames' logs cleared; log index block-wide via `log_base`),
+     `PrestateTracer` (diffMode, disableCode, disableStorage, includeEmpty; lookups of a step that faults are dropped,
+     like geth's OnOpcode with err). Op names = geth's table (incl. EOF / Amsterdam names).
+   * **Goldens**: `zest-tracetest` over go-ethereum's `eth/tracers/internal/tracetest/testdata` (fetched 11-08 as a
+     tarball into `/home/eth/zest-vectors/tracetest/`, 62 cases in call_tracer, call_tracer_withLog,
+     call_tracer_legacy, prestate_tracer, prestate_tracer_with_diff_mode, prestate_tracer_legacy). **Applicable =
+     genesis config activates Shanghai+ at the context's time: 7 / 7 pass exactly** (call_tracer/blob_tx,
+     prestate_tracer/{7702_delegate, blob_tx, create_create, setcode_tx}, diff_mode/{eip7702_deauth, suicide_cancun}).
+     The other 55 are Frontier…London (pre-Berlin gas, pre-EIP-158 nonces): `--all` runs them as Shanghai — 10 / 42
+     (non-legacy) match exactly; `--all --ignore-gas` (gas / gasUsed / balance not compared): **37 / 42**, the 5 others
+     differ only by the post-EIP-158 nonce 1 of created contracts (the fixtures predate EIP-158). The 13 `_legacy`
+     cases are the old JS tracers' format (not compared). Found by them: CREATE frames had no output (zest's
+     `createInner` returns none: now the deployed code); a CALL's pending prestate lookups were lost when the child's
+     first step reset them. Struct logger: hand-checked programs (unit tests "struct logger: …", gas worked out by
+     hand: SSTORE 22100, warm SLOAD 100, MSTORE + 1 word, CALL = 2600 + forwarded 0x1000, child at depth 2, REVERT
+     expansion, SSTORE out of gas (attempted 22100), stack underflow text, undefined opcode name); callTracer nested
+     revert with `Error("no")` (gasUsed 66 by hand). Replay: `zest-blocktest --trace` replays every tx of every
+     block from its parent state under the callTracer (`traceTx`), rolls back, and checks gas used + status against
+     the block's receipts: Osaka 21,667 cases, **24,785 traced replays, all equal to the receipts** (the top call
+     frame's gasUsed / error agree with the outcome too).
+   * Mutations (11-08, each run, then restored): `proveIn` without the root element → the differential proof test
+     fails (and the verifier itself rejects the 6,338 mutated proofs above); struct-logger cost + 1 → both struct-logger
+     unit tests fail; callTracer without revertReason → the callTracer unit test fails.
+   * Known differences from geth (documented in `tracer.zig`): an opcode failing *inside* (write protection, return
+     data out of bounds) reports its static cost; a failing precompile is "out of gas" (geth: its own text for bad
+     input); memory-expansion out of gas inside `run` reports the static cost (the expansion is charged in
+     `expandMem`, which records nothing).
+   * **RPC wiring (owner of src/rpc)**: `eth_getProof(addr, keys, block)`: state at the block as for eth_getBalance
+     (disk: head only), `const r = try zest.proof.prove(ar, st, addr, slots)`, `zest.proof.writeJson(w, &r,
+     key_strings)` (keys: geth accepts ≤ 32-byte hex, echoes the input string). `debug_traceTransaction(hash, {tracer?,
+     tracerConfig?, enableMemory, disableStack, disableStorage, enableReturnData, limit})`: find the tx's block + index
+     (`txLocations`), `tree.checkout(parent)`, build `StructLogger{.ar, .cfg}` / `CallTracer{.ar, .cfg}` /
+     `PrestateTracer{.ar, .cfg}`, `const t = x.tracer();`, `chain.trace.traceTx(gpa, ar, &cfg, st, &block, hashes, base,
+     index, &t, &ct.log_base or null)`, `st.rollbackBlock()`, `tree.checkout(head)`, `x.writeJson(w)`.
+     `debug_traceBlockByNumber/Hash`: the same per index (geth returns `[{txHash, result}]`). `debug_traceCall`: like
+     eth_call but through `transaction.applyTraced` (or set `evm.tracer` in `call.zig`).
 6. Perf: cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
    Interpreter: the per-op loop is ~30 instructions for ADD (fetch, 8-byte op-table entry, one stack
    compare, gas, jump table); what is left is block-level analysis (static gas / stack bounds per

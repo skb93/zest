@@ -6,6 +6,7 @@ pub const keccak = @import("keccak.zig");
 pub const rlp = @import("rlp.zig");
 pub const trie = @import("trie.zig");
 pub const mpt = @import("mpt.zig");
+pub const proof = @import("proof.zig");
 pub const secp256k1 = @import("secp256k1.zig");
 pub const ripemd160 = @import("ripemd160.zig");
 pub const chain = struct {
@@ -17,6 +18,7 @@ pub const chain = struct {
     pub const tree = @import("chain/tree.zig");
     pub const pool = @import("chain/pool.zig");
     pub const builder = @import("chain/builder.zig");
+    pub const trace = @import("chain/trace.zig");
 };
 pub const crypto = struct {
     pub const bn254 = @import("crypto/bn254.zig");
@@ -52,6 +54,7 @@ pub const evm = struct {
     pub const bigint = @import("evm/bigint.zig");
     pub const precompiles = @import("evm/precompiles.zig");
     pub const transaction = @import("evm/transaction.zig");
+    pub const tracer = @import("evm/tracer.zig");
 };
 
 test {

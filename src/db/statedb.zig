@@ -616,6 +616,81 @@ pub const Db = struct {
         return (try db.tx()).get(db.code, code_hash);
     }
 
+    // ------------------------------------------------------------------
+    // Merkle proofs (EIP-1186) from the flat state + branch records
+    // ------------------------------------------------------------------
+
+    /// Proof of account `key` (= keccak(address)) in the account trie of the
+    /// open transaction's state (the last commit when clean): the RLP of every
+    /// node on the path, root first, hashed nodes only plus the root (geth
+    /// `Trie.Prove`); an absent key gets the exclusion proof. See `proveIn`.
+    pub fn proveAccount(db: *Db, ar: Allocator, key: *const Hash, out: *std.ArrayList([]const u8)) !void {
+        const cur = try db.getAccount(key);
+        const ch = [1]AccountChange{.{ .key = key.*, .account = cur }};
+        const sroots = [1]?Hash{null};
+        const changed = [1]Hash{key.*};
+        const job: Job = .{ .sp = .accounts, .changed = &changed, .accounts = &ch, .sroots = &sroots };
+        try db.proveIn(ar, &job, key, out);
+    }
+
+    /// Proof of slot `skey` (= keccak(slot)) in the storage trie of account `akey`.
+    pub fn proveStorage(db: *Db, ar: Allocator, akey: *const Hash, skey: *const Hash, out: *std.ArrayList([]const u8)) !void {
+        const v = try db.getStorage(akey, skey);
+        const sl = [1]SlotChange{.{ .key = skey.*, .value = v }};
+        const changed = [1]Hash{skey.*};
+        const job: Job = .{ .sp = .{ .storage = akey }, .changed = &changed, .slots = &sl };
+        try db.proveIn(ar, &job, skey, out);
+    }
+
+    /// The nodes on `key`'s path are rebuilt, not stored (no leaves or
+    /// extension nodes are on disk; records may stop above the key when
+    /// `record_min` > 1). The root walk is run with `key` as the only "changed"
+    /// key, overlaid with its *current* value: it then descends exactly the
+    /// records on the key's path, emits every subtree off the path as one
+    /// opaque item (its recorded ref) and the small subtree around the key as
+    /// leaves from the flat state. Every node on the path is then built from
+    /// that item stream by `bld.Builder.node` at the node's depth (its
+    /// encoding is the builder's level-0 buffer); the walk never places the
+    /// key's path inside an opaque item, so each such node is fully known.
+    fn proveIn(db: *Db, ar: Allocator, job: *const Job, key: *const Hash, out: *std.ArrayList([]const u8)) !void {
+        var w: Walk = .{ .db = db, .t = try db.tx(), .ar = ar, .job = job };
+        defer w.deinit();
+        try w.emitAll();
+        var b = bld.Builder.init(ar);
+        b.min_built = std.math.maxInt(u64);
+        defer b.deinit();
+        const kn = bld.nibbles(key);
+        var items: []const bld.Item = w.items.items;
+        var depth: usize = 0;
+        var first = true;
+        while (items.len > 0) {
+            if (items.len == 1 and items[0].ref != null and items[0].path.len == depth) return error.OpaqueOnProofPath;
+            const r = try b.node(items, depth, 0);
+            if (first or r.ref.is_hash) try out.append(ar, try ar.dupe(u8, b.scratch.items[0].items));
+            first = false;
+            const p0 = items[0].path[depth..];
+            if (items.len == 1) {
+                // A leaf ends the path; an extension above an opaque branch
+                // (which cannot be on the key's path) ends an exclusion proof.
+                if (items[0].ref != null and std.mem.startsWith(u8, kn[depth..], p0)) return error.OpaqueOnProofPath;
+                return;
+            }
+            const lcp = std.mem.indexOfDiff(u8, p0, items[items.len - 1].path[depth..]) orelse return error.Corrupt;
+            if (lcp > 0) { // extension: the key must follow it
+                if (!std.mem.eql(u8, kn[depth..][0..lcp], p0[0..lcp])) return;
+                depth += lcp;
+                continue;
+            }
+            const nib = kn[depth];
+            var lo: usize = 0;
+            while (lo < items.len and items[lo].path[depth] < nib) lo += 1;
+            var hi = lo;
+            while (hi < items.len and items[hi].path[depth] == nib) hi += 1;
+            items = items[lo..hi];
+            depth += 1;
+        }
+    }
+
     pub fn getHead(db: *Db) !?Head {
         const v = try (try db.tx()).get(db.meta, "head") orelse return null;
         if (v.len != 72) return error.Corrupt;

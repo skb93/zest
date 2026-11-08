@@ -97,6 +97,11 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    behind `chaindata.ChainData` (in memory now; a `chaindb.Reader` adapter exists for the disk node).
    `zest-rpctest` checks it over HTTP on every EEST engine chain (see Build / test). Plus `engine_newPayloadV2/V3`
    (Shanghai / Cancun) and fork-correct header JSON.
+   ✅ **`eth_getProof` / `debug_trace*` cores** (not yet routed; HANDOFF 5e): EIP-1186 proofs from the in-memory tries
+   and from the disk store (nodes rebuilt from branch records + flat state), an independent verifier and geth's JSON
+   (`src/proof.zig`); comptime-gated tracer hooks in the interpreter (+0.013 % instructions when off) with geth's
+   struct logger, `callTracer` and `prestateTracer` (+ diffMode) (`src/evm/tracer.zig`), historical replay
+   (`src/chain/trace.zig`); go-ethereum's tracer goldens: 7 / 7 applicable (Shanghai+) cases exact (`zest-tracetest`).
    ✅ **Chain spec** (`src/chain/spec.zig`): fork schedule by timestamp, built-in mainnet (Cancun, Prague, Osaka,
    BPO1, BPO2; checked against reth's `eth_config` fork id) and Hoodi (checked against go-ethereum's fork-id table),
    EIP-2124 fork id, geth `genesis.json` configs; all runners and `zest-import` choose each block's rules from it.
@@ -383,6 +388,13 @@ every canonical block's txs and receipts (receipts root re-derived from the RPC 
 and status / gas / logs vs an independent re-execution), by-hash lookups, `eth_getLogs` over the chain, and
 `eth_estimateGas` → `eth_call` at the estimate succeeds / at estimate − 1 fails for the first txs; finally the node's
 state must still be the head's.
+
+Proofs and traces: `zest-blocktest --fork Osaka [--db DIR [--record-min 2]] --prove .` proves every pre/post account
+and slot of each chain at its head and verifies them against the head's state root (338,242 accounts + 2,304,843
+slots, memory and disk); `zest-blocktest --fork Osaka --trace .` replays every tx from its parent state under the
+callTracer and checks gas used + status against the receipts. `zest-tracetest [--all [--ignore-gas]] [--verbose]
+/home/eth/zest-vectors/tracetest/{call_tracer,call_tracer_withLog,prestate_tracer,prestate_tracer_with_diff_mode}`
+runs go-ethereum's tracer fixtures (native = Shanghai+ configs, exact).
 
 Osaka cases ship only in `fixtures_develop` (extracted to `../zest-vectors/eest-develop/fixtures`):
 `zest-statetest --fork Osaka .`
