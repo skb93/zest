@@ -81,8 +81,16 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    ✅ **Block building** (`src/chain/builder.zig`, `src/chain/pool.zig`): `engine_forkchoiceUpdatedV3` with
    payloadAttributes builds on the head (Prague/Osaka/BPO header rules, geth `CalcGasLimit` toward 60M, system
    calls, txs by tip while they fit, EIP-7934 size cap, withdrawals, EIP-7685 requests) and returns a deterministic
-   `payloadId`; `engine_getPayloadV4/V5` (`blockValue` = priority fees, `executionRequests`, empty `blobsBundle`);
-   `eth_sendRawTransaction` into an in-memory pool (blob txs rejected: no sidecar/KZG support yet).
+   `payloadId`; `engine_getPayloadV4/V5` (`blockValue` = priority fees, `executionRequests`; the RPC still writes an
+   empty `blobsBundle`, the builder now returns the real one); `eth_sendRawTransaction` into an in-memory pool.
+   ✅ **Blob pool core** (`src/chain/blobtx.zig`, `src/chain/blobpool.zig`, KZG via `src/crypto/kzg.zig`): network-form
+   blob txs (EIP-4844 `[tx, blobs, commitments, proofs]`; Osaka EIP-7594 `[tx, 1, blobs, commitments, cell_proofs]`)
+   decoded, versioned hashes + counts + every KZG blob / cell proof verified (c-kzg `verify_blob_kzg_proof_batch`,
+   `compute_cells` + `verify_cell_kzg_proof_batch`); geth-style blob pool (gapless nonces, +100 % bump, cumulative
+   balance, 16 per account, 2 GiB byte cap with fee-ranked eviction, limbo for included txs, reorg re-injection,
+   v0→v1 sidecar conversion at Osaka); lookups for `getBlobsV1/V2`; the builder includes blob txs up to the fork's
+   blob limit and returns `blobsBundle` V1 (Prague) / V2 (Osaka). `zest-kzgtest` runs the c-kzg / consensus-spec KZG
+   vectors (255 / 255). JSON-RPC wiring (getBlobs, bundle JSON, new-head hook) is left to `src/rpc` (HANDOFF 5c).
    `zest-buildtest` rebuilds every valid EEST engine-fixture block from its txs and attributes: all 22,889 Osaka
    built blocks are VALID on a fresh node, 22,586 are byte-identical to the fixture block (the rest: same-block
    pre-funding the pool cannot see, and fixture tx order not by tip).
@@ -362,7 +370,14 @@ Per case two nodes start from the genesis; for every valid fixture payload its t
 data set to the fixture's), the result is compared with the fixture block (byte-identical = same blockHash, else the
 first differing item is counted), the built payload must be VALID on node B (round trip), then the fixture block is
 imported into both. `--http`: both nodes behind real servers on 127.0.0.1:48700–48799. `--verbose` lists each
-differing block.
+differing block. `--synthetic-blobs`: once per case, two synthetic blob txs from a funded EEST test key (real
+blobs/commitments/proofs, cell proofs from Osaka) go through a fresh pool in network form, a side block is built
+on the fixture parent (Osaka: 240 blocks / 1,680 blobs; Prague: 251 / 2,259), its `blobsBundle` must verify and be served by getBlobs, and node B must answer
+it VALID with the bundle's versioned hashes (INVALID with one hash flipped / missing).
+
+KZG vectors: `zest-kzgtest /home/eth/zest-vectors/kzg/tests` (c-kzg-4844 v2.1.8 `tests/`, = consensus-specs
+`general/{deneb,fulu}/kzg`): verify_blob_kzg_proof(_batch), verify_cell_kzg_proof_batch, compute_cells(_and_kzg_proofs),
+blob_to_kzg_commitment, compute_blob_kzg_proof, verify_kzg_proof (the precompile's verifier-only settings).
 
 Osaka cases ship only in `fixtures_develop` (extracted to `../zest-vectors/eest-develop/fixtures`):
 `zest-statetest --fork Osaka .`

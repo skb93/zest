@@ -11,13 +11,14 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/chain/` | tx decoding + sender recovery (`tx.zig`), header/body decode, validation, block execution (`block.zig`) |
 | `src/db/` | LMDB binding (`lmdb.zig`), stream trie builder with opaque subtrees (`builder.zig`), disk state store (`statedb.zig`), chain store in the same env (`chaindb.zig`: headers, bodies, receipts, canonical + tx index, fork choice, pruning) |
 | `src/chain/payload.zig` | Engine API `engine_newPayloadV3` (Cancun) / `V4` (Prague, Osaka): JSON params → payload, payload → block (blockHash + blob versioned hashes), VALID / INVALID / -32602 / -38005 |
+| `src/chain/blobtx.zig`, `src/chain/blobpool.zig` | blob txs in network form (EIP-4844 / EIP-7594 wrapper: decode, verify, encode, v0→v1), the blob pool (`Pool.blobs`: caps, eviction, limbo, reorg, getBlobs lookups) — 5c "Blob pool core" |
 | `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet` and `hoodi`, `fromFixture` (EEST networks), `fromGenesis` (geth `config`) |
 | `src/chain/genesis.zig` | geth `genesis.json` → spec + alloc state + genesis header (go-ethereum `toBlock` rules; Cancun must be active at genesis) |
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
 | `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`) (see known gaps 7, 7b, 7c). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`) |
 | `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider) — known gaps 7c, 7d |
-| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
+| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-kzgtest` (c-kzg / consensus-spec KZG vectors), `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -325,10 +326,9 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
        `peek`, so in-block EIP-7702 nonce bumps are followed), across senders highest effective tip, ties by arrival.
        Dropped on inclusion (newPayload VALID: per sender all nonces ≤ the included one). Not done: re-injection on
        reorg, eviction, pending/queued limits by price.
-       **Blob txs are rejected** ("blob transactions are not accepted (no blob sidecar support)"): accepting them
-       needs the network form with a sidecar and KZG blob/cell-proof checks (EIP-4844 / EIP-7594), which the c-kzg
-       shim does not expose yet, and a payload with a blob tx but no blobs would be unproposable. So `blobsBundle`
-       is always empty. `Pool.Options.accept_blobs_without_sidecar` exists for the reproduction harness only.
+       **Blob txs** are accepted only in the network form with a verified sidecar and go to `Pool.blobs` (see "Blob
+       pool core" below); a canonical type-3 tx is rejected (`BlobSidecarMissing`). `Pool.Options.accept_blobs_without_sidecar`
+       exists for the reproduction harness only (fixture blob txs → plain pool, `blobsBundle.missing` counts them).
      - Engine: `payloadId` = sha256(parent ‖ attributes)[0..8] (same attributes → same id, job reused); last 16
        jobs kept; getPayload on a job whose pool version moved rebuilds on the same parent and keeps the new block
        if its value is not lower; V4 ⇔ Prague, V5 ⇔ Osaka/BPO, else -38005; unknown id -38001. Building is
@@ -355,10 +355,76 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
        InvalidBaseFee; the other 23 cases have no valid payload); skipping the 4788 call → 3 unit tests + 1,339
        (InvalidStateRoot); blockValue = gas × full price → 2 unit tests (builder, engine), 0 buildtest (fixtures
        carry no block value).
+   * ✅ **Blob pool core** (11-08, P4; no RPC wiring): `src/chain/blobtx.zig` (network form), `src/chain/blobpool.zig`
+     (`BlobPool`, `Pool.blobs`), `src/crypto/kzg.zig` + `src/c/kzg_shim.c` (full c-kzg settings), builder `blobsBundle`.
+     - **KZG** (c-kzg-4844 v2.1.8 as vendored — it already has the EIP-7594 API, nothing new vendored): the full
+       trusted setup (Lagrange G1 + FK20 tables, ~1.7 s, loaded once on the first blob tx: `kzg.ensureFull`) next to
+       the precompile's verifier-only settings. Exposed: `verifyBlobProofBatch` (`verify_blob_kzg_proof_batch`),
+       `verifyBlobProof`, `verifyCellProofBatch` (`verify_cell_kzg_proof_batch`), `computeCells` /
+       `computeCellsAndProofs` (`compute_cells_and_kzg_proofs`, cells or proofs may be NULL), `blobToCommitment`,
+       `computeBlobProof`. `zest-kzgtest <tests dir>` runs the c-kzg v2.1.8 `tests/` vectors (= consensus-specs
+       `general/{deneb,fulu}/kzg`; `/home/eth/zest-vectors/kzg/tests`, from `archive/refs/tags/v2.1.8.tar.gz`, sha256
+       28c9b216…ec38a4, kept in `kzg/dl/`): **255 / 255** — verify_blob_kzg_proof_batch 24, verify_cell_kzg_proof_batch
+       32, verify_blob_kzg_proof 29, compute_cells_and_kzg_proofs 11, compute_cells 11, blob_to_kzg_commitment 11,
+       compute_blob_kzg_proof 15, verify_kzg_proof 122 (precompile settings); 89 skipped (compute_kzg_proof,
+       recover_cells, the two internal challenge functions). Multi-line flow lists in the YAML are joined.
+     - **Network form** (`blobtx`): `0x03 ‖ rlp([body, blobs, commitments, proofs])` (version 0) and
+       `0x03 ‖ rlp([body, 1, blobs, commitments, cell_proofs])` (version 1, 128 cell proofs per blob, blob-major);
+       told apart from the canonical form by the first outer element being a list. `decode` = structure (item
+       sizes 131,072 / 48 / 48, wrapper version 1 only) + the tx (`0x03 ‖ body` is the canonical envelope, hash and
+       sender); `verify` = counts (blobs = commitments = versioned hashes; proofs = blobs or 128·blobs), versioned
+       hash = 0x01 ‖ sha256(commitment)[1..], then the KZG batch (v1: `compute_cells` per blob, one
+       `verify_cell_kzg_proof_batch` over all 128·n cells); `encode` is the inverse (round trip byte-identical);
+       `toCellProofs` converts v0 → v1.
+     - **Pool rules** (header comment of `blobpool.zig`, after the shared `pool.zig` checks — fee cap ≥ base fee is
+       *not* required for blob txs, geth ranks them instead): ≥ 1 blob, ≤ fork max per block, ≤ 6 per tx in Osaka,
+       hash version 0x01; sidecar version = fork's (v1 before Osaka → rejected; v0 in Osaka → converted, option
+       `convert_legacy`); KZG; gapless nonces (`NonceGap`); replacement +100 % on fee cap, tip and blob fee cap;
+       cumulative balance over the account's pooled blob txs; 16 per account; `max_bytes` 2 GiB of sidecars (limbo
+       excluded) — over it, the lowest-ranked account's highest nonce goes (geth `evictionPriority`: log₁.₁₂₅ fee
+       jumps of fee cap vs base fee and blob fee cap vs blob base fee, ⌈log₂⌉-bucketed, the worse of the two, then
+       the tip; account = min over its txs), a newcomer that would rank lowest is `Underpriced`; plain vs blob txs
+       per sender are exclusive (`AccountReserved`). In memory only (geth uses an on-disk store).
+     - **Chain events**: `Pool.removeIncluded` (already called on newPayload VALID) moves included blob txs to the
+       limbo (sidecars still served) and drops lower nonces; `Pool.onNewHead(st, cfg, head)` re-validates against a
+       head — limbo txs whose nonce ≥ the account nonce are re-injected (reorg), stale nonces dropped, a gap or an
+       unaffordable tx drops the rest of the account, v0 sidecars converted once Osaka is active, byte cap re-applied,
+       plain txs below the account nonce dropped; `Pool.finalize(st, number)` frees limbo entries ≤ number.
+     - **Builder**: blob txs only while the fork's `blobs.max` fits (BPO schedule from `cfg`), and only with the
+       fork's sidecar version (else skipped like an unfitting tx); `Built.blobs: BlobsBundle` = `version` (1 = V1
+       for getPayloadV4, 2 = V2 for getPayloadV5), `commitments`, `proofs` (n or 128·n), `blobs`, all copied into the
+       job arena in block order; `missing` = blob txs without a sidecar (test switch only).
+     - **For the src/rpc owner** (nothing in src/rpc was changed):
+       `engine_getBlobsV1` → `n.pool.blobs.getBlobsV1(ar, hashes) ![]?BlobAndProofV1` (`.blob: *const [131072]u8`,
+       `.proof: *const [48]u8`; null per missing hash; keep -38005 once Osaka is active).
+       `engine_getBlobsV2` → `n.pool.blobs.getBlobsV2(ar, hashes) !?[]BlobAndProofV2` (`.blob`, `.proofs: *const
+       [128][48]u8`; null if any hash is missing; `getBlobsV2Partial` gives per-hash nulls for a V3). Pointers are
+       valid until the pool changes (fine under the Node mutex).
+       `writePayload`: `"blobsBundle": {"commitments": b.blobs.commitments, "proofs": b.blobs.proofs, "blobs":
+       b.blobs.blobs}` as 0x-hex arrays (same three fields for V1 and V2; V5 ⇔ `b.blobs.version == 2`).
+       On a forkchoiceUpdated that moves the head: after `tree.checkout(head)`, `n.pool.onNewHead(n.st, &cfg_of_head,
+       &head)`; on a new finalized block: `n.pool.finalize(n.st, finalized.number)`. `eth_sendRawTransaction` needs no
+       change (`Pool.add` detects the network form); `pool_mod.reason` has the new error strings. At the Osaka boundary
+       the RPC passes the head's fork to `add`: v0 sidecars are then accepted and converted by `onNewHead`.
+     - **Tests**: unit — kzg (compute/verify blob and cell proofs, mutations, malformed index), blobtx (round trip,
+       wrong commitment / proof / blob byte, hash version 0x02, counts, wrapper version 2, 47-byte proof, chain id,
+       v0→v1 = sender's v1), blobpool (admission + version rules + replacement + gaps + caps + cumulative balance +
+       reservation; mutated sidecars; eviction order; limbo / getBlobs / reorg re-injection / stale and balance
+       drops / finality; Osaka conversion on head), builder (V1 + V2 bundles, blob limit, `newPayload` VALID with the
+       bundle's hashes and INVALID with one flipped, wrong-version sidecar skipped then included after conversion).
+       `zest-buildtest --synthetic-blobs` (fixture senders' keys are not recoverable — 0 of 3,628 Osaka blob-tx senders
+       is an EEST `eoa_by_index` key — so each case gets one side block of two synthetic blob txs from a funded EEST key on
+       a fixture parent): Osaka 240 blocks, 480 txs, 1,680 blobs (cell proofs), Prague 251 / 502 / 2,259 (blob proofs);
+       all bundles verify, getBlobs served all, newPayload VALID 240/240 + 251/251, flipped hash INVALID and missing
+       hash INVALID every time; the normal buildtest totals are unchanged (21,686; 22,586 identical).
+       Mutations (unit tests, blob/kzg/builder filter): versioned-hash check removed → 2 tests fail (blobtx, blobpool
+       mutated sidecars); KZG verdict ignored → 2; wrapper version unchecked → 2; replacement bump 100 → 10 % → 1
+       (admission); eviction ignores the blob fee → 1 (eviction order); bundle drops a blob → 1 (builder); no limbo
+       re-injection → 1 (reorg); nonce gaps allowed → 1 (admission).
    * **For a CL to drive zest on a testnet** (missing, in order): a state bootstrap for a real network (genesis
      JSON with a large alloc, or snap/reth export — `zest-engine` only takes an EEST fixture today); SYNCING with
-     download (devp2p, or keep unknown-parent payloads and import when the parent arrives); blob txs in the pool
-     (network-form sidecars + KZG cell-proof verification, then a real `blobsBundle` V2, and `getBlobsV2`); persistence
+     download (devp2p, or keep unknown-parent payloads and import when the parent arrives); the blob pool's RPC wiring
+     (core done: see "Blob pool core"; getBlobsV1/V2 + bundle JSON + `onNewHead`/`finalize` calls in `src/rpc`); persistence
      (`--db` mode for `Node`: superseded by the call list in item 2b; the old note: the tree + changesets reorg on disk, see item 2 — `Node` must commit the
      pre-state with `st.finalizeBase(genesis.number, genesis.hash)` before `Tree.init`, call
      `st.finalizeBlockAs(number, hash)` instead of `finalizeBlock()` for VALID payloads, and map

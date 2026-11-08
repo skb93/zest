@@ -44,9 +44,12 @@ mainnet last, and mainnet only as a non-validating follower.
 
 ## P4 — Engine API
 - [x] HTTP + JWT, newPayloadV4, forkchoiceUpdatedV3, getBlobs (no pool), capabilities, client version
-- [x] Block building + tx pool + getPayloadV4/V5 (11-08; 22,889/22,889 built blocks VALID, 22,586 byte-identical to fixtures; blob txs rejected until sidecars)
+- [x] Block building + tx pool + getPayloadV4/V5 (11-08; 22,889/22,889 built blocks VALID, 22,586 byte-identical to fixtures; blob txs only in network form with sidecars, see below)
 - [ ] `zest-engine --db` (persistent node), SYNCING with backfill from p2p, newPayloadV3 (Cancun)
-- [ ] Blob pool (EIP-4844 sidecars, Osaka cell proofs) → real getBlobsV1/V2
+- [~] Blob pool (EIP-4844 sidecars, Osaka cell proofs) → real getBlobsV1/V2: ✅ core (11-08, HANDOFF 5c "Blob pool core":
+      network-form decode + KZG blob/cell proof checks, geth-style pool with caps/eviction/limbo/reorg, builder
+      `blobsBundle` V1/V2, lookups by versioned hash; KZG vectors 255/255); open: the `src/rpc` wiring (getBlobsV1/V2
+      JSON, bundle JSON in getPayloadV4/V5, `onNewHead`/`finalize` on forkchoiceUpdated), on-disk sidecar store
 
 ## P5 — User JSON-RPC
 - [ ] eth_getBalance/Code/StorageAt/TransactionCount, eth_call, eth_estimateGas, eth_getLogs (+ bloom
