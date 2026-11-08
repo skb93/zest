@@ -11,7 +11,7 @@ mainnet last, and mainnet only as a non-validating follower.
 ## P1 — Consensus correctness
 - [x] Prague + Osaka (+ BPO1–4) — all EEST state/blockchain/engine suites
 - [x] Fork schedule in `src/chain/spec.zig` (mainnet ForkID verified vs reth)
-- [ ] Cancun rules (Hoodi genesis fork; the 98 CancunToPrague fixtures) — agent 17
+- [x] Cancun rules (11-08: state 16,847, blockchain + engine 17,685; the 98 CancunToPrague fixtures pass)
 - [x] Differential fuzzing harness (`zest-fuzz`) — keep extending (EVM programs vs a reference, RLP of blocks)
 - [ ] ethereum/tests legacy suites that still apply (GeneralStateTests ≥ Cancun), EEST develop refresh
 
@@ -29,7 +29,7 @@ mainnet last, and mainnet only as a non-validating follower.
 ## P3 — Sync
 - [x] RLPx, Hello, eth/68+69 Status, ForkID
 - [~] discv4 + eth header/body download (11-08: built + vectors; Hoodi ForkID matches peers; no live download yet — all peers too_many_peers; peer manager = agent 21)
-- [ ] Genesis loader + execute Hoodi from genesis (RPC-fed first) — agent 17
+- [x] Genesis loader + execute Hoodi from genesis (11-08: blocks 1–20,000 from a public RPC, every root exact)
 - [ ] Full sync pipeline over p2p: headers → bodies → execute → commit, peer scoring, timeouts, retries
 - [ ] snap/1 state sync (account/storage ranges + proofs, healing) — required for mainnet
 - [ ] Serving peers: answer GetBlockHeaders/Bodies/Receipts, tx gossip (eth/68 announcements)
