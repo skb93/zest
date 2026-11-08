@@ -42,6 +42,7 @@ pub const sync = struct {
     pub const pipeline = @import("sync/pipeline.zig");
     pub const rangeproof = @import("sync/rangeproof.zig");
     pub const snap = @import("sync/snap.zig");
+    pub const handoff = @import("sync/handoff.zig");
 };
 pub const rpc = struct {
     pub const jwt = @import("rpc/jwt.zig");

@@ -6,6 +6,16 @@
 //!                                              # execute → commit into the chain DB (one
 //!                                              # process, resumes at the stored head), serving
 //!                                              # headers/bodies/receipts while it runs
+//!   zest-p2p-sync --db DBDIR --follow 1 [--lag-csv FILE] [--max-secs S] …
+//!                                              # the same, with no target: on a snap-synced
+//!                                              # store (`zest-snap-sync`: state at the pivot,
+//!                                              # no chain data) first the hand-off
+//!                                              # (`sync/handoff.zig`: pivot header + 256
+//!                                              # ancestors + its body/receipts, root check,
+//!                                              # chain base = pivot), then pivot + 1 → the
+//!                                              # network head, then follow the head (polled:
+//!                                              # `download.zig` "Following") until --max-secs;
+//!                                              # per-block lag = commit time − block timestamp
 //!   zest-p2p-sync --db DBDIR --source DIR [--last N]
 //!                                              # the same pipeline fed offline from a block
 //!                                              # store (`--out` / `--export` layout)
@@ -66,6 +76,12 @@ const Opts = struct {
     max_nodes: usize = 3000,
     confirm: bool = true,
     verbose: bool = false,
+    /// Pipelined mode: no target; hand-off on a snapped store, then catch up and follow the head.
+    follow: bool = false,
+    /// Follow mode: per-block lag CSV (number, timestamp, commit time, lag ms).
+    lag_csv: ?[]const u8 = null,
+    /// Dial budget of the hand-off's own peer manager (taken from --max-dials).
+    handoff_dials: u32 = 60,
 };
 
 fn usage() noreturn {
@@ -404,6 +420,10 @@ pub fn main(init: std.process.Init) !void {
             o.max_dialing = @max(1, @min(try std.fmt.parseInt(u32, v, 10), 8));
         } else if (std.mem.eql(u8, a, "--max-nodes")) {
             o.max_nodes = @min(try std.fmt.parseInt(usize, v, 10), 5000);
+        } else if (std.mem.eql(u8, a, "--follow")) {
+            o.follow = std.mem.eql(u8, v, "1");
+        } else if (std.mem.eql(u8, a, "--lag-csv")) {
+            o.lag_csv = v;
         } else if (std.mem.eql(u8, a, "--confirm")) {
             o.confirm = !std.mem.eql(u8, v, "0");
         } else if (std.mem.eql(u8, a, "--verbose")) {
@@ -578,6 +598,8 @@ const Node = struct {
     tree: Tree,
     spec: zest.chain.spec.ChainSpec,
     resumed: bool,
+    /// A snap-synced state without chain data: the hand-off runs first (tree not open yet).
+    snapped: bool = false,
 };
 
 /// Open (or create from genesis.json) the disk node at `db_dir`.
@@ -588,10 +610,26 @@ fn openNode(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, n: *Node, 
     n.spec = g.spec;
     const db_path = try std.fmt.allocPrintSentinel(arena, "{s}", .{o.db.?}, 0);
     try cwd.createDirPath(io, db_path);
-    n.db = try statedb.Db.open(gpa, db_path, .{ .overlap_sync = o.sync_mode == .overlap, .lmdb = .{ .no_sync = o.sync_mode == .none, .map_size = 1 << 36 } });
+    // The map never below the existing file (a snap-synced store is created with a 1 TiB
+    // sparse map; with WRITEMAP LMDB sizes the file to the map).
+    var map_size: usize = 1 << 36;
+    if (cwd.openDir(io, db_path, .{})) |dd| {
+        var d = dd;
+        defer d.close(io);
+        if (d.statFile(io, "data.mdb", .{})) |fst| map_size = @max(map_size, fst.size) else |_| {}
+    } else |_| {}
+    n.db = try statedb.Db.open(gpa, db_path, .{ .overlap_sync = o.sync_mode == .overlap, .lmdb = .{ .no_sync = o.sync_mode == .none, .map_size = map_size } });
     n.st = zest.evm.State.init(gpa);
     n.st.attach(&n.db);
     try n.st.enableTracking();
+    n.snapped = false;
+    if (try n.db.getHead()) |h| if (try sync.handoff.status(&n.db) == .snapped) {
+        n.snapped = true;
+        n.resumed = false;
+        try out.print("db        {s}: snap-synced state at block {d} (0x{x}, root 0x{x}), no chain data: hand-off first\n", .{ o.db.?, h.number, &h.hash, &h.state_root });
+        try out.flush();
+        return;
+    };
     if (try n.db.getHead()) |h| {
         const t0 = nowMs(io);
         n.tree = try Tree.open(gpa, &n.spec, &n.st, .{});
@@ -611,7 +649,7 @@ fn openNode(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, n: *Node, 
 }
 
 fn closeNode(n: *Node) void {
-    n.tree.deinit();
+    if (!n.snapped) n.tree.deinit();
     n.st.deinit();
     n.db.close();
 }
@@ -656,15 +694,165 @@ fn plSummary(out: *Io.Writer, pl: *pipeline.Pipeline, start: u64, wall_s: f64) !
     if (pl.failure()) |f| try out.print("FAIL      block {d} (0x{x}) at {t}: {t}\n", .{ f.number, &f.hash, f.stage, f.err });
 }
 
+fn realMs(io: Io) i64 {
+    return @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+}
+
+/// Per-block head lag in follow mode: commit time (wall clock) − block timestamp. Filled by
+/// the pipeline's `on_commit` hook on the executor thread (which owns the tree).
+const LagLog = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    pl: *pipeline.Pipeline = undefined,
+    mu: Io.Mutex = .init,
+    rows: std.ArrayList(Row) = .empty,
+
+    const Row = struct { number: u64, ts: u64, commit_ms: i64 };
+
+    fn hook(ctx: ?*anyopaque, number: u64) void {
+        const self: *LagLog = @ptrCast(@alignCast(ctx.?));
+        const t = self.pl.tree;
+        const h = t.header(t.head) orelse return;
+        if (h.number != number) return;
+        const row: Row = .{ .number = number, .ts = h.timestamp, .commit_ms = realMs(self.io) };
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.rows.append(self.gpa, row) catch {};
+    }
+
+    fn lagMs(r: Row) i64 {
+        return r.commit_ms - @as(i64, @intCast(r.ts)) * 1000;
+    }
+
+    /// First row committed within `ms` of its block's timestamp (caught up), or null.
+    fn caughtUp(self: *LagLog, ms: i64) ?usize {
+        for (self.rows.items, 0..) |r, i| if (lagMs(r) < ms) return i;
+        return null;
+    }
+
+    fn summary(self: *LagLog, out: *Io.Writer, t0_real: i64, csv: ?[]const u8) !void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const rows = self.rows.items;
+        if (rows.len == 0) return;
+        if (csv) |path| {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(self.gpa);
+            try buf.appendSlice(self.gpa, "number,timestamp,commit_ms,lag_ms\n");
+            for (rows) |r| try buf.print(self.gpa, "{d},{d},{d},{d}\n", .{ r.number, r.ts, r.commit_ms, lagMs(r) });
+            try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = buf.items });
+        }
+        var idx: ?usize = null;
+        for (rows, 0..) |r, i| if (lagMs(r) < 30_000) {
+            idx = i;
+            break;
+        };
+        const first = rows[0];
+        try out.print("head lag  {d} blocks committed {d}..{d}; first block lag {d:.1} s\n", .{ rows.len, first.number, rows[rows.len - 1].number, @as(f64, @floatFromInt(lagMs(first))) / 1000.0 });
+        const k0 = idx orelse {
+            try out.print("          never within 30 s of the network head\n", .{});
+            return;
+        };
+        const tip = rows[k0];
+        const catch_s = @as(f64, @floatFromInt(tip.commit_ms - t0_real)) / 1000.0;
+        try out.print("          caught up (lag < 30 s) at block {d} after {d:.1} s: {d} blocks before it ({d:.1} blocks/s)\n", .{ tip.number, catch_s, k0, @as(f64, @floatFromInt(k0)) / @max(catch_s, 0.001) });
+        const fol = rows[k0..];
+        const lags = try self.gpa.alloc(i64, fol.len);
+        defer self.gpa.free(lags);
+        for (fol, lags) |r, *l| l.* = lagMs(r);
+        std.mem.sort(i64, lags, {}, std.sort.asc(i64));
+        var sum: i64 = 0;
+        for (lags) |l| sum += l;
+        const span_s = @as(f64, @floatFromInt(fol[fol.len - 1].commit_ms - tip.commit_ms)) / 1000.0;
+        const slots = (fol[fol.len - 1].ts - tip.ts) / 12 + 1;
+        try out.print("          following: {d} blocks over {d:.1} s ({d} slots of 12 s: {d} without a block or missed); lag (commit − block timestamp) mean {d:.2} s, median {d:.2}, p90 {d:.2}, p99 {d:.2}, min {d:.2}, max {d:.2}\n", .{
+            fol.len,                                                                 span_s,                                                    slots, slots -| fol.len,
+            @as(f64, @floatFromInt(@divFloor(sum, @as(i64, @intCast(lags.len))))) / 1000.0, @as(f64, @floatFromInt(lags[lags.len / 2])) / 1000.0, @as(f64, @floatFromInt(lags[@min(lags.len - 1, lags.len * 9 / 10)])) / 1000.0,
+            @as(f64, @floatFromInt(lags[@min(lags.len - 1, lags.len * 99 / 100)])) / 1000.0, @as(f64, @floatFromInt(lags[0])) / 1000.0, @as(f64, @floatFromInt(lags[lags.len - 1])) / 1000.0,
+        });
+        var over: [3]usize = .{ 0, 0, 0 };
+        for (lags) |l| {
+            if (l > 4_000) over[0] += 1;
+            if (l > 12_000) over[1] += 1;
+            if (l > 24_000) over[2] += 1;
+        }
+        try out.print("          blocks with lag > 4 s: {d}, > 12 s (a slot behind): {d}, > 24 s: {d}\n", .{ over[0], over[1], over[2] });
+    }
+};
+
+/// Highest head announced by a connected eth/69 peer (Status / BlockRangeUpdate).
+fn bestAnnounced(m: *peers.Manager) u64 {
+    var best: u64 = 0;
+    for (0..m.slots.len) |i| {
+        const sl = m.slotCopy(i);
+        if (!sl.used or sl.latest == std.math.maxInt(u64)) continue;
+        best = @max(best, sl.latest);
+    }
+    return best;
+}
+
+/// Hand-off on a snap-synced store: its own peer manager + discovery (eth only), then
+/// `sync.handoff.run`. Returns the dials it used.
+fn runHandoff(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, n: *Node, o: *const Opts, out: *Io.Writer) !u32 {
+    const h = (try n.db.getHead()).?;
+    try out.print("handoff   pivot {d} 0x{x}: fetching its header + 256 ancestors (reverse from the hash), body, receipts; ≤ {d} dials\n", .{ h.number, &h.hash, o.handoff_dials });
+    try out.flush();
+    const sk = try p2p.secp.generateSecretKey(io);
+    const net: p2p.session.Network = .{ .network_id = hoodi.network_id, .schedule = &hoodi.schedule, .genesis_td = hoodi.genesis_td };
+    const m = try peers.Manager.init(gpa, io, .{
+        .net = net,
+        .sk = sk,
+        .client_id = client_id,
+        .max_dialing = o.max_dialing,
+        .max_peers = o.max_peers,
+        .max_dial_attempts = @min(o.handoff_dials, o.max_dials),
+        .need_from = h.number -| 256,
+        .need_to = h.number,
+        .verbose = o.verbose,
+    });
+    defer m.deinit();
+    if (o.enrs) |path| try addEnrs(io, arena, m, path, out);
+    var d: Discovery = .{ .gpa = gpa, .io = io, .sk = sk, .mgr = m, .max_nodes = o.max_nodes };
+    const dt = try std.Thread.spawn(.{}, Discovery.run, .{&d});
+    var hs: sync.handoff.Stats = .{};
+    const r = sync.handoff.run(gpa, io, m, &n.db, n.spec.chain_id, .{ .verbose = true }, &hs);
+    d.stop.store(true, .release);
+    dt.join();
+    m.stop();
+    try out.print("handoff   {s} in {d} ms: requests headers {d}, bodies {d}, receipts {d}; empty {d}, timeouts {d}, gone {d}, bad {d}{s}{s}; dials {d}\n", .{
+        if (r) |_| "committed" else |_| "FAILED", hs.ms,                                 hs.header_reqs,                                hs.body_reqs, hs.receipt_reqs, hs.empty, hs.timeouts, hs.gone, hs.bad,
+        if (hs.last_bad != null) " last " else "", if (hs.last_bad) |e| @errorName(e) else "", m.stats.attempts,
+    });
+    try out.flush();
+    try r;
+    return m.stats.attempts;
+}
+
 fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *const Opts, out: *Io.Writer) !void {
     var n: Node = undefined;
     try openNode(gpa, io, arena, &n, o, out);
     defer closeNode(&n);
-    const pl = try pipeline.Pipeline.init(gpa, io, &n.spec, &n.tree, .{});
+    var dials_used: u32 = 0;
+    if (n.snapped) {
+        if (o.source != null) return error.SnappedStoreNeedsTheNetwork;
+        dials_used = try runHandoff(gpa, io, arena, &n, o, out);
+        n.tree = try Tree.open(gpa, &n.spec, &n.st, .{});
+        n.snapped = false;
+        const r = try chaindb.Reader.begin(&n.db);
+        const hr = try r.historyRange();
+        const anchor = try r.anchor();
+        r.end();
+        try out.print("db        chain base = block {d}; headers from {d}; history (bodies/receipts) {d}..{d}\n", .{ hr.earliest, anchor orelse hr.earliest, hr.earliest, hr.latest });
+        try out.flush();
+    }
+    var lag: LagLog = .{ .gpa = gpa, .io = io };
+    defer lag.rows.deinit(gpa);
+    const pl = try pipeline.Pipeline.init(gpa, io, &n.spec, &n.tree, .{ .on_commit = LagLog.hook, .on_commit_ctx = &lag });
+    lag.pl = pl;
     defer pl.deinit();
     try pl.start();
     const start = pl.head().number;
-    if (start >= o.last) {
+    if (!o.follow and start >= o.last) {
         try out.print("          head {d} ≥ target {d}: nothing to do\n", .{ start, o.last });
         pl.stop();
         try finishNode(io, &n, pl, o, out);
@@ -709,8 +897,11 @@ fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *co
     const now_s: u64 = @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
     const fid = forkid.forkId(&hoodi.schedule, std.math.maxInt(u64), now_s);
     try out.print("hoodi     network {d}, genesis 0x{x}, fork id now 0x{x}/{d}; serving {s}\n", .{ hoodi.network_id, &hoodi.genesis_hash, &fid.hash, fid.next, if (o.serve) "on (Status = our head, headers/bodies/receipts from the chain DB, BlockRangeUpdate)" else "OFF (genesis-only Status, empty answers)" });
-    try out.print("limits    {d} s, {d} dials, {d} sessions, {d} concurrent dials, {d} discovery nodes; outbound only; target {d}\n", .{ o.max_secs, o.max_dials, o.max_peers, o.max_dialing, o.max_nodes, o.last });
+    if (o.follow) {
+        try out.print("limits    {d} s, {d} dials ({d} used by the hand-off), {d} sessions, {d} concurrent dials, {d} discovery nodes; outbound only; FOLLOW the head from {d} (polled every 1 s + announced heads)\n", .{ o.max_secs, o.max_dials, dials_used, o.max_peers, o.max_dialing, o.max_nodes, start });
+    } else try out.print("limits    {d} s, {d} dials, {d} sessions, {d} concurrent dials, {d} discovery nodes; outbound only; target {d}\n", .{ o.max_secs, o.max_dials, o.max_peers, o.max_dialing, o.max_nodes, o.last });
     try out.flush();
+    const t0_real = realMs(io);
     const sk = try p2p.secp.generateSecretKey(io);
     const net: p2p.session.Network = .{ .network_id = hoodi.network_id, .schedule = &hoodi.schedule, .genesis_td = hoodi.genesis_td };
     const m = try peers.Manager.init(gpa, io, .{
@@ -719,37 +910,68 @@ fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *co
         .client_id = client_id,
         .max_dialing = o.max_dialing,
         .max_peers = o.max_peers,
-        .max_dial_attempts = o.max_dials,
+        .max_dial_attempts = o.max_dials -| dials_used,
         .need_from = @max(start + 1, 1),
-        .need_to = o.last,
+        .need_to = if (o.follow) start + 1 else o.last,
         .verbose = o.verbose,
         .provider = if (o.serve) pl.provider() else null,
     });
     defer m.deinit();
-    var dl = sync.download.Downloader.init(gpa, io, m, pl.store(), .{ .genesis_hash = hoodi.genesis_hash, .last = o.last, .confirm = o.confirm, .lookahead = 4096 });
+    var dl = sync.download.Downloader.init(gpa, io, m, pl.store(), .{ .genesis_hash = hoodi.genesis_hash, .last = if (o.follow) start else o.last, .confirm = o.confirm, .lookahead = 4096, .follow = o.follow });
     defer dl.deinit();
     if (o.enrs) |path| try addEnrs(io, arena, m, path, out);
     var d: Discovery = .{ .gpa = gpa, .io = io, .sk = sk, .mgr = m, .max_nodes = o.max_nodes };
     const dt = try std.Thread.spawn(.{}, Discovery.run, .{&d});
     var dl_err: ?anyerror = null;
-    while (!dl.done() and nowMs(io) < deadline) {
+    var progress_head: u64 = start;
+    var progress_ms = nowMs(io);
+    while ((o.follow or !dl.done()) and nowMs(io) < deadline) {
         if (pl.failure() != null) break;
+        if (o.follow) {
+            const b = bestAnnounced(m);
+            if (b > dl.cfg.last) dl.cfg.last = b;
+        }
         _ = dl.step(100) catch |e| {
             dl_err = e;
             break;
         };
+        if (dl.reorg) |r| {
+            const was = pl.head();
+            try out.print("reorg     peers' chain leaves ours at block {d} 0x{x}: undoing {d} executed block(s) (head was {d} 0x{x})\n", .{ r.number, &r.hash, was.number -| r.number, was.number, &was.hash });
+            try out.flush();
+            pl.rewind(r.hash) catch |e| {
+                try out.print("          rewind failed: {s}\n", .{@errorName(e)});
+                dl_err = e;
+                break;
+            };
+            dl.rewind(r);
+        }
         if (nowMs(io) >= next_report) {
             try plProgress(out, io, t0, pl, start, m, &dl);
+            if (o.follow) {
+                const hd = pl.head();
+                try out.print("            follow: target {d}, probes {d} (+{d} headers), tip forks {d}, reorgs {d}; head {d} lag {d:.1} s\n", .{ dl.cfg.last, dl.stats.probes, dl.stats.probe_headers, dl.stats.tip_forks, dl.stats.reorgs, hd.number, @as(f64, @floatFromInt(realMs(io) - @as(i64, @intCast(hd.time)) * 1000)) / 1000.0 });
+                try out.flush();
+            }
             next_report += 10_000;
         }
+        // Following: no progress for 5 min while peers keep offering a chain that does not
+        // link (a reorg below our head: not handled without a consensus client) → stop.
+        if (pl.head().number != progress_head) {
+            progress_head = pl.head().number;
+            progress_ms = nowMs(io);
+        } else if (o.follow and dl.stats.tip_forks > 0 and nowMs(io) - progress_ms > 300_000) {
+            try out.print("          no progress for 300 s with {d} tip forks: the network reorganized below our head? stopping\n", .{dl.stats.tip_forks});
+            break;
+        }
         const c = m.counts();
-        if (c.established == 0 and c.dialing == 0 and m.stats.attempts >= o.max_dials) {
+        if (c.established == 0 and c.dialing == 0 and m.stats.attempts >= o.max_dials -| dials_used) {
             try out.print("          dial budget spent and no sessions left: stopping\n", .{});
             break;
         }
     }
     // Downloaded to the target: keep serving while the executor catches up.
-    while (dl.done() and pl.failure() == null and pl.head().number < o.last and nowMs(io) < deadline) {
+    while (!o.follow and dl.done() and pl.failure() == null and pl.head().number < o.last and nowMs(io) < deadline) {
         pl.waitDrained(1000);
         m.tick();
         if (nowMs(io) >= next_report) {
@@ -767,6 +989,10 @@ fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *co
     try out.print("\nsummary   {d:.1} s live\n", .{wall});
     if (dl_err) |e| try out.print("          downloader error: {s}\n", .{@errorName(e)});
     try plSummary(out, pl, start, wall);
+    if (o.follow) {
+        try out.print("follow    probes {d} (+{d} headers), tip forks {d}, reorgs {d} (deepest {d} blocks, pipeline rewinds {d}), forks beyond {d} blocks {d}, final target {d}\n", .{ dl.stats.probes, dl.stats.probe_headers, dl.stats.tip_forks, dl.stats.reorgs, dl.stats.reorg_depth_max, pl.stats.rewinds, dl.cfg.reorg_depth, dl.stats.deep_forks, dl.cfg.last });
+        try lag.summary(out, t0_real, o.lag_csv);
+    }
     try netSummary(out, m, &dl, &d);
     try finishNode(io, &n, pl, o, out);
 }
