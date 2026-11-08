@@ -1,11 +1,13 @@
-//! HTTP/1.1 transport for the Engine API: JWT-authenticated JSON-RPC over
-//! POST, keep-alive, one thread per connection (handler calls are serialized
-//! by the handler itself, see `engine.Node`).
+//! HTTP/1.1 transport for JSON-RPC over POST, keep-alive, one thread per
+//! connection (handler calls are serialized by the handler itself, see
+//! `engine.Node`). Two uses: the Engine API (JWT required: `secret` set) and the
+//! user-facing `eth_` port (`secret = null`: no authentication, so it must stay
+//! on loopback unless the operator explicitly exposes it).
 //!
 //! Binding: loopback only (127.0.0.0/8, ::1) unless `allow_non_loopback` is
-//! set explicitly. Every request must carry `Authorization: Bearer <JWT>`
-//! (`jwt.zig`); a missing or invalid token is answered `401 Unauthorized`
-//! before the body is looked at. Other HTTP-level answers: non-POST → 405,
+//! set explicitly. With a `secret`, every request must carry `Authorization:
+//! Bearer <JWT>` (`jwt.zig`); a missing or invalid token is answered `401
+//! Unauthorized` before the body is looked at. Other HTTP-level answers: non-POST → 405,
 //! body over `max_body` → 413, a body of notifications only → 200 with an
 //! empty body. JSON-RPC errors are always 200 (the error is in the body).
 
@@ -20,8 +22,11 @@ pub const Options = struct {
     address: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(8551) },
     /// Refuse to start on anything but a loopback address unless this is set.
     allow_non_loopback: bool = false,
-    secret: jwt.Secret,
+    /// JWT secret (Engine API). Null: no authentication (user RPC port).
+    secret: ?jwt.Secret,
     max_body: usize = 64 << 20,
+    /// JSON-RPC request-shape limits (batch size, nesting depth).
+    limits: rpc.Limits = .{},
     /// Unix time in seconds (tests inject a fixed clock); null = the real clock.
     now: ?*const fn () i64 = null,
 };
@@ -189,7 +194,7 @@ pub const Server = struct {
             try req.respond("", .{ .status = .method_not_allowed, .keep_alive = false });
             return false;
         }
-        jwt.verifyHeader(&s.opts.secret, auth, s.now()) catch |e| {
+        if (s.opts.secret) |*secret| jwt.verifyHeader(secret, auth, s.now()) catch |e| {
             _ = s.stats.unauthorized.fetchAdd(1, .monotonic);
             var msg_buf: [96]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, "{{\"error\":\"{t}\"}}", .{e}) catch unreachable;
@@ -214,7 +219,7 @@ pub const Server = struct {
             },
             else => return e,
         };
-        const resp = try rpc.handle(ar, body, s.handler);
+        const resp = try rpc.handleLimited(ar, body, s.handler, s.opts.limits);
         try req.respond(resp orelse "", .{ .keep_alive = keep_alive, .extra_headers = json_hdr });
         return keep_alive;
     }
@@ -337,7 +342,7 @@ test "server: loopback only" {
     var dummy: u8 = 0;
     const h: rpc.Handler = .{ .ctx = &dummy, .call = TestHandler.call };
     // Never actually bound: the check comes first.
-    try testing.expectError(error.NonLoopbackAddress, Server.start(testing.allocator, testing.io, .{ .address = try net.IpAddress.parse("0.0.0.0", 48699), .secret = @splat(0) }, h));
+    try testing.expectError(error.NonLoopbackAddress, Server.start(testing.allocator, testing.io, .{ .address = try net.IpAddress.parse("0.0.0.0", 48699), .secret = @as(jwt.Secret, @splat(0)) }, h));
 }
 
 test "server: JWT required on every request (HTTP 401), keep-alive, batch" {

@@ -86,6 +86,17 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    `zest-buildtest` rebuilds every valid EEST engine-fixture block from its txs and attributes: all 22,889 Osaka
    built blocks are VALID on a fresh node, 22,586 are byte-identical to the fixture block (the rest: same-block
    pre-funding the pool cannot see, and fixture tx order not by tip).
+   ✅ **User JSON-RPC** (`src/rpc/eth.zig`, `call.zig`, `chaindata.zig`; `zest-engine --http`): a separate plain-HTTP
+   port (no JWT, 127.0.0.1 by default) sharing the node and its lock with the Engine API — `eth_chainId`,
+   `net_version`, `web3_clientVersion`, `eth_blockNumber`, `eth_syncing`, `eth_getBalance` / `TransactionCount` /
+   `Code` / `StorageAt` (block tags, numbers, hashes, EIP-1898 objects; historical state for every block in the
+   tree), `eth_call` (state overrides, revert → error 3 with the revert data), `eth_estimateGas` (geth's search,
+   exact), `eth_createAccessList`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_blobBaseFee`,
+   blocks / headers / txs / receipts by hash, number and index, `eth_getBlockReceipts`, `eth_getLogs` (address +
+   topic filters, range limit, header-bloom prefilter), `eth_sendRawTransaction`. Receipts and the tx index sit
+   behind `chaindata.ChainData` (in memory now; a `chaindb.Reader` adapter exists for the disk node).
+   `zest-rpctest` checks it over HTTP on every EEST engine chain (see Build / test). Plus `engine_newPayloadV2/V3`
+   (Shanghai / Cancun) and fork-correct header JSON.
    ✅ **Chain spec** (`src/chain/spec.zig`): fork schedule by timestamp, built-in mainnet (Cancun, Prague, Osaka,
    BPO1, BPO2; checked against reth's `eth_config` fork id) and Hoodi (checked against go-ethereum's fork-id table),
    EIP-2124 fork id, geth `genesis.json` configs; all runners and `zest-import` choose each block's rules from it.
@@ -363,6 +374,15 @@ data set to the fixture's), the result is compared with the fixture block (byte-
 first differing item is counted), the built payload must be VALID on node B (round trip), then the fixture block is
 imported into both. `--http`: both nodes behind real servers on 127.0.0.1:48700–48799. `--verbose` lists each
 differing block.
+
+User JSON-RPC: `zest-engine … --http [--http-addr 127.0.0.1] [--http-port 8545]`. End to end:
+`zest-rpctest --fork Osaka [--threads N] [--port-base 48800] [--estimates 4] <engine fixture dir>` imports each
+case into a node, starts the user port on 127.0.0.1:48800–48899 and checks over HTTP: every `postState` account
+(balance, nonce, code, every slot) at `latest`, removed `pre` accounts empty, every `pre` account at `earliest`;
+every canonical block's txs and receipts (receipts root re-derived from the RPC receipts = header, blooms, gas,
+and status / gas / logs vs an independent re-execution), by-hash lookups, `eth_getLogs` over the chain, and
+`eth_estimateGas` → `eth_call` at the estimate succeeds / at estimate − 1 fails for the first txs; finally the node's
+state must still be the head's.
 
 Osaka cases ship only in `fixtures_develop` (extracted to `../zest-vectors/eest-develop/fixtures`):
 `zest-statetest --fork Osaka .`

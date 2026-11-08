@@ -15,9 +15,9 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/chain/genesis.zig` | geth `genesis.json` → spec + alloc state + genesis header (go-ethereum `toBlock` rules; Cancun must be active at genesis) |
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
 | `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`) (see known gaps 7, 7b, 7c). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
-| `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`) |
+| `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`); user JSON-RPC: `eth.zig` (eth_/net_/web3_ methods, item 5d), `call.zig` (eth_call execution), `chaindata.zig` (receipts + tx-lookup interface: `Mem`, `ChainDb`) |
 | `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider) — known gaps 7c, 7d |
-| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
+| `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-rpctest` (user JSON-RPC over HTTP, item 5d), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -42,6 +42,7 @@ zest-crashtest --scratch /tmp/zc --fork Osaka [--overlap] [--separate-fc] [--fin
 # engine tests (the same chains fed as engine_newPayloadV4 calls; Cancun payloads V3)
 cd ../zest-vectors/eest/fixtures/blockchain_tests_engine         && ../../../../zest/zig-out/bin/zest-enginetest --fork Prague --verify-root --negative .
 cd ../zest-vectors/eest-develop/fixtures/blockchain_tests_engine && ../../../../zest/zig-out/bin/zest-enginetest --fork Osaka --verify-root --negative .
+cd ../zest-vectors/eest-develop/fixtures/blockchain_tests_engine && ../../../../zest/zig-out/bin/zest-rpctest --fork Osaka .   # user JSON-RPC over HTTP (127.0.0.1:48800-48899)
 # Cancun (stable fixtures): state 16,847, blockchain 17,745, engine 17,745 (incl. the 60 ShanghaiToCancunAtTime15k)
 zest-statetest --fork Cancun . ; zest-blocktest --fork Cancun --verify-root . ; zest-enginetest --fork Cancun --verify-root --negative .
 # Shanghai (stable fixtures, item 9): state 1,745, blockchain 1,849 (+40 ParisToShanghai unsupported), engine 1,849 (+40)
@@ -366,6 +367,109 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      memory and every block's arena is kept);
      pruning below finalized; `eth_` methods a CL actually uses beyond these (`eth_getBlockByNumber` exists;
      `eth_syncing`, deposit-contract logs pre-Electra are not needed post-Prague); WebSocket/IPC transports.
+5d. ✅ **User JSON-RPC (`eth_`/`net_`/`web3_`, 11-08, agent 22)** — `src/rpc/eth.zig` (methods + edge cases in its
+   header comment: the single source of truth), `src/rpc/call.zig` (message execution for eth_call / estimateGas /
+   createAccessList), `src/rpc/chaindata.zig` (receipts + tx lookup interface), `tools/rpctest.zig` (`zest-rpctest`).
+   * **Listener**: `server.Server` with `secret = null` (no JWT; same loopback-only rule, `allow_non_loopback` to
+     expose) and `eth.handler(node)`; `zest-engine --http [--http-addr 127.0.0.1] [--http-port 8545]`. The user port
+     serves only `eth_`/`net_`/`web3_` (engine methods → -32601). The Engine API port forwards every non-`engine_`
+     method to the same `eth.dispatch`, so a CL gets `eth_getLogs`, `eth_call`, … there too.
+   * **Concurrency**: one lock — every call (both ports, each batch element) takes `Node.mutex`, the Engine API's
+     mutex. A reader/writer scheme is not safe as things stand: a historical read moves the shared working `State`
+     (`Tree.checkout(block)` then back to the head) and eth_call/estimateGas write to it and roll back
+     (`State.rollbackBlock`). Cost: a long estimateGas (~20 executions) or a wide eth_getLogs delays newPayload;
+     bounded by `eth.Options` (gas cap 50M / 2^24 under Osaka, ≤ 10,000-block log ranges, ≤ 20,000 logs, ≤ 1,024
+     fee-history blocks, ≤ 16 access-list rounds). Making reads concurrent needs read-only state views (a snapshot
+     `State` per historical block or LMDB read txns in disk mode) — not done.
+   * **Limits** (the user port has no authentication): request body ≤ 5 MiB (`eth.user_max_body`, HTTP 413;
+     the Engine API port keeps 64 MiB), batch ≤ 100 requests and JSON nesting ≤ 32 (`eth.user_limits`,
+     checked by `jsonrpc.handleLimited` before any method runs: -32600 "batch too large" / "nesting too deep";
+     the Engine API port uses `jsonrpc.engine_limits` 1024 / 128; plain `jsonrpc.handle` has none, the fuzz
+     oracle's semantics); eth_call / estimateGas gas ≤ `gas_cap` (50M, geth's RPCGasCap; 2^24 under Osaka),
+     estimateGas / createAccessList ≤ `call_timeout_ms` (5 s) of wall clock across their runs (checked between
+     executions — a single run is bounded by the gas cap only: the interpreter cannot be preempted) and ≤ 16
+     access-list rounds; eth_getLogs ≤ 10,000 blocks and ≤ 20,000 results (-32005); eth_feeHistory ≤ 1,024
+     blocks. Unit tests: "jsonrpc: limits", "eth: user port over HTTP" (413, batch 101, depth 35), "eth: call,
+     …" (gas cap clamps eth_call and estimateGas, timeout 0 → "execution timeout", fee-history cap), "eth: state,
+     …" (log range and result caps).
+   * **Historical state**: any block in the tree (in memory: snapshot restore + re-execution, then back to the
+     head); disk mode (`st.backend != null`): only the block the store holds, else -32000 "historical state not
+     available" (unwinding the store for a read would be wrong).
+   * **Receipts / tx lookup interface** (`chaindata.ChainData`, vtable): `putBlock(block, receipts)` (importer,
+     newPayload VALID, side blocks too; receipts = consensus encodings, i.e. `State.last_receipts` of the block's
+     execution copied into the block's arena), `receipts(ar, block_hash) ?[][]u8`, `txLocations(ar, tx_hash)
+     [](block, index)` (all blocks holding the tx; the RPC picks the canonical one via its number → hash index over
+     the tree). `chaindata.decodeReceipt` decodes an encoding (status, cumulative gas, bloom, logs).
+     Implementations: `Mem` (in memory, slices into the node's block arenas: what `Node` uses) and `ChainDb`
+     (over `chaindb.Reader.of(db)`: `receipts` = `Reader.receipts`, `txLocations` = `Reader.txLocation` (canonical
+     only), `putBlock` a no-op because `Tree.commitBlock` stores the receipts in the block's transaction). `ChainDb`
+     compiles and is not wired: `Node` has no `--db` mode yet (item 2b); when it gets one, set
+     `node.chain = node_chaindb.chainData()` and keep the rest (headers/bodies still come from the tree).
+   * **No change to block execution**: receipts come from `State.last_receipts` (main's chain-DB work). Additive
+     outside src/rpc: `evm/transaction.zig` `applyAuthorization` made `pub` (eth_call with an authorizationList);
+     `tools/engine.zig` `--http*`; `server.Options.secret` is now optional (`?jwt.Secret`); `jsonrpc.RpcError` got
+     `message` (override) and `data` (raw JSON, e.g. the revert data of error 3) + codes 3 / -32001 / -32005.
+   * **Engine API (also here)**: `engine_newPayloadV2` (Shanghai) and `engine_newPayloadV3` (Cancun) next to V4
+     (V2 ⇔ Shanghai, V3 ⇔ Cancun, V4 ⇔ Prague/Osaka, else -38005; all through `payload.newPayloadIn`), listed in
+     exchangeCapabilities; block/header objects are fork-correct: Shanghai (17-field, `no_blob_fields`) omit
+     blobGasUsed / excessBlobGas / parentBeaconBlockRoot / requestsHash, Cancun (20-field, `no_requests_hash`)
+     omits requestsHash (unit test "eth: header fields per fork").
+   * **Tests**: unit (`eth:` ×4, `chaindata:` ×2, `call:` ×2) on a 3-block chain built through the Engine API
+     (contract deploy + transfer, a store-and-log call, an empty block, a pooled tx): every method incl. tags,
+     EIP-1898 objects, unknown block → null / -32000 / -32001, bad params → -32602, pending nonce, receipts
+     (contractAddress, cumulative gas, effectiveGasPrice, logs, per-tx bloom), getLogs filters + range errors +
+     -32005, eth_call revert → 3 + data + "execution reverted: assert(false)", INVALID → -32000, overrides
+     (stateDiff, state, balance), estimate (21000 shortcut, E succeeds and E−1 fails, revert → 3, balance cap),
+     createAccessList (recipient excluded but its slot listed, revert error string), gasPrice/maxPriorityFee/
+     feeHistory (rewards, next base fee, percentile errors)/blobBaseFee, the state root unchanged and `at == head`
+     afterwards, plus one test over real HTTP (127.0.0.1:48800–48809, batch, engine method refused).
+     **`zest-rpctest`** (see its header): `osaka/` (1,362 cases, 2 workers, ~3 min): **1,362 / 1,362**;
+     58,817 HTTP requests, 1,362 server start/stops; 23,857 accounts (+ 92,318 slots) checked at `latest`, 23,185 `pre`
+     accounts at `earliest`; 1,375 blocks, 1,671 txs / receipts (receipts root, blooms, gas and status/logs vs
+     re-execution all equal); estimateGas answered 1,432 times (25 errors: reverts / halts at the cap), eth_call at
+     the estimate succeeded 1,432 / 1,432, at estimate − 1 failed 1,414; 18 non-monotone (estimates near the 2^24
+     cap or with 63/64 subcalls: a lower limit also succeeds — gas-dependent execution, not an estimator bug;
+     `--verbose` lists them). Logs: 0 in `osaka/` (the full run covers prague/ deposits etc.). After every case the
+     node's state root = the head's and `at == head`. **Whole `blockchain_tests_engine` (Osaka, 2 workers, ~12 min): 21,686 / 21,686**;
+     753,337 HTTP requests, 21,686 server start/stops; 295,036 accounts (+ 1,629,537 slots) at `latest`, 278,610 `pre`
+     accounts at `earliest`; 22,889 blocks, 24,785 txs / receipts (receipts root + blooms + gas vs header, status /
+     gas / logs vs re-execution), 1,951 logs (`eth_getLogs` over each chain = the receipts' logs); estimateGas
+     answered 20,088 (2,063 errors), eth_call at the estimate succeeded 20,088 / 20,088, at estimate − 1 failed
+     13,037 and succeeded 7,051 times. Those 7,051 are not counted as failures: like geth, the search's lower bound
+     is the gas used at the cap − 1, and when execution is gas-dependent (a subcall that is forwarded all gas and
+     burns it, a GAS check) a lower limit also succeeds, so the answer is safe but not minimal; they were not
+     classified one by one (the `osaka/` sample: estimates next to the 2^24 cap).
+     Stable fixtures (EEST v5.4.0) under the older rules, through newPayloadV3 / V2: **Cancun 17,745 / 17,745**
+     (475,994 requests; 173,926 accounts + 247,986 slots; 18,865 blocks, 19,022 receipts, 5,712 logs; 15,820
+     estimates, all callable at E, 8,956 fail at E − 1, 6,864 non-monotone) and **Shanghai 1,849 / 1,849** (40
+     ParisToShanghai unsupported; 3,079 blocks, 2,807 receipts, 240 logs; 1,537 estimates, 183 non-monotone). The
+     runs use the user port's limits (5 MiB, batches split at 100, depth 32).
+     **Found by it:** the estimateGas plain-transfer shortcut returned 21,000 without executing when the recipient
+     has no code — wrong for a precompile (ecrecover with no input needs 24,000: 24 `test_gas_diff_pointer_vs_direct_call`
+     cases failed `eth_call` at the estimate); like geth it now runs at 21,000 first and falls through to the
+     search when that fails (unit test: estimate to 0x…01 = 0x5dc0).
+   * **rpc-compat**: the execution-apis `tests/` (fetched 11-08 as a tarball into `/home/eth/zest-vectors/rpc-compat/dl/`, 272 `.io`
+     files) run against hive's test chain (`chain.rlp`, 60 blocks + `genesis.json`): Frontier→London PoW blocks 1–35,
+     merge at 36, Shanghai 390, Cancun 420, Prague 450, Osaka 480, BPO1/2, **Amsterdam 570** (blocks 58–60). zest
+     cannot import it (no pre-Cancun or Amsterdam rules), so the golden answers are **not applicable** as such.
+     What was run instead (`compat.py` in the agent scratch dir, not in the repo): all 127 `.io` cases of the methods
+     zest implements against `zest-engine --http` on an Osaka EEST chain (result = exact JSON, error = same code):
+     32 / 127 match (the rest name hive-chain blocks/txs/accounts); of 30 cases picked beforehand as independent of
+     the chain (unknown hashes / accounts → null / zero / "0x", storage-key and log-range errors → -32602, eth_syncing,
+     net_listening, unfunded-sender calls) **27 / 30** match; the 3 others (`estimate-simple-transfer`,
+     `estimate-unfunded-sender`, `create-al-unfunded-sender`) expect 15,000 gas for a plain transfer, i.e.
+     Amsterdam's lower intrinsic cost — 21,000 is right for zest's Osaka chain. Field sets of blocks / txs (all five
+     types) / receipts / logs were taken from those goldens (incl. `blockTimestamp` on logs and txs, `yParity`).
+   * Mutations: (each in `src/rpc/eth.zig`; unit tests `eth:` + `zest-rpctest` on `osaka/eip7939_count_leading_zeros` +
+     `osaka/eip7825_transaction_gas_limit_cap` = 638 cases): state reads at the parent's state → 1 unit test, 621 / 638
+     cases; estimateGas returning the lower bound → 1 unit test, 618 / 638 (the rest: plain-transfer shortcut or no
+     answer); receipts' `cumulativeGasUsed` + 1 → 1 unit test, 621 / 638 (receipts root / gasUsed checks; the
+     survivors have no receipts).
+   * Open: eth_getProof, debug_* (traces), eth_simulateV1, filters/subscriptions (eth_newFilter, WebSocket),
+     txpool_*, a bloom index for long log ranges (today: per-block header bloom), receipts expiry, concurrent reads,
+     `eth_call` failure reasons (the interpreter reports only "failure": the message says "execution halted (out of
+     gas or an invalid operation)" where geth names the halt), state-override code is copied into the state arena
+     (grows with repeated overrides until the node exits).
 6. Perf: cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
    Interpreter: the per-op loop is ~30 instructions for ADD (fetch, 8-byte op-table entry, one stack
    compare, gas, jump table); what is left is block-level analysis (static gas / stack bounds per
