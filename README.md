@@ -18,7 +18,8 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 > reported as unsupported. **Hoodi from genesis**: zest builds the Hoodi genesis state + header from
 > `genesis.json` (hash `0xbbe31286…c971b`, exact) and executes Hoodi blocks 1–20,000 (144k txs, 344 Ggas, on the
 > disk store) fetched from a public RPC with every state root exact (`zest-sync-rpc`, roadmap 5). Over devp2p
-> it downloads and verifies the same blocks 0..20,000 from live Hoodi peers (roadmap 6); not a full node yet.
+> it syncs Hoodi from genesis in one pipeline (download → verify → execute → commit into the chain DB, serving
+> peers from it): blocks 1..102,800 from live peers, every root exact, across Prague (roadmap 6); not a full node yet.
 
 ## Why Zig / why combined
 
@@ -145,7 +146,21 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    to the last (~1,500 blocks/s). All 20,000 then **execute from genesis with every state root exact**
    (`zest-p2p-sync --execute`, 1,147 Mgas/s). About 1 % of dials end in a serving session (Geth, Nethermind, reth); the
    rest mostly `too_many_peers`. Hoodi nodes are found via the EIP-1459 DNS list; plain discv4 yields ~5
-   Hoodi nodes per minute. See HANDOFF 7c. Next: execute the downloaded blocks (Cancun + genesis loader), serving, snap/1.
+   Hoodi nodes per minute. See HANDOFF 7c.
+   ✅ **One sync pipeline + serving** (`src/sync/pipeline.zig`, `src/p2p/serve.zig`, `zest-p2p-sync --db DIR`): download
+   → verify → execute → `Tree.commitBlock` in one process — the chain DB is the downloader's store, a bounded queue
+   (1,024 blocks / 128 MB) with backpressure feeds one executor thread, header + body + receipts + state commit in one
+   LMDB transaction, a restart (or SIGKILL) resumes at the stored head. Peers are answered from the chain DB
+   (GetBlockHeaders / GetBlockBodies / GetReceipts, eth/69 receipts, ≤ 1,024 items, 2 MiB soft limit), our Status
+   announces the executed head, eth/69 BlockRangeUpdate follows it. **Live Hoodi (11-08, 2 runs, 65.5 min live):** blocks **1..102,800 downloaded from live peers, executed and committed
+   from genesis in one process, every block's state root / receipts root / gas exact** (crossing Prague at block 60,412,
+   timestamp 1742999832: EIP-2935, 6110/7002/7251 requests from then on), 903k txs, 1.66 Tgas; run 1 (serving off) was
+   killed by a SIGKILL at ~330 s (block ~12,168) and run 2 resumed from the stored head. 25 blocks/s, 460 Mgas/s over
+   the hour (exec 522 Mgas/s on 2 shared cores; execution is the bottleneck, the downloader was held back by the full
+   queue 36,585 times). Peers: Geth (8 sessions, served everything), Nethermind (3, `too_many_peers` after 6–118 s);
+   8 of 11 sessions lasted ≥ 5 min (longest 3,583 s). No peer asked us for data (we are ~3.9 M blocks behind them), so
+   serving did not measurably change retention here — see HANDOFF 7d. Chain DB at block 102,800: 2.2 GB.
+   Next: header skeleton, snap/1, tx gossip, an inbound listener.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first. Until zest's own CL exists, the
    Engine API server (milestone 5) is the EL⇄CL path: an external CL could drive zest on a testnet once state

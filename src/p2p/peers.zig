@@ -13,9 +13,12 @@
 //!     `blocked_ip` (our own external address: a hairpin to this host).
 //!
 //! Sessions: Hello → Status (network, genesis, EIP-2124 fork id; an older fork hash of the
-//! same chain is accepted too), then a loop that answers Ping, answers GetBlockHeaders /
-//! Bodies / Receipts / PooledTransactions with empty lists (zest serves nothing yet), tracks
-//! eth/69 BlockRangeUpdate, pings every `ping_interval_ms` (no Pong within `ping_timeout_ms`
+//! same chain is accepted too; ours announces `provider`'s head, else a genesis-only node),
+//! then a loop that answers Ping, answers GetBlockHeaders / Bodies / Receipts from
+//! `provider` (`serve.zig`: limits, eth/69 receipts; without a provider, and always for
+//! PooledTransactions, with empty lists), sends eth/69 BlockRangeUpdate when our head has
+//! moved by `range_update_blocks` (at most every `range_update_ms`), tracks the peer's
+//! BlockRangeUpdate, pings every `ping_interval_ms` (no Pong within `ping_timeout_ms`
 //! → drop), and runs at most one request at a time for the downloader (`submit` →
 //! `waitCompletions`). Waiting is done with poll() before a frame starts; a frame, once
 //! started, must complete within `frame_timeout_ms` or the session ends (a half-read frame
@@ -35,6 +38,7 @@ const rlp = @import("../rlp.zig");
 const forkid = @import("forkid.zig");
 const session = @import("session.zig");
 const v4 = @import("discv4.zig");
+const serve = @import("serve.zig");
 const keccak = @import("../keccak.zig").hash;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -76,6 +80,11 @@ pub const Config = struct {
     need_to: u64 = 0,
     /// Print dial / session events to stderr.
     verbose: bool = false,
+    /// Block data we serve and announce (Status head, BlockRangeUpdate); null = none.
+    provider: ?serve.Provider = null,
+    serve_limits: serve.Limits = .{},
+    range_update_blocks: u64 = 32,
+    range_update_ms: i64 = 10_000,
 };
 
 pub const CandState = enum { idle, dialing, connected, banned };
@@ -205,6 +214,16 @@ pub const Stats = struct {
     gossip_skipped: u32 = 0,
     candidates_added: u32 = 0,
     candidates_rejected: u32 = 0,
+    /// Requests answered from the provider (with ≥ 1 item / empty), items and bytes sent.
+    served: [3]u32 = @splat(0),
+    served_empty: u32 = 0,
+    served_items: u64 = 0,
+    served_bytes: u64 = 0,
+    serve_errors: u32 = 0,
+    range_updates_sent: u32 = 0,
+    /// Session lengths at their end: < 1 min, 1–5 min, ≥ 5 min; the longest (ms).
+    sessions_by_len: [3]u32 = @splat(0),
+    longest_session_ms: i64 = 0,
 };
 
 pub const Manager = struct {
@@ -416,7 +435,8 @@ pub const Manager = struct {
             return .{ .fail = r };
         };
         const now_s: u64 = @intCast(@divFloor(Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_s));
-        const verdict = peer.exchangeStatus(self.cfg.net, now_s) catch |e| {
+        const ours: ?serve.Head = if (self.cfg.provider) |p| p.head() else null;
+        const verdict = peer.exchangeStatusAt(self.cfg.net, now_s, ours) catch |e| {
             const r: DialOutcome = switch (e) {
                 error.Disconnected => .disconnect_at_status,
                 error.WrongNetwork, error.WrongGenesis => .wrong_network,
@@ -562,6 +582,9 @@ pub const Manager = struct {
         var last_ping = self.nowMs();
         var sent_reason: ?proto.DisconnectReason = null;
         var end: enum { quit, remote, dropped } = .dropped;
+        // eth/69: the latest block we told this peer about (Status or BlockRangeUpdate).
+        var told: ?u64 = if (self.cfg.provider) |p| (if (p.head()) |h| h.number else null) else null;
+        var told_ms = self.nowMs();
         loop: while (true) {
             // Pick up a quit order or a new job.
             var send: ?Job = null;
@@ -613,6 +636,18 @@ pub const Manager = struct {
                 self.complete(s, gen, o.tag, .timeout);
                 out = null;
             };
+            if (peer.eth_version >= 69 and now - told_ms >= self.cfg.range_update_ms) if (self.cfg.provider) |p| {
+                told_ms = now;
+                if (p.head()) |h| if (told == null or h.number >= told.? + self.cfg.range_update_blocks) {
+                    const ru = serve.encodeRangeUpdate(self.gpa, h) catch break :loop;
+                    defer self.gpa.free(ru);
+                    peer.sendEth(eth.Code.block_range_update, ru) catch break :loop;
+                    told = h.number;
+                    self.lock();
+                    self.stats.range_updates_sent += 1;
+                    self.unlock();
+                };
+            };
             const ready = peer.waitReadable(20) catch break :loop;
             if (!ready) continue;
             const m = peer.readMsg(self.cfg.frame_timeout_ms) catch break :loop;
@@ -658,6 +693,41 @@ pub const Manager = struct {
                 }
                 continue; // stale id: a late answer to a timed-out request
             };
+            if (self.cfg.provider) |p| {
+                const a = serve.answer(self.gpa, p, peer.eth_version, code, m.payload, self.cfg.serve_limits) catch |e| switch (e) {
+                    error.BadRequest => {
+                        sent_reason = .protocol_breach;
+                        end = .quit;
+                        self.lock();
+                        s.ban = true;
+                        self.unlock();
+                        break :loop;
+                    },
+                    else => blk: {
+                        // Our own store failed: answer empty (the peer is not at fault).
+                        self.lock();
+                        self.stats.serve_errors += 1;
+                        self.unlock();
+                        break :blk null;
+                    },
+                };
+                if (a) |ans| {
+                    defer self.gpa.free(ans.payload);
+                    peer.sendEth(ans.code, ans.payload) catch break :loop;
+                    self.lock();
+                    const k: usize = switch (code) {
+                        eth.Code.get_block_headers => 0,
+                        eth.Code.get_block_bodies => 1,
+                        else => 2,
+                    };
+                    self.stats.served[k] += 1;
+                    if (ans.items == 0) self.stats.served_empty += 1;
+                    self.stats.served_items += ans.items;
+                    self.stats.served_bytes += ans.payload.len;
+                    self.unlock();
+                    continue;
+                }
+            }
             if (peer.answerUnservable(code, m.payload) catch break :loop) {
                 self.lock();
                 self.stats.requests_answered += 1;
@@ -689,6 +759,11 @@ pub const Manager = struct {
         self.lock();
         defer self.unlock();
         if (end == .dropped) self.stats.dropped += 1;
+        {
+            const dur = self.nowMs() - s.connected_ms;
+            self.stats.sessions_by_len[if (dur < 60_000) 0 else if (dur < 300_000) @as(usize, 1) else 2] += 1;
+            self.stats.longest_session_ms = @max(self.stats.longest_session_ms, dur);
+        }
         // A job assigned but never sent completes as gone.
         if (s.job) |j| if (!j.sent) {
             self.pushCompletion(.{ .tag = j.tag, .slot = si, .gen = gen, .result = .gone });

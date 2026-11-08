@@ -609,7 +609,7 @@ pub const Downloader = struct {
     fn commit(self: *Downloader) !void {
         var block: std.ArrayList(u8) = .empty;
         defer block.deinit(self.gpa);
-        while (self.committed < self.confirmed_end and self.committed <= self.cfg.last) {
+        while (self.committed < self.confirmed_end and self.committed <= self.cfg.last and self.store.room() > 0) {
             const n = self.committed;
             const body = self.bodies.get(n) orelse break;
             const h = self.header(n);

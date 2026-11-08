@@ -34,6 +34,7 @@ pub const p2p = @import("p2p/p2p.zig");
 pub const sync = struct {
     pub const store = @import("sync/store.zig");
     pub const download = @import("sync/download.zig");
+    pub const pipeline = @import("sync/pipeline.zig");
 };
 pub const rpc = struct {
     pub const jwt = @import("rpc/jwt.zig");
