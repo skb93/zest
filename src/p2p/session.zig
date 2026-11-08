@@ -11,6 +11,7 @@ const eth = @import("eth.zig");
 const forkid = @import("forkid.zig");
 const rlp = @import("../rlp.zig");
 const Conn = @import("conn.zig").Conn;
+const serve = @import("serve.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -247,14 +248,25 @@ pub const Peer = struct {
     /// genesis and the fork id (EIP-2124 against our genesis-only head is not meaningful, so the
     /// peer's id is validated against `head_time`, the wall clock).
     pub fn exchangeStatus(self: *Peer, net: Network, head_time: u64) !forkid.Verdict {
+        return self.exchangeStatusAt(net, head_time, null);
+    }
+
+    /// `exchangeStatus` announcing `ours` (the block range we serve and our head; null = a
+    /// genesis-only node): eth/69 `earliest..latest` + head hash, eth/68 the head hash as best
+    /// block with the genesis total difficulty (post-merge chains: difficulty 0 after genesis,
+    /// so the TD of every block is the genesis TD); the fork id is the one of our head.
+    pub fn exchangeStatusAt(self: *Peer, net: Network, head_time: u64, ours: ?serve.Head) !forkid.Verdict {
         const s = net.schedule;
-        const ours_id = forkid.forkId(s, 0, s.genesis_time);
+        const hd: serve.Head = ours orelse .{ .earliest = 0, .number = 0, .hash = s.genesis, .time = s.genesis_time };
+        const ours_id = forkid.forkId(s, hd.number, @max(hd.time, s.genesis_time));
         var st: proto.Status = .{ .version = self.eth_version, .network_id = net.network_id, .genesis = s.genesis, .fork_id = ours_id };
         if (self.eth_version >= 69) {
-            st.latest_hash = s.genesis;
+            st.earliest = hd.earliest;
+            st.latest = hd.number;
+            st.latest_hash = hd.hash;
         } else {
             st.td = net.genesis_td;
-            st.best_hash = s.genesis;
+            st.best_hash = hd.hash;
         }
         const enc = try proto.encodeStatus(self.gpa, st);
         defer self.gpa.free(enc);
