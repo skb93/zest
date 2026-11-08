@@ -1,4 +1,6 @@
-//! Engine API payload import: `engine_newPayloadV3` (Cancun) and `engine_newPayloadV4` (Prague and Osaka).
+//! Engine API payload import: `engine_newPayloadV2` (Shanghai), `engine_newPayloadV3` (Cancun) and
+//! `engine_newPayloadV4` (Prague and Osaka). V2 here takes only ExecutionPayloadV2 (withdrawals
+//! required): V1 payloads (pre-Shanghai) are out of scope.
 //!
 //! A consensus client hands the execution layer an ExecutionPayload plus side
 //! parameters (expected blob versioned hashes, parentBeaconBlockRoot,
@@ -232,7 +234,9 @@ pub fn fromJson(ar: Allocator, version: u8, params: []const json.Value) (ParamsE
     return np;
 }
 
-/// Structural checks of `engine_newPayloadV4` (all JSON-RPC -32602 on failure).
+/// Structural checks of `engine_newPayloadV2..V4` (all JSON-RPC -32602 on failure): V2 needs
+/// `withdrawals` and must not carry the V3 blob fields (engine Cancun spec: the wrong payload
+/// structure for the method is -32602, checked before the fork).
 pub fn checkParams(np: *const NewPayload) ParamsError!void {
     const p = &np.payload;
     if (np.version >= 2 and p.withdrawals == null) return error.MissingField;
@@ -268,8 +272,9 @@ pub const Built = struct {
     rlp_len: usize,
 };
 
-/// Build the block a V3/V4 payload describes (V3: Cancun header, no requests hash) and check its hash and blob
-/// versioned hashes. `checkParams` must have passed. Signatures are recovered.
+/// Build the block a V2/V3/V4 payload describes (V2: Shanghai header without blob fields and beacon
+/// root; V3: Cancun header, no requests hash) and check its hash and (V3+) blob versioned hashes.
+/// `checkParams` must have passed. Signatures are recovered.
 pub fn toBlock(ar: Allocator, np: *const NewPayload, chain_id: u256) BlockError!Built {
     const p = &np.payload;
     const withdrawals = p.withdrawals.?;
@@ -291,6 +296,7 @@ pub fn toBlock(ar: Allocator, np: *const NewPayload, chain_id: u256) BlockError!
         req_hasher.update(&one);
     }
     const v4 = np.version >= 4;
+    const v2 = np.version <= 2;
 
     var h: blk.Header = .{
         .parent_hash = p.parent_hash,
@@ -311,12 +317,13 @@ pub fn toBlock(ar: Allocator, np: *const NewPayload, chain_id: u256) BlockError!
         .nonce = @splat(0),
         .base_fee = p.base_fee,
         .withdrawals_root = try trie.orderedRoot(ar, ws_raw),
-        .blob_gas_used = p.blob_gas_used.?,
-        .excess_blob_gas = p.excess_blob_gas.?,
-        .parent_beacon_block_root = np.parent_beacon_block_root.?,
+        .blob_gas_used = if (v2) 0 else p.blob_gas_used.?,
+        .excess_blob_gas = if (v2) 0 else p.excess_blob_gas.?,
+        .parent_beacon_block_root = if (v2) @splat(0) else np.parent_beacon_block_root.?,
         .requests_hash = if (v4) req_hasher.finalResult() else @splat(0),
         .hash = undefined,
         .no_requests_hash = !v4,
+        .no_blob_fields = v2,
     };
     const header_rlp = try blk.encodeHeader(ar, &h);
     h.hash = P.keccak(header_rlp);
@@ -337,15 +344,16 @@ pub fn toBlock(ar: Allocator, np: *const NewPayload, chain_id: u256) BlockError!
     }
 
     // engine_newPayloadV3+: the blob hashes of all blob txs, in order, must be exactly the expected list.
-    const expected = np.versioned_hashes.?;
+    // (V2 has no list: a blob tx in a Shanghai payload is rejected by execution, type not supported.)
+    const expected = np.versioned_hashes orelse &.{};
     var k: usize = 0;
-    for (txs) |*t| {
+    if (!v2) for (txs) |*t| {
         const bh = t.tx.blob_hashes orelse continue;
         for (bh) |x| {
             if (k >= expected.len or !std.mem.eql(u8, &x, &expected[k])) return error.InvalidVersionedHashes;
             k += 1;
         }
-    }
+    };
     if (k != expected.len) return error.InvalidVersionedHashes;
 
     var ws_len: usize = 0;
@@ -382,8 +390,8 @@ pub fn newPayload(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
 /// in `block_ar` (the block keeps slices of its transactions / extra data).
 pub fn newPayloadIn(gpa: Allocator, block_ar: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State, parent: *const blk.Header, np: *const NewPayload, hashes: []const Hash, hashes_base: u64) HardError!Result {
     checkParams(np) catch |e| return .{ .status = .invalid_params, .err = e };
-    // zest implements Cancun (engine_newPayloadV3), Prague and Osaka (both engine_newPayloadV4).
-    const want: u8 = if (cfg.fork.atLeast(.prague)) 4 else 3;
+    // zest implements Shanghai (engine_newPayloadV2), Cancun (V3), Prague and Osaka (both V4).
+    const want: u8 = if (cfg.fork.atLeast(.prague)) 4 else if (cfg.fork.atLeast(.cancun)) 3 else 2;
     if (np.version != want) return .{ .status = .unsupported_fork, .err = error.UnsupportedFork };
 
     const built = toBlock(block_ar, np, cfg.chain_id) catch |e| switch (e) {
@@ -531,4 +539,51 @@ test "engine hex encodings are strict" {
     try testing.expectError(error.InvalidData, data(ar, .{ .string = "0x0" }));
     try testing.expectError(error.InvalidData, data(ar, .{ .string = "0xzz" }));
     try testing.expectError(error.InvalidData, fixedData(2, .{ .string = "0x00" }));
+}
+
+test "V2 payload (Shanghai): 17-field header, no blob fields, no versioned hashes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    // The sample payload without its blob tx, as a V2 call (one param).
+    const tx_start = std.mem.indexOf(u8, sample_params, "\"transactions\": [").? + "\"transactions\": [".len;
+    const tx_end = std.mem.indexOfPos(u8, sample_params, tx_start, "]").?;
+    const no_tx = try std.mem.concat(ar, u8, &.{ sample_params[0..tx_start], sample_params[tx_end..] });
+    const all = try json.parseFromSliceLeaky(json.Value, ar, no_tx, .{});
+    try testing.expectError(error.WrongParamCount, fromJson(ar, 2, all.array.items));
+    var np = try fromJson(ar, 2, all.array.items[0..1]);
+    // The blob fields are not part of ExecutionPayloadV2.
+    try testing.expectError(error.UnexpectedField, checkParams(&np));
+    np.payload.blob_gas_used = null;
+    np.payload.excess_blob_gas = null;
+    try checkParams(&np);
+    try testing.expectError(error.InvalidBlockHash, toBlock(ar, &np, 1));
+    var h: blk.Header = std.mem.zeroes(blk.Header);
+    h.parent_hash = np.payload.parent_hash;
+    h.ommers_hash = blk.empty_ommers_hash;
+    h.coinbase = np.payload.fee_recipient;
+    h.state_root = np.payload.state_root;
+    h.transactions_root = trie.empty_root;
+    h.receipts_root = np.payload.receipts_root;
+    h.logs_bloom = np.payload.logs_bloom;
+    h.number = np.payload.block_number;
+    h.gas_limit = np.payload.gas_limit;
+    h.gas_used = np.payload.gas_used;
+    h.timestamp = np.payload.timestamp;
+    h.extra_data = np.payload.extra_data;
+    h.prev_randao = np.payload.prev_randao;
+    h.base_fee = np.payload.base_fee;
+    h.withdrawals_root = trie.empty_root;
+    h.no_requests_hash = true;
+    h.no_blob_fields = true;
+    np.payload.block_hash = P.keccak(try blk.encodeHeader(ar, &h));
+    const b = try toBlock(ar, &np, 1);
+    try testing.expect(b.block.header.no_blob_fields and b.block.header.no_requests_hash);
+    try testing.expectEqualSlices(u8, &np.payload.block_hash, &b.block.header.hash);
+    // V3 without the blob fields is -32602 (missing); so is V2 without withdrawals.
+    var np3 = np;
+    np3.version = 3;
+    try testing.expectError(error.MissingField, checkParams(&np3));
+    np.payload.withdrawals = null;
+    try testing.expectError(error.MissingField, checkParams(&np));
 }

@@ -11,19 +11,30 @@ mainnet last, and mainnet only as a non-validating follower.
 ## P1 — Consensus correctness
 - [x] Prague + Osaka (+ BPO1–4) — all EEST state/blockchain/engine suites
 - [x] Fork schedule in `src/chain/spec.zig` (mainnet ForkID verified vs reth)
-- [x] Cancun rules (11-08: state 16,847, blockchain + engine 17,685; the 98 CancunToPrague fixtures pass)
+- [x] Cancun rules (11-08: state 16,847, blockchain + engine 17,685; the 98 CancunToPrague fixtures pass;
+      17,745 with the 60 ShanghaiToCancun since Shanghai)
+- [x] Shanghai rules (EIP-3651/3855/3860/4895; 17-field header, pre-6780 SELFDESTRUCT, `engine_newPayloadV2`):
+      EEST Shanghai state/blockchain/engine + the 60 ShanghaiToCancun cases (11-08, HANDOFF 9). Paris and earlier:
+      out of scope (mainnet sync = snap from a post-Cancun pivot)
 - [x] Differential fuzzing harness (`zest-fuzz`) — keep extending (EVM programs vs a reference, RLP of blocks)
-- [ ] ethereum/tests legacy suites that still apply (GeneralStateTests ≥ Cancun), EEST develop refresh
+- [x] ethereum/tests legacy suites that still apply: v17.2 filled GeneralStateTests (Cancun, Prague),
+      BlockchainTests (Shanghai, Cancun, Prague), TransactionTests (`zest-txtest`) — 0 failures after the fixes in HANDOFF 9 (11-08)
+- [x] EEST refresh: `tests@v21.0.2` (execution-specs, 2026-10-26), Shanghai … Osaka — HANDOFF 9
+- [ ] Amsterdam (Glamsterdam) EIPs — in EEST v21 stable; list in HANDOFF 9 (not started)
+- [ ] RPC server routes for `engine_newPayloadV2/V3` (`src/rpc`, other owner); fork-correct header JSON
 
 ## P2 — Persistence
 - [x] Disk state store (LMDB, flat state + branch records), per-block changesets + `unwind`
 - [x] Reorgs on disk (tree ↔ `State.unwind`), real block numbers/hashes in commits (11-08; 9,250 forked EEST pairs pass on disk)
 - [x] Chain DB: headers, bodies, receipts, canonical index, tx-hash lookup, block tree persisted — agent 20
-      (`src/db/chaindb.zig`, same LMDB env + txn as the state; format v3)
+      (`src/db/chaindb.zig`, same LMDB env + txn as the state; format v4 since agent 28)
 - [x] Restart recovery: reopen at the last committed block, fork choice restored, crash test (SIGKILL loop) — agent 20
       (`Tree.open`, `zest-crashtest`; incl. `overlap_sync`)
-- [ ] Pruning: ✅ changesets ≤ finalized + side blocks that can no longer be canonical (agent 20);
-      receipts/history expiry (EIP-4444 style) still open (`chaindb.Options.receipts` has only `.keep`)
+- [x] Pruning: changesets ≤ finalized + side blocks that can no longer be canonical (agent 20; incremental
+      since agent 28: O(new blocks) per finalization); history expiry (EIP-4444 style, agent 28):
+      `chaindb.Options.history = .full | .since_block(N) | .keep_last(N)`, mainnet/Sepolia pre-merge presets
+      (geth's prune points), bounded batches at finalization + `Tree.expireHistory` catch-up, `HistoryExpired`
+      reads; receipts stored without blooms (format v4, eth/69 form). Open: the RPC/p2p mapping (HANDOFF 2b hooks)
 - [ ] `zest-engine --db` (`src/rpc/engine.zig` `Node` on the persisted tree: see HANDOFF item 2b)
 
 ## P3 — Sync
@@ -41,13 +52,19 @@ mainnet last, and mainnet only as a non-validating follower.
 ## P4 — Engine API
 - [x] HTTP + JWT, newPayloadV4, forkchoiceUpdatedV3, getBlobs (no pool), capabilities, client version
 - [x] Block building + tx pool + getPayloadV4/V5 (11-08; 22,889/22,889 built blocks VALID, 22,586 byte-identical to fixtures; blob txs rejected until sidecars)
-- [ ] `zest-engine --db` (persistent node), SYNCING with backfill from p2p, newPayloadV3 (Cancun)
+- [ ] `zest-engine --db` (persistent node), SYNCING with backfill from p2p (✅ newPayloadV2/V3 routes for Shanghai/Cancun, agent 22)
 - [ ] Blob pool (EIP-4844 sidecars, Osaka cell proofs) → real getBlobsV1/V2
 
 ## P5 — User JSON-RPC
-- [ ] eth_getBalance/Code/StorageAt/TransactionCount, eth_call, eth_estimateGas, eth_getLogs (+ bloom
-      index), receipts, eth_feeHistory, eth_gasPrice/maxPriorityFeePerGas, debug_traceTransaction (later)
-- [ ] Hive `rpc-compat` conformance
+- [x] eth_getBalance/Code/StorageAt/TransactionCount, eth_call, eth_estimateGas, eth_createAccessList, eth_getLogs,
+      receipts, blocks/txs by hash/number/index, eth_feeHistory, eth_gasPrice/maxPriorityFeePerGas/blobBaseFee,
+      net_/web3_ — agent 22 (11-08; separate no-JWT port, `zest-engine --http`; `zest-rpctest` over every EEST engine
+      chain: 21,686 / 21,686; HANDOFF 5d)
+- [ ] Still open: eth_getProof, debug_traceTransaction & friends, eth_simulateV1, filters/subscriptions (WebSocket),
+      txpool_*, a log bloom index beyond the per-block header bloom, concurrent (lock-free) reads, `--db` node wiring
+      of `chaindata.ChainDb`
+- [ ] Hive `rpc-compat` conformance — its test chain starts at Frontier (PoW blocks 1–35) and ends in Amsterdam: zest
+      cannot import it (Cancun–Osaka only); 27 / 30 chain-independent golden cases match (the 3 others expect Amsterdam gas; HANDOFF 5d)
 
 ## P6 — Operations
 - [ ] One `zest` binary with a real CLI/config (network, datadir, ports, JWT, peers)

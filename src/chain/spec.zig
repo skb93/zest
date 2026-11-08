@@ -1,11 +1,11 @@
 //! Chain specification: chain id and the fork schedule, i.e. which rules
 //! (`block.Config`) apply to a block with a given timestamp.
 //!
-//! Post-merge forks activate by timestamp. zest implements the Cancun, Prague
-//! and Osaka rules; a blob-parameter-only fork (EIP-7892: BPO1, BPO2, ...)
-//! runs the Osaka rules with its own blob schedule. Earlier forks are listed
-//! (so the schedule is complete for the EIP-2124 fork id) but have no rules:
-//! `configAt` returns null for timestamps they govern.
+//! Post-merge forks activate by timestamp. zest implements the Shanghai,
+//! Cancun, Prague and Osaka rules; a blob-parameter-only fork (EIP-7892: BPO1,
+//! BPO2, ...) runs the Osaka rules with its own blob schedule. Shanghai has no
+//! blob schedule (all zero). Earlier (block-number) forks are listed only for
+//! the EIP-2124 fork id: `configAt` returns null before the first timestamp fork.
 //!
 //! Built-in: `mainnet` (every number cross-checked by the fork-id unit test
 //! below against reth's `eth_config`, EIP-7910, on this host) and `hoodi`
@@ -28,7 +28,7 @@ pub const Activation = struct {
     time: u64,
     /// Execution rules; null for forks zest does not implement.
     rules: ?Fork,
-    /// EIP-4844/7892 blob parameters (zero for forks without blobs).
+    /// EIP-4844/7892 blob parameters (zero for forks without blobs: Shanghai).
     blobs: BlobSchedule = .{ .target = 0, .max = 0, .update_fraction = 0 },
 };
 
@@ -72,8 +72,13 @@ pub const ChainSpec = struct {
     pub fn check(s: *const ChainSpec) error{InvalidChainSpec}!void {
         if (s.forks.len == 0) return error.InvalidChainSpec;
         for (s.forks[1..], s.forks[0 .. s.forks.len - 1]) |b, a| if (b.time <= a.time) return error.InvalidChainSpec;
-        for (s.forks) |a| if (a.rules != null and (a.blobs.max == 0 or a.blobs.update_fraction == 0 or a.blobs.target > a.blobs.max))
-            return error.InvalidChainSpec;
+        for (s.forks) |a| {
+            const r = a.rules orelse continue;
+            if (!r.atLeast(.cancun)) {
+                // Shanghai: no blobs.
+                if (a.blobs.max != 0 or a.blobs.target != 0) return error.InvalidChainSpec;
+            } else if (a.blobs.max == 0 or a.blobs.update_fraction == 0 or a.blobs.target > a.blobs.max) return error.InvalidChainSpec;
+        }
     }
 
     pub const ForkId = struct { hash: [4]u8, next: u64 };
@@ -109,6 +114,7 @@ fn hashBytes(v: u32) [4]u8 {
 
 /// Rules for a fork name as EEST and eth_config spell it; BPO forks change only the blob schedule.
 pub fn rulesOf(name: []const u8) ?Fork {
+    if (std.ascii.eqlIgnoreCase(name, "Shanghai")) return .shanghai;
     if (std.ascii.eqlIgnoreCase(name, "Cancun")) return .cancun;
     if (std.ascii.eqlIgnoreCase(name, "Prague")) return .prague;
     if (std.ascii.eqlIgnoreCase(name, "Osaka")) return .osaka;
@@ -138,7 +144,7 @@ pub const mainnet_genesis_hash: Hash = P.hexBytes(32, "d4e56740f876aef8c010b86a4
 const mainnet_block_forks = [_]u64{ 1_150_000, 1_920_000, 2_463_000, 2_675_000, 4_370_000, 7_280_000, 7_280_000, 9_069_000, 9_200_000, 12_244_000, 12_965_000, 13_773_000, 15_050_000 };
 
 const mainnet_forks = [_]Activation{
-    .{ .name = "Shanghai", .time = 1_681_338_455, .rules = null },
+    .{ .name = "Shanghai", .time = 1_681_338_455, .rules = .shanghai },
     .{ .name = "Cancun", .time = 1_710_338_135, .rules = .cancun, .blobs = .{ .target = 3, .max = 6, .update_fraction = 3_338_477 } },
     .{ .name = "Prague", .time = 1_746_612_311, .rules = .prague, .blobs = .{ .target = 6, .max = 9, .update_fraction = 5_007_716 } },
     .{ .name = "Osaka", .time = 1_764_798_551, .rules = .osaka, .blobs = .{ .target = 6, .max = 9, .update_fraction = 5_007_716 } },
@@ -215,7 +221,8 @@ const genesis_block_forks = [_][]const u8{
 /// Spec from a geth-format genesis `config` object (chainId, `<fork>Time`,
 /// `blobSchedule`). Forks at the same timestamp collapse to the last one (it
 /// governs); a fork without its own blob schedule inherits the previous one
-/// (EIP-7892). Every implemented fork must end up with a blob schedule.
+/// (EIP-7892). Every implemented fork from Cancun on must end up with a blob
+/// schedule (Shanghai has none).
 /// `genesis_hash` is left null (the caller computes it). Memory from `ar`.
 pub fn fromGenesis(ar: Allocator, config: std.json.ObjectMap) !ChainSpec {
     const chain_id = try jsonU256(config.get("chainId") orelse return error.MissingChainId);
@@ -239,7 +246,7 @@ pub fn fromGenesis(ar: Allocator, config: std.json.ObjectMap) !ChainSpec {
                 .update_fraction = try hexU64(o.get("baseFeeUpdateFraction") orelse return error.InvalidBlobSchedule),
             };
         };
-        const a: Activation = .{ .name = f.name, .time = time, .rules = rulesOf(f.name), .blobs = blobs };
+        const a: Activation = .{ .name = f.name, .time = time, .rules = rulesOf(f.name), .blobs = if (f.blob_key == null) .{ .target = 0, .max = 0, .update_fraction = 0 } else blobs };
         if (forks.items.len > 0) {
             const last = &forks.items[forks.items.len - 1];
             if (time < last.time) return error.InvalidChainSpec;
@@ -297,6 +304,7 @@ pub fn fromFixture(ar: Allocator, network: []const u8, config: std.json.ObjectMa
     // Only implemented networks need (and are checked for) chain parameters.
     if (!spec.supportsAll()) return spec;
     for (forks) |*a| {
+        if (!a.rules.?.atLeast(.cancun)) continue; // Shanghai: no blob schedule
         const v = (if (sched) |s| s.get(a.name) else null) orelse return error.MissingBlobSchedule;
         a.blobs = .{
             .target = try hexU64(v.object.get("target") orelse return error.InvalidBlobSchedule),
@@ -329,7 +337,7 @@ const testing = std.testing;
 
 test "mainnet: valid schedule, boundaries exactly at activation and one second before" {
     try mainnet.check();
-    try testing.expect(!mainnet.supportsAll());
+    try testing.expect(mainnet.supportsAll());
     for (mainnet.forks, 0..) |a, i| {
         const at = mainnet.configAt(a.time);
         const before = mainnet.configAt(a.time - 1);
@@ -344,7 +352,10 @@ test "mainnet: valid schedule, boundaries exactly at activation and one second b
         if (before != null and at != null) try testing.expect(!std.meta.eql(before.?, at.?));
     }
     try testing.expect(mainnet.activationAt(1_681_338_454) == null); // pre-Shanghai: not covered
-    try testing.expect(mainnet.configAt(1_710_338_134) == null); // last Shanghai second
+    try testing.expect(mainnet.configAt(1_681_338_454) == null); // last Paris second: no rules
+    try testing.expectEqual(Fork.shanghai, mainnet.configAt(1_681_338_455).?.fork);
+    try testing.expectEqual(Fork.shanghai, mainnet.configAt(1_710_338_134).?.fork); // last Shanghai second
+    try testing.expectEqual(@as(u64, 0), mainnet.configAt(1_710_338_134).?.blobs.max);
     try testing.expectEqual(Fork.cancun, mainnet.configAt(1_710_338_135).?.fork);
     try testing.expectEqual(Fork.cancun, mainnet.configAt(1_746_612_310).?.fork); // last Cancun second
     try testing.expectEqual(@as(u64, 3_338_477), mainnet.configAt(1_746_612_310).?.blobs.update_fraction);
@@ -414,7 +425,14 @@ test "fromFixture: single fork, transition and unsupported networks" {
     try testing.expectEqual(@as(u64, 9), cp.configAt(15_000).?.blobs.max);
     try testing.expectEqual(Fork.prague, cp.finalRules().?);
     try testing.expect((try fromFixture(ar, "Cancun", cfg)).supportsAll());
-    try testing.expect(!(try fromFixture(ar, "ShanghaiToCancunAtTime15k", cfg)).supportsAll());
+    const sc = try fromFixture(ar, "ShanghaiToCancunAtTime15k", cfg);
+    try testing.expect(sc.supportsAll());
+    try testing.expectEqual(Fork.shanghai, sc.configAt(14_999).?.fork);
+    try testing.expectEqual(@as(u64, 0), sc.configAt(14_999).?.blobs.max);
+    try testing.expectEqual(Fork.cancun, sc.configAt(15_000).?.fork);
+    try testing.expectEqual(@as(u64, 6), sc.configAt(15_000).?.blobs.max);
+    try testing.expect((try fromFixture(ar, "Shanghai", cfg)).supportsAll());
+    try testing.expect(!(try fromFixture(ar, "ParisToShanghaiAtTime15k", cfg)).supportsAll());
     try testing.expectError(error.MissingBlobSchedule, fromFixture(ar, "BPO2", cfg));
 }
 

@@ -20,8 +20,11 @@ pub const last: u8 = 0x11;
 /// Last precompile before Prague (EIP-4844 point evaluation, Cancun); 0x0b–0x11 are EIP-2537 (Prague).
 pub const last_cancun: u8 = 0x0a;
 
+/// Last precompile before Cancun (0x09 BLAKE2F).
+pub const last_shanghai: u8 = 0x09;
+
 fn lastOf(fork: Fork) u16 {
-    return if (fork.atLeast(.prague)) last else last_cancun;
+    return if (fork.atLeast(.prague)) last else if (fork.atLeast(.cancun)) last_cancun else last_shanghai;
 }
 
 /// EIP-7951 P256VERIFY (Osaka).

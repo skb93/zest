@@ -44,6 +44,9 @@ pub const rpc = struct {
     pub const jsonrpc = @import("rpc/jsonrpc.zig");
     pub const engine = @import("rpc/engine.zig");
     pub const server = @import("rpc/server.zig");
+    pub const eth = @import("rpc/eth.zig");
+    pub const call = @import("rpc/call.zig");
+    pub const chaindata = @import("rpc/chaindata.zig");
 };
 pub const evm = struct {
     pub const state = @import("evm/state.zig");

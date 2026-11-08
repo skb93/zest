@@ -26,19 +26,29 @@ pub fn parseFork(name: []const u8) !Fork {
     if (std.mem.eql(u8, name, "Osaka")) return .osaka;
     if (std.mem.eql(u8, name, "Prague")) return .prague;
     if (std.mem.eql(u8, name, "Cancun")) return .cancun;
+    if (std.mem.eql(u8, name, "Shanghai")) return .shanghai;
     return error.UnsupportedFork;
 }
 
-/// Every `.json` file under each path (or the path itself), sorted.
+/// Every `.json` file under each path (or the path itself), sorted. Files under a
+/// dot-directory are skipped: release tarballs carry `.meta/index.json`, which is
+/// not a fixture.
 pub fn collect(io: std.Io, arena: Allocator, path: []const u8, out: *std.ArrayList([]const u8)) !void {
     if (std.mem.endsWith(u8, path, ".json")) return out.append(arena, path);
     var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
     var walker = try dir.walk(arena);
     while (try walker.next(io)) |e| {
-        if (e.kind == .file and std.mem.endsWith(u8, e.path, ".json"))
+        if (e.kind == .file and std.mem.endsWith(u8, e.path, ".json") and !hidden(e.path))
             try out.append(arena, try std.fs.path.join(arena, &.{ path, e.path }));
     }
+}
+
+/// Some component of `rel` (a path below the walked directory) starts with '.'.
+pub fn hidden(rel: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    while (it.next()) |c| if (c[0] == '.') return true;
+    return false;
 }
 
 pub fn sortPaths(files: [][]const u8) void {
@@ -143,6 +153,7 @@ pub fn genesisHeader(ar: Allocator, g: json.ObjectMap) !blk.Header {
             return (o.get(name) orelse return error.MissingGenesisField).string;
         }
     }.f;
+    const shanghai = g.get("parentBeaconBlockRoot") == null and g.get("blobGasUsed") == null and g.get("excessBlobGas") == null;
     var h: blk.Header = .{
         .parent_hash = try hexHash(try s(g, "parentHash")),
         .ommers_hash = try hexHash(try s(g, "uncleHash")),
@@ -161,13 +172,15 @@ pub fn genesisHeader(ar: Allocator, g: json.ObjectMap) !blk.Header {
         .nonce = try hexFixed(8, try s(g, "nonce")),
         .base_fee = try hexU256(try s(g, "baseFeePerGas")),
         .withdrawals_root = try hexHash(try s(g, "withdrawalsRoot")),
-        .blob_gas_used = try hexU64(try s(g, "blobGasUsed")),
-        .excess_blob_gas = try hexU64(try s(g, "excessBlobGas")),
-        .parent_beacon_block_root = try hexHash(try s(g, "parentBeaconBlockRoot")),
+        // Shanghai genesis headers have no blob fields / beacon root (17 fields).
+        .blob_gas_used = if (shanghai) 0 else try hexU64(try s(g, "blobGasUsed")),
+        .excess_blob_gas = if (shanghai) 0 else try hexU64(try s(g, "excessBlobGas")),
+        .parent_beacon_block_root = if (shanghai) @splat(0) else try hexHash(try s(g, "parentBeaconBlockRoot")),
         // Cancun genesis headers have no requestsHash (20 fields).
         .requests_hash = if (g.get("requestsHash")) |v| try hexHash(v.string) else @splat(0),
         .hash = undefined,
         .no_requests_hash = g.get("requestsHash") == null,
+        .no_blob_fields = shanghai,
     };
     h.hash = P.keccak(try blk.encodeHeader(ar, &h));
     if (!std.mem.eql(u8, &h.hash, &(try hexHash(try s(g, "hash"))))) return error.GenesisHashMismatch;
@@ -214,8 +227,12 @@ pub fn caseSpec(ar: Allocator, t: json.ObjectMap, fork: []const u8, fork_id: For
 /// the head's branch, tx index = its transactions), and through the read
 /// APIs the JSON-RPC will use: every canonical block by number and by hash
 /// (decoded again, = the tree's header and body), its receipts (their trie
-/// root = the header's receipts root), every transaction's receipt by tx
-/// hash. Returns a failure reason or null.
+/// root = the header's receipts root, blooms recomputed from the compact
+/// store; the eth/69 form = the consensus receipts minus blooms), every
+/// transaction's receipt by tx hash. History expiry: the canonical blocks
+/// below the tail answer `error.HistoryExpired` (body / receipts), keep
+/// their headers + canonical hashes, and `historyRange` starts at the tail.
+/// Returns a failure reason or null.
 pub fn checkChainStore(ar: Allocator, db: *zest.db.statedb.Db, tree: *const zest.chain.tree.Tree, chain_id: u256) !?[]const u8 {
     const cdb = zest.db.chaindb;
     _ = cdb.verify(db, ar, tree.chain_opts) catch |e| return try std.fmt.allocPrint(ar, "chain store: {t}", .{e});
@@ -237,6 +254,7 @@ pub fn checkChainStore(ar: Allocator, db: *zest.db.statedb.Db, tree: *const zest
         const rs = (try r.receipts(ar, &cur)) orelse return "chain store: receipts missing";
         if (rs.len != b.txs.len) return "chain store: receipt count";
         if (!std.mem.eql(u8, &(try zest.trie.orderedRoot(ar, rs)), &hdr.receipts_root)) return try std.fmt.allocPrint(ar, "chain store: block {d}: stored receipts do not hash to the receipts root", .{n});
+        if (!std.mem.eql(u8, (try r.receipts69(ar, &cur)).?, try cdb.encodeReceipts69(ar, rs))) return try std.fmt.allocPrint(ar, "chain store: block {d}: eth/69 receipts differ", .{n});
         for (b.txs, sb.block.txs, 0..) |*tx, *stx, i| {
             if (!std.mem.eql(u8, &tx.hash, &stx.hash) or !std.mem.eql(u8, &tx.tx.sender, &stx.tx.sender)) return "chain store: tx differs";
             const tr = (try r.receiptByTxHash(ar, &tx.hash)) orelse return "chain store: receipt by tx hash missing";
@@ -246,6 +264,22 @@ pub fn checkChainStore(ar: Allocator, db: *zest.db.statedb.Db, tree: *const zest
                 return try std.fmt.allocPrint(ar, "chain store: receipt by tx hash (block {d} tx {d})", .{ n, i });
         }
         cur = node.header.parent_hash;
+    }
+    // Expired history (below the tail; the tree's root is at or above it).
+    const base = (try r.base()).?;
+    const tail = try r.historyTail();
+    const range = try r.historyRange();
+    if (range.earliest != (if (tail > base.number + 1) tail else base.number)) return "chain store: history range";
+    var n = base.number + 1;
+    while (n < tail) : (n += 1) {
+        const h = (try r.canonicalHash(n)) orelse return try std.fmt.allocPrint(ar, "chain store: expired block {d}: no canonical hash", .{n});
+        const hdr = (try r.header(ar, &h)) orelse return try std.fmt.allocPrint(ar, "chain store: expired block {d}: no header", .{n});
+        if (hdr.number != n) return "chain store: expired header differs";
+        if (r.receipts(ar, &h)) |_| return try std.fmt.allocPrint(ar, "chain store: expired block {d}: receipts still readable", .{n}) else |e| if (e != error.HistoryExpired) return e;
+        const empty = std.mem.eql(u8, &hdr.transactions_root, &zest.trie.empty_root) and std.mem.eql(u8, &hdr.withdrawals_root, &zest.trie.empty_root);
+        if (r.blockByNumber(ar, n, chain_id)) |sb| {
+            if (!empty or sb == null) return try std.fmt.allocPrint(ar, "chain store: expired block {d}: body still readable", .{n});
+        } else |e| if (e != error.HistoryExpired or empty) return e;
     }
     return null;
 }

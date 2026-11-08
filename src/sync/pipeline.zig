@@ -466,11 +466,13 @@ fn baseBody(hraw: []const u8) !?[]const u8 {
 pub const ChainView = struct {
     gpa: Allocator,
     r: chaindb.Reader,
+    /// Re-encoded receipt entries (format-v4 values are stored compact), freed at `end`.
+    arena: std.heap.ArenaAllocator,
 
     pub fn begin(gpa: Allocator, db: *statedb.Db) !serve.View {
         const v = try gpa.create(ChainView);
         errdefer gpa.destroy(v);
-        v.* = .{ .gpa = gpa, .r = try chaindb.Reader.begin(db) };
+        v.* = .{ .gpa = gpa, .r = try chaindb.Reader.begin(db), .arena = .init(gpa) };
         return .{ .ptr = v, .vt = &.{ .canonicalHash = vCanon, .header = vHeader, .body = vBody, .receipts = vRcpt, .end = vEnd } };
     }
 
@@ -491,7 +493,12 @@ pub const ChainView = struct {
     }
     fn vRcpt(p: *anyopaque, h: *const Hash) anyerror!?[]const u8 {
         const v = of(p);
-        if (try v.r.t.get(v.r.d.rcpt, h)) |x| return x;
+        // serve.View wants the eth/68 Receipts entry (consensus encodings); a format-v4
+        // value is stored compact (no blooms), so rebuild it (blooms recomputed).
+        if (try v.r.t.get(v.r.d.rcpt, h)) |x| {
+            const ar = v.arena.allocator();
+            return try chaindb.encodeReceipts(ar, try chaindb.decodeStoredReceipts(ar, x));
+        }
         const hraw = try v.r.headerRaw(h) orelse return null;
         // The base: no receipts stored; its header must commit to none.
         const full = try blk.decodeHeader(try rlp.decode(hraw));
@@ -500,6 +507,7 @@ pub const ChainView = struct {
     fn vEnd(p: *anyopaque) void {
         const v = of(p);
         v.r.end();
+        v.arena.deinit();
         v.gpa.destroy(v);
     }
 };

@@ -36,6 +36,17 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(statetest);
 
+    const txtest = b.addExecutable(.{
+        .name = "zest-txtest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/txtest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(txtest);
+
     const bench = b.addExecutable(.{
         .name = "zest-bench",
         .root_module = b.createModule(.{
@@ -193,6 +204,17 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(sync_rpc);
+
+    const rpctest = b.addExecutable(.{
+        .name = "zest-rpctest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/rpctest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(rpctest);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

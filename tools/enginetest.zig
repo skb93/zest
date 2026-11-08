@@ -1,7 +1,7 @@
 //! zest-enginetest: run EEST BlockchainTestEngine fixtures
 //! (`blockchain_tests_engine`): the chain is fed as `engine_newPayloadVN` calls.
 //!
-//!   zest-enginetest [--fork Cancun|Prague|Osaka] [--verbose] [--verify-root] [--negative]
+//!   zest-enginetest [--fork Shanghai|Cancun|Prague|Osaka] [--verbose] [--verify-root] [--negative]
 //!                   [--db <scratch-dir> [--cold] [--record-min N]] <dir-or-file>...
 //!
 //! For each test: load the pre-state, rebuild the genesis header from its JSON
@@ -35,8 +35,8 @@
 //! sets the branch-record threshold.
 //!
 //! Networks and transitions follow zest-blocktest (`fixture.zig`): forks zest
-//! does not implement (Paris … Shanghai, and transitions out of them) are counted
-//! as unsupported, as are payload versions other than V3 and V4.
+//! does not implement (Paris and earlier, and transitions out of them) are counted
+//! as unsupported, as are payload versions other than V2, V3 and V4 (V1 is pre-Shanghai).
 
 const std = @import("std");
 const zest = @import("zest");
@@ -165,11 +165,11 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     return stats;
 }
 
-/// Cancun payloads use engine_newPayloadV3; Prague and Osaka (and BPO) engine_newPayloadV4.
+/// Shanghai payloads use engine_newPayloadV2, Cancun V3, Prague and Osaka (and BPO) V4.
 fn unsupportedVersion(t: json.ObjectMap) ?[]const u8 {
     for (t.get("engineNewPayloads").?.array.items) |p| {
         const v = p.object.get("newPayloadVersion").?.string;
-        if (!std.mem.eql(u8, v, "3") and !std.mem.eql(u8, v, "4")) return v;
+        if (!std.mem.eql(u8, v, "2") and !std.mem.eql(u8, v, "3") and !std.mem.eql(u8, v, "4")) return v;
     }
     return null;
 }
@@ -185,7 +185,6 @@ fn describe(ar: Allocator, r: pl.Result) ![]const u8 {
 fn negatives(ctx: *Ctx, ar: Allocator, cfg: *const blk.Config, st: *State, head: *const blk.Header, np: *const pl.NewPayload, hashes: []const P.Hash, hashes_base: u64) !?[]const u8 {
     const gpa = std.heap.smp_allocator;
     const pre = try st.commitRoot();
-    const vh = np.versioned_hashes.?;
     var copies: [4]pl.NewPayload = undefined;
     var names: [4][]const u8 = undefined;
     var n: usize = 0;
@@ -193,19 +192,23 @@ fn negatives(ctx: *Ctx, ar: Allocator, cfg: *const blk.Config, st: *State, head:
     copies[n].payload.block_hash[31] ^= 1;
     names[n] = "blockHash bit flipped";
     n += 1;
-    if (vh.len > 0) {
+    // V2 (Shanghai) has no versioned-hash list.
+    const vh = np.versioned_hashes orelse &.{};
+    if (np.versioned_hashes != null and vh.len > 0) {
         copies[n] = np.*;
         copies[n].versioned_hashes = vh[0 .. vh.len - 1];
         names[n] = "last versioned hash dropped";
         n += 1;
     }
-    const extra = try ar.alloc(P.Hash, vh.len + 1);
-    @memcpy(extra[0..vh.len], vh);
-    extra[vh.len] = if (vh.len > 0) vh[0] else P.hexBytes(32, "0100000000000000000000000000000000000000000000000000000000000000");
-    copies[n] = np.*;
-    copies[n].versioned_hashes = extra;
-    names[n] = "spurious versioned hash appended";
-    n += 1;
+    if (np.versioned_hashes != null) {
+        const extra = try ar.alloc(P.Hash, vh.len + 1);
+        @memcpy(extra[0..vh.len], vh);
+        extra[vh.len] = if (vh.len > 0) vh[0] else P.hexBytes(32, "0100000000000000000000000000000000000000000000000000000000000000");
+        copies[n] = np.*;
+        copies[n].versioned_hashes = extra;
+        names[n] = "spurious versioned hash appended";
+        n += 1;
+    }
     if (vh.len >= 2 and !std.mem.eql(u8, &vh[0], &vh[1])) {
         const sw = try ar.dupe(P.Hash, vh);
         std.mem.swap(P.Hash, &sw[0], &sw[1]);
