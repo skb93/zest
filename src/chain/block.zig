@@ -358,6 +358,7 @@ fn depositData(out: *std.ArrayList(u8), ar: Allocator, data: []const u8) !void {
 /// result is `error.StateStore` whatever the block did with the placeholder
 /// value: a verdict drawn from unproven state is no verdict.
 pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, block: *const Block, hashes: []const Hash, hashes_base: u64, raw_len: usize) ExecError!void {
+    st.last_receipts = &.{};
     executeUnchecked(gpa, ar, cfg, st, block, hashes, hashes_base, raw_len) catch |e| {
         if (st.read_error != null) return error.StateStore;
         return e;
@@ -439,6 +440,7 @@ fn executeUnchecked(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *Stat
     if (!std.mem.eql(u8, &requests_hash, &h.requests_hash)) return error.InvalidRequestsHash;
     if (!std.mem.eql(u8, &block_bloom, &h.logs_bloom)) return error.InvalidLogsBloom;
     if (!std.mem.eql(u8, &(try trie.orderedRoot(ar, receipts)), &h.receipts_root)) return error.InvalidReceiptsRoot;
+    st.last_receipts = receipts; // for the chain store (`chain.tree.Tree.commitBlock`)
     const root = (if (st.tracking) st.commitRoot() else st.stateRoot(gpa)) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {

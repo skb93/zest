@@ -206,3 +206,44 @@ pub fn caseSpec(ar: Allocator, t: json.ObjectMap, fork: []const u8, fork_id: For
     return .{ .run = spec };
 }
 
+/// Disk mode, end of a case: the chain store agrees with the tree. The
+/// store's invariants (`chaindb.verify`: state head stored, canonical index =
+/// the head's branch, tx index = its transactions), and through the read
+/// APIs the JSON-RPC will use: every canonical block by number and by hash
+/// (decoded again, = the tree's header and body), its receipts (their trie
+/// root = the header's receipts root), every transaction's receipt by tx
+/// hash. Returns a failure reason or null.
+pub fn checkChainStore(ar: Allocator, db: *zest.db.statedb.Db, tree: *const zest.chain.tree.Tree, chain_id: u256) !?[]const u8 {
+    const cdb = zest.db.chaindb;
+    _ = cdb.verify(db, ar, tree.chain_opts) catch |e| return try std.fmt.allocPrint(ar, "chain store: {t}", .{e});
+    const r = try cdb.Reader.of(db);
+    const fc = (try r.forkChoice()).?;
+    if (!std.mem.eql(u8, &fc.head, &tree.head)) return "chain store: fork-choice head != tree head";
+    var cur = tree.head;
+    while (true) {
+        const node = tree.get(cur) orelse break;
+        const n = node.header.number;
+        const h = (try r.canonicalHash(n)) orelse return try std.fmt.allocPrint(ar, "chain store: no canonical hash at {d}", .{n});
+        if (!std.mem.eql(u8, &h, &cur)) return try std.fmt.allocPrint(ar, "chain store: canonical hash at {d} != the head's branch", .{n});
+        const hdr = (try r.header(ar, &cur)).?;
+        if (hdr.number != n or !std.mem.eql(u8, &hdr.state_root, &node.header.state_root)) return "chain store: header differs";
+        const b = node.block orelse break; // the base: header only
+        const sb = (try r.blockByNumber(ar, n, chain_id)) orelse return "chain store: block by number missing";
+        if (!std.mem.eql(u8, &sb.block.header.hash, &cur) or sb.raw_len != node.raw_len) return "chain store: block by number differs";
+        if (sb.block.txs.len != b.txs.len or sb.block.withdrawals.len != b.withdrawals.len) return "chain store: body differs";
+        const rs = (try r.receipts(ar, &cur)) orelse return "chain store: receipts missing";
+        if (rs.len != b.txs.len) return "chain store: receipt count";
+        if (!std.mem.eql(u8, &(try zest.trie.orderedRoot(ar, rs)), &hdr.receipts_root)) return try std.fmt.allocPrint(ar, "chain store: block {d}: stored receipts do not hash to the receipts root", .{n});
+        for (b.txs, sb.block.txs, 0..) |*tx, *stx, i| {
+            if (!std.mem.eql(u8, &tx.hash, &stx.hash) or !std.mem.eql(u8, &tx.tx.sender, &stx.tx.sender)) return "chain store: tx differs";
+            const tr = (try r.receiptByTxHash(ar, &tx.hash)) orelse return "chain store: receipt by tx hash missing";
+            // The same tx may occur in several canonical blocks only if it is
+            // invalid in all but one, so the index points at this block.
+            if (!std.mem.eql(u8, &tr.block_hash, &cur) or tr.index != i or tr.number != n or !std.mem.eql(u8, tr.receipt, rs[i]))
+                return try std.fmt.allocPrint(ar, "chain store: receipt by tx hash (block {d} tx {d})", .{ n, i });
+        }
+        cur = node.header.parent_hash;
+    }
+    return null;
+}
+

@@ -10,6 +10,10 @@
 //! the fastest run (for profiling execution alone). `--check-preload` also
 //! loads every listed key eagerly (the pre-lazy loader) and requires the lazy
 //! reads to agree with it on every key (see `checkPreload`).
+//! `--chain-db <empty dir>` also stores every executed block (header, body,
+//! receipts: `chaindb.putBlock`, one committed transaction per block, fsync
+//! on) in a fresh store there and reports the write time and the bytes per
+//! block of each chain table (the per-block overhead of the chain store).
 //!
 //! For each block: index the witness nodes and bytecode by hash, start a state
 //! whose tries are partial tries at the parent's state root, then run the
@@ -49,6 +53,11 @@ pub fn main(init: std.process.Init) !void {
             repeat = try std.fmt.parseInt(usize, args[ai], 10);
         } else if (std.mem.eql(u8, a, "--check-preload")) {
             check_preload = true;
+        } else if (std.mem.eql(u8, a, "--chain-db")) {
+            ai += 1;
+            const db = try arena.create(zest.db.statedb.Db);
+            db.* = try .open(std.heap.smp_allocator, try arena.dupeSentinel(u8, args[ai], 0), .{ .threads = 1 });
+            chain_db = db;
         } else if (std.mem.endsWith(u8, a, ".json")) {
             try files.append(arena, a);
             if (config_path == null) config_path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(a) orelse ".", "config.json" });
@@ -112,6 +121,18 @@ pub fn main(init: std.process.Init) !void {
     try out.print("TOTAL: ok {d}  fail {d}", .{ ok, fail });
     if (ok > 0) try out.print("  —  {d:.1} Mgas in {d:.1} ms exec+root ({d:.0} Mgas/s)", .{ @as(f64, @floatFromInt(gas_total)) / 1e6, ms(exec_ns_total), @as(f64, @floatFromInt(gas_total)) / 1e6 / (ms(exec_ns_total) / 1e3) });
     try out.print("\n", .{});
+    if (chain_db) |db| {
+        const s = try db.sizes();
+        const names = [_][]const u8{ "hdr", "body", "rcpt", "blocks", "canon", "txidx" };
+        try out.print("CHAIN-DB: {d} blocks, {d} txs, write+commit (fsync) {d:.2} ms/block (puts {d:.2} ms/block); B-tree bytes/block:", .{ chain_blocks, chain_txs, ms(chain_commit_ns) / @as(f64, @floatFromInt(@max(1, chain_blocks))), ms(chain_put_ns) / @as(f64, @floatFromInt(@max(1, chain_blocks))) });
+        var total: usize = 0;
+        for (names, s.chain_bytes) |nm, b| {
+            total += b;
+            try out.print(" {s} {d}", .{ nm, b / @max(1, chain_blocks) });
+        }
+        try out.print("  total {d} B/block; encoded (no page overhead): header {d}, body {d}, receipts {d} B/block\n", .{ total / @max(1, chain_blocks), chain_enc[0] / @max(1, chain_blocks), chain_enc[1] / @max(1, chain_blocks), chain_enc[2] / @max(1, chain_blocks) });
+        db.close();
+    }
     if (verbose) try out.print("PHASES: read+parse {d:.1} ms  decode+senders {d:.1} ms  index {d:.1} ms  exec+root (incl. proof reads) {d:.1} ms  check-preload {d:.1} ms\n", .{ ms(phase[0]), ms(phase[1]), ms(phase[2]), ms(exec_ns_total), ms(phase[3]) });
     try out.flush();
     if (fail > 0) std.process.exit(1);
@@ -482,6 +503,29 @@ const SlotWalk = struct {
 /// code, proven-absent accounts and zero slots without error, and a hard read
 /// error exactly where the preload found the key unprovable.
 var check_preload = false;
+var chain_db: ?*zest.db.statedb.Db = null;
+var chain_blocks: usize = 0;
+var chain_txs: usize = 0;
+var chain_put_ns: u64 = 0;
+var chain_commit_ns: u64 = 0;
+var chain_enc: [3]usize = @splat(0); // header, body, receipts encodings
+
+/// `--chain-db`: store the executed block (its own committed transaction).
+fn storeBlock(io: std.Io, ar: Allocator, db: *zest.db.statedb.Db, block: *const blk.Block, raw_len: usize, receipts: []const []const u8) !void {
+    const cdb = zest.db.chaindb;
+    const t0 = std.Io.Clock.awake.now(io);
+    try cdb.putBlock(db, ar, block, raw_len, receipts);
+    const t1 = std.Io.Clock.awake.now(io);
+    try db.commitWrites();
+    const t2 = std.Io.Clock.awake.now(io);
+    chain_put_ns += @intCast(t0.durationTo(t1).toNanoseconds());
+    chain_commit_ns += @intCast(t0.durationTo(t2).toNanoseconds());
+    chain_blocks += 1;
+    chain_txs += block.txs.len;
+    chain_enc[0] += (try blk.encodeHeader(ar, &block.header)).len;
+    chain_enc[1] += (try cdb.encodeBody(ar, block)).len;
+    chain_enc[2] += (try cdb.encodeReceipts(ar, receipts)).len;
+}
 
 const CheckStats = struct { accounts: usize = 0, absent: usize = 0, unprovable: usize = 0, codeless: usize = 0, slots: usize = 0, pairs: usize = 0, unprovable_pairs: usize = 0 };
 
@@ -696,6 +740,7 @@ fn runBlock(io: std.Io, ar: Allocator, spec: *const zest.chain.spec.ChainSpec, p
         return r;
     };
     r.exec_ns = @min(best, @as(u64, @intCast(t_exec.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())));
+    if (chain_db) |db| try storeBlock(io, ar, db, &block, raw.len, st.last_receipts);
     r.accounts = st.witness_reads.accounts;
     r.slots = st.witness_reads.slots;
     return r;
