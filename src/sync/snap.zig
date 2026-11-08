@@ -79,6 +79,16 @@ pub const Options = struct {
     max_heal_rounds: u32 = 12,
     max_ms: i64 = 3600_000,
     verbose: bool = false,
+    /// Stop request (e.g. SIGTERM): checked wherever the deadline is; the phase returns
+    /// error.Interrupted (progress is committed by the caller, as on a timeout).
+    cancel: ?*const std.atomic.Value(u32) = null,
+    /// Reject a pivot header older than this (wall clock − header timestamp, seconds; 0 = no
+    /// check). Peers that are stuck days behind the chain (mainnet has many: their slots stay
+    /// free because nobody wants them) can agree on an old header; the chain head is ~now.
+    max_pivot_age_s: u64 = 0,
+    /// Disconnect (and do not redial) eth/69 snap peers whose announced head is this many
+    /// blocks below the robust best head (0 = never): they cannot serve a recent state.
+    max_behind: u64 = 0,
     /// Tests: the pivot to use (called whenever a new pivot is needed).
     pivot_fn: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, n: u32) ?Pivot } = null,
 };
@@ -100,6 +110,11 @@ pub const Stats = struct {
     gone: u64 = 0,
     bad: u64 = 0,
     stale_storage: u64 = 0,
+    /// Pivot headers rejected as too old; peers dismissed as stuck behind the head.
+    old_pivots: u32 = 0,
+    /// Most requests seen outstanding at one peer (≤ `peers.Config.pipeline`).
+    max_pipelined: u32 = 0,
+    stuck_peers: u32 = 0,
     large_tries: u64 = 0,
     chunks: u64 = 0,
     pivots: u32 = 0,
@@ -148,6 +163,26 @@ const HealReq = struct { storage: ?Hash, path: []const u8, hash: Hash };
 const HealItem = struct { storage: ?Hash, path: []const u8, ref: rangeproof_Child };
 const rangeproof_Child = union(enum) { hash: Hash, embedded: []const u8 };
 
+/// A store belongs to one chain: meta `net/genesis` = its genesis hash, written on first use
+/// (fresh store); a store bound to another chain → error.WrongChain. A store from before the
+/// key (snap progress or a head, no `net/genesis`) is taken to be `legacy`'s (every store made
+/// before mainnet support was a Hoodi one).
+pub fn bindChain(db: *statedb.Db, genesis: Hash, legacy: Hash) !void {
+    const t = try db.tx();
+    if (try t.get(db.meta, "net/genesis")) |v| {
+        if (!std.mem.eql(u8, v, &genesis)) return error.WrongChain;
+        return;
+    }
+    const old = (try t.get(db.meta, "snap/pivot")) != null or (try db.getHead()) != null;
+    if (old) {
+        if (!std.mem.eql(u8, &genesis, &legacy)) return error.WrongChain;
+        return;
+    }
+    const w = try db.writeTxn();
+    try w.put(db.meta, "net/genesis", &genesis, 0);
+    try db.commitWrites();
+}
+
 pub const Syncer = struct {
     gpa: Allocator,
     io: Io,
@@ -169,6 +204,8 @@ pub const Syncer = struct {
     st: Stats = .{},
     t0: i64 = 0,
     last_log: i64 = 0,
+    last_net: i64 = 0,
+    last_stuck_check: i64 = 0,
     // healing state
     heal_queue: std.ArrayList(HealItem) = .empty,
     heal_ar: std.heap.ArenaAllocator,
@@ -209,6 +246,15 @@ pub const Syncer = struct {
             .trie => |x| s.gpa.free(x),
             else => {},
         }
+    }
+
+    pub fn cancelled(s: *const Syncer) bool {
+        const c = s.opts.cancel orelse return false;
+        return c.load(.acquire) > 0;
+    }
+
+    fn over(s: *const Syncer, deadline: i64) bool {
+        return s.nowMs() > deadline or s.cancelled();
     }
 
     pub fn nowMs(s: *const Syncer) i64 {
@@ -320,16 +366,54 @@ pub const Syncer = struct {
 
     // --- pivot ---------------------------------------------------------------------------
 
+    /// The best head at least two snap peers announce (eth/69 Status / BlockRangeUpdate): the
+    /// second highest, so one peer announcing a far (bogus) head cannot steer the pivot; 0 with
+    /// fewer than two announcing peers.
     fn bestHead(s: *Syncer) u64 {
-        var buf: [64]peers.PeerInfo = undefined;
-        var best: u64 = 0;
+        var heads: [64]u64 = undefined;
+        var n: usize = 0;
         for (0..s.mgr.slots.len) |i| {
             const sl = s.mgr.slotCopy(i);
-            if (!sl.used or !sl.snap or sl.latest == std.math.maxInt(u64)) continue;
-            best = @max(best, sl.latest);
+            if (!sl.used or !sl.snap or n == heads.len) continue;
+            heads[n] = sl.latest;
+            n += 1;
         }
-        _ = &buf;
-        return best;
+        return robustHead(heads[0..n]);
+    }
+
+    /// Can this peer serve the pivot's state? eth/69 peers announcing a head well below it
+    /// cannot (eth/68 peers announce no number: tried).
+    fn canServe(s: *const Syncer, pi: peers.PeerInfo) bool {
+        const p = s.pivot orelse return true;
+        // A pivot from `pivot_fn` (tests) is not a chain height peers announce.
+        if (s.opts.pivot_fn != null) return true;
+        if (pi.latest == std.math.maxInt(u64) or pi.latest == 0) return true;
+        return pi.latest + 128 >= p.number;
+    }
+
+    /// Drop snap peers stuck more than `max_behind` blocks below the best head.
+    fn dismissStuck(s: *Syncer) void {
+        if (s.opts.max_behind == 0) return;
+        const best = s.bestHead();
+        if (best <= s.opts.max_behind) return;
+        s.dismissAtOrBelow(best - s.opts.max_behind - 1, "more than max_behind below the best head");
+    }
+
+    /// Disconnect (no redial) snap peers announcing a head ≤ `limit`.
+    fn dismissAtOrBelow(s: *Syncer, limit: u64, why: []const u8) void {
+        for (0..s.mgr.slots.len) |i| {
+            const sl = s.mgr.slotCopy(i);
+            if (!sl.used or sl.quit != null or sl.latest == std.math.maxInt(u64) or sl.latest == 0) continue;
+            if (sl.latest <= limit) {
+                s.log("dismissing {s}: announced head {d} ({s})", .{ sl.client()[0..@min(sl.client().len, 40)], sl.latest, why });
+                s.mgr.dismiss(@intCast(i), sl.gen);
+                s.st.stuck_peers += 1;
+            }
+        }
+    }
+
+    fn realSecs(s: *const Syncer) u64 {
+        return @intCast(@divFloor(Io.Clock.real.now(s.io).nanoseconds, std.time.ns_per_s));
     }
 
     /// Choose a (new) pivot: from `pivot_fn`, or the best announced head − offset with its
@@ -337,14 +421,20 @@ pub const Syncer = struct {
     fn choosePivot(s: *Syncer, deadline: i64) !Pivot {
         s.st.pivots += 1;
         if (s.opts.pivot_fn) |pf| {
-            while (s.nowMs() < deadline) {
+            while (!s.over(deadline)) {
                 if (pf.f(pf.ctx, s.st.pivots)) |p| return p;
                 try s.pump(50);
             }
             return error.NoPivot;
         }
-        while (s.nowMs() < deadline) {
+        var waited_log = s.nowMs();
+        while (!s.over(deadline)) {
             const best = s.bestHead();
+            if (s.nowMs() - waited_log >= 30_000) {
+                waited_log = s.nowMs();
+                s.log("pivot: still choosing (best announced eth/69 head {d}, {d} snap peers, pivots tried {d})", .{ best, s.snapPeers(), s.st.pivots });
+                s.netLine();
+            }
             if (best <= s.opts.pivot_offset) {
                 try s.pump(500);
                 continue;
@@ -361,7 +451,9 @@ pub const Syncer = struct {
             while (n < 2 and s.nowMs() < t_end) {
                 var buf: [16]peers.PeerInfo = undefined;
                 for (s.mgr.idlePeers(&buf)) |pi| {
-                    if (asked.contains(pi.key) or s.busyPeer(pi.slot)) continue;
+                    // Not `busyPeer`: requests of the old pivot still in `inflight` may already be answered
+                    // (their completions wait in `backlog`); the manager refuses a full peer itself.
+                    if (asked.contains(pi.key)) continue;
                     // Any peer may be asked (its announced head can be stale: eth/69 peers send
                     // BlockRangeUpdate only every few dozen blocks); one without the header answers empty.
                     const tag = s.next_tag;
@@ -403,6 +495,16 @@ pub const Syncer = struct {
                 const a = got[0].?;
                 const b = got[1].?;
                 if (std.mem.eql(u8, &a.hash, &b.hash)) {
+                    const now = s.realSecs();
+                    if (!pivotFresh(a.timestamp, now, s.opts.max_pivot_age_s)) {
+                        s.log("pivot {d}: header is {d} s old (> {d}): the announcing peers are behind the chain; waiting for current peers", .{ num, now -| a.timestamp, s.opts.max_pivot_age_s });
+                        s.st.old_pivots += 1;
+                        // The header's own timestamp shows these heads are old: every peer
+                        // announcing about that height is stuck behind the chain.
+                        s.dismissAtOrBelow(num + s.opts.pivot_offset + 256, "its head is a stale header");
+                        try s.pump(2000);
+                        continue;
+                    }
                     const root = try stateRootOf(a.raw);
                     return .{ .number = a.number, .hash = a.hash, .root = root };
                 }
@@ -421,10 +523,22 @@ pub const Syncer = struct {
         return n;
     }
 
+    /// The peer has as many requests out as the manager pipelines (`peers.Config.pipeline`).
     fn busyPeer(s: *Syncer, slot: u32) bool {
+        return s.peerInflight(slot) >= s.mgr.pipelineDepth();
+    }
+
+    fn peerInflight(s: *Syncer, slot: u32) usize {
+        var n: usize = 0;
         var it = s.inflight.valueIterator();
-        while (it.next()) |f| if (f.slot == slot) return true;
-        return false;
+        while (it.next()) |f| if (f.slot == slot) {
+            n += 1;
+        };
+        return n;
+    }
+
+    fn noteInflight(s: *Syncer, slot: u32) void {
+        s.st.max_pipelined = @max(s.st.max_pipelined, @as(u32, @intCast(s.peerInflight(slot))));
     }
 
     /// Move completions into the backlog while waiting (used while choosing a pivot).
@@ -461,6 +575,12 @@ pub const Syncer = struct {
         }
     }
 
+    /// Every range is downloaded (after `loadProgress`: all account tasks done, no pending
+    /// storage task or code).
+    pub fn downloadComplete(s: *const Syncer) bool {
+        return s.rangesDone();
+    }
+
     fn rangesDone(s: *const Syncer) bool {
         for (s.tasks) |t| if (!t.done) return false;
         return s.storage.items.len == 0 and s.codes.items.len == 0 and s.inflight.count() == 0;
@@ -470,8 +590,9 @@ pub const Syncer = struct {
     pub fn download(s: *Syncer, deadline: i64) !void {
         if (s.pivot == null) s.setPivot(try s.choosePivot(deadline));
         while (!s.rangesDone()) {
-            if (s.nowMs() > deadline) return error.Timeout;
+            if (s.over(deadline)) return if (s.cancelled()) error.Interrupted else error.Timeout;
             if (s.pivotStale()) {
+                s.log("pivot {d} stale: {d} peers answered its root empty ({d} snap peers), best announced head {d}", .{ s.pivot.?.number, s.stale.count(), s.snapPeers(), s.bestHead() });
                 try s.maybeCommit(true);
                 s.setPivot(try s.choosePivot(deadline));
             }
@@ -483,6 +604,10 @@ pub const Syncer = struct {
             try s.mgr.waitCompletions(&s.done_buf, 100);
             for (s.done_buf.items) |c| try s.handle(c);
             s.expire();
+            if (s.nowMs() - s.last_stuck_check >= 30_000) {
+                s.last_stuck_check = s.nowMs();
+                s.dismissStuck();
+            }
             try s.maybeCommit(false);
             s.progress(false);
         }
@@ -501,10 +626,38 @@ pub const Syncer = struct {
         };
     }
 
+    /// One line about the peer side: dial outcomes, disconnect reasons at dial, and every
+    /// session (client, eth version, snap, served answers, RTT, announced head).
+    pub fn netLine(s: *Syncer) void {
+        const ms = s.mgr.statsCopy();
+        var buf: [4096]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        w.print("[snap {d:>6.1}s] net: dials {d} ({d} distinct), sessions so far {d} |", .{ @as(f64, @floatFromInt(s.nowMs() - s.t0)) / 1000.0, ms.attempts, ms.distinct, ms.established_total }) catch {};
+        inline for (@typeInfo(peers.DialOutcome).@"enum".field_names, 0..) |name, k| {
+            if (ms.outcomes[k] > 0) w.print(" {s}={d}", .{ name, ms.outcomes[k] }) catch {};
+        }
+        w.print(" | dc at dial:", .{}) catch {};
+        for (ms.dc_dial, 0..) |n, i| if (n > 0) w.print(" {d}={d}", .{ i, n }) catch {};
+        w.print(" | dc in session:", .{}) catch {};
+        for (ms.dc_session, 0..) |n, i| if (n > 0) w.print(" {d}={d}", .{ i, n }) catch {};
+        w.print(" | peers:", .{}) catch {};
+        for (0..s.mgr.slots.len) |i| {
+            const sl = s.mgr.slotCopy(i);
+            if (!sl.used) continue;
+            const cl = sl.client();
+            w.print(" [{s} eth/{d}{s} served {d} empty {d} to {d} rtt {d}ms head {d}]", .{ cl[0..@min(cl.len, 28)], sl.eth_version, if (sl.snap) "+snap" else "", sl.served, sl.empty, sl.timeouts, sl.latency_ms, if (sl.latest == std.math.maxInt(u64)) 0 else sl.latest }) catch {};
+        }
+        std.debug.print("{s}\n", .{w.buffered()});
+    }
+
     pub fn progress(s: *Syncer, force: bool) void {
         const now = s.nowMs();
         if (!force and now - s.last_log < 10_000) return;
         s.last_log = now;
+        if (force or now - s.last_net >= 60_000) {
+            s.last_net = now;
+            s.netLine();
+        }
         var done: u32 = 0;
         var cover: f64 = 0;
         for (s.tasks, 0..) |t, i| {
@@ -536,7 +689,7 @@ pub const Syncer = struct {
         const idle = s.mgr.idlePeers(&buf);
         for (idle) |pi| {
             if (!pi.snap or s.busyPeer(pi.slot)) continue;
-            if (s.stale.contains(pi.key)) continue;
+            if (s.stale.contains(pi.key) or !s.canServe(pi)) continue;
             const tag = s.next_tag;
             var f: Inflight = .{ .slot = pi.slot, .gen = pi.gen, .key = pi.key, .root = p.root, .sent_ms = s.nowMs(), .kind = undefined };
             var req: snapw.Request = undefined;
@@ -578,6 +731,7 @@ pub const Syncer = struct {
                 }
                 s.next_tag += 1;
                 try s.inflight.put(s.gpa, tag, f);
+                s.noteInflight(pi.slot);
                 continue;
             } else if (s.freeAccountTask()) |ti| {
                 s.tasks[ti].busy = true;
@@ -592,6 +746,7 @@ pub const Syncer = struct {
             }
             s.next_tag += 1;
             try s.inflight.put(s.gpa, tag, f);
+            s.noteInflight(pi.slot);
         }
     }
 
@@ -651,8 +806,12 @@ pub const Syncer = struct {
                     .good => s.mgr.report(c.slot, c.gen, .good, ok.latency_ms),
                     .empty => {
                         s.st.empty += 1;
+                        if (s.st.empty <= 200) s.log("empty {s} answer from slot {d} ({d} ms) for root 0x{x}", .{ @tagName(f.kind), c.slot, ok.latency_ms, f.root[0..4] });
                         s.mgr.report(c.slot, c.gen, .empty, ok.latency_ms);
-                        if (f.kind != .codes) s.stale.put(s.gpa, f.key, {}) catch {};
+                        // Only an empty account range (or trie-node answer) says "I lack this root": some
+                        // peers (Nethermind, mainnet 11-08) answer storage requests empty in ~20 ms while
+                        // serving the root; those empties only cost them score.
+                        if (f.kind == .account or f.kind == .trie) s.stale.put(s.gpa, f.key, {}) catch {};
                         if (f.kind != .storage) s.requeue(&f);
                     },
                     .bad => {
@@ -845,18 +1004,23 @@ pub const Syncer = struct {
     /// Phases 4–6: build the records, compare, heal until the root is the pivot's; commit as
     /// the base. Returns the final pivot.
     pub fn finish(s: *Syncer, deadline: i64) !Pivot {
-        const t0 = s.nowMs();
-        var bs: snapshot.BuildStats = .{};
-        var root = try snapshot.buildRecords(s.db, s.gpa, &bs);
-        s.st.build_ms = s.nowMs() - t0;
-        std.debug.print("[snap] records built: {d} accounts, {d} storage tries, {d} slots, {d} records, {d} storage roots fixed, root 0x{x} ({d} ms)\n", .{ bs.accounts, bs.storage_tries, bs.slots, bs.records, bs.fixed_storage_roots, &root, s.st.build_ms });
-        try s.w.commit();
+        var root = if (try builtRoot(s.db)) |r| blk: {
+            std.debug.print("[snap] records already built (meta snap/built): root 0x{x}\n", .{&r});
+            break :blk r;
+        } else blk: {
+            const t0 = s.nowMs();
+            var bs: snapshot.BuildStats = .{};
+            const r = try buildAndMark(s.db, s.gpa, &bs);
+            s.st.build_ms = s.nowMs() - t0;
+            std.debug.print("[snap] records built: {d} accounts, {d} storage tries, {d} slots, {d} records, {d} storage roots fixed, root 0x{x} ({d} ms)\n", .{ bs.accounts, bs.storage_tries, bs.slots, bs.records, bs.fixed_storage_roots, &r, s.st.build_ms });
+            break :blk r;
+        };
         const h0 = s.nowMs();
         defer s.st.heal_ms = s.nowMs() - h0;
         var round: u32 = 0;
         while (!std.mem.eql(u8, &root, &s.pivot.?.root)) {
             if (round >= s.opts.max_heal_rounds) return error.HealFailed;
-            if (s.nowMs() > deadline) return error.Timeout;
+            if (s.over(deadline)) return if (s.cancelled()) error.Interrupted else error.Timeout;
             round += 1;
             s.st.heal_rounds = round;
             if (s.pivotStale()) s.setPivot(try s.choosePivot(deadline));
@@ -879,7 +1043,7 @@ pub const Syncer = struct {
         var pend: std.ArrayList(HealReq) = .empty;
         defer pend.deinit(s.gpa);
         while (s.heal_queue.items.len > 0 or pend.items.len > 0 or s.inflight.count() > 0 or s.codes.items.len > 0) {
-            if (s.nowMs() > deadline) return error.Timeout;
+            if (s.over(deadline)) return if (s.cancelled()) error.Interrupted else error.Timeout;
             if (s.pivotStale()) break; // apply what we have; the next round uses a new pivot
             // Compare queued items locally (embedded nodes are processed right away).
             var budget: usize = 4096;
@@ -891,7 +1055,7 @@ pub const Syncer = struct {
             s.mgr.tick();
             var buf: [16]peers.PeerInfo = undefined;
             for (s.mgr.idlePeers(&buf)) |pi| {
-                if (!pi.snap or s.busyPeer(pi.slot) or s.stale.contains(pi.key)) continue;
+                if (!pi.snap or s.busyPeer(pi.slot) or s.stale.contains(pi.key) or !s.canServe(pi)) continue;
                 const tag = s.next_tag;
                 var f: Inflight = .{ .slot = pi.slot, .gen = pi.gen, .key = pi.key, .root = p.root, .sent_ms = s.nowMs(), .kind = undefined };
                 var req: snapw.Request = undefined;
@@ -1123,9 +1287,69 @@ pub const Syncer = struct {
     }
 };
 
+const meta_built = "snap/built";
+
+/// The local root recorded when the branch records were built from a completely downloaded
+/// store (meta `snap/built`; cleared with the other progress keys at the commit). Records are
+/// only ever built once every range is in, and the flat state changes after that only through
+/// healing (`Db.apply`, which maintains the records and commits together with the base), so
+/// the marker stays valid across restarts: a rerun goes straight to healing.
+pub fn builtRoot(db: *statedb.Db) !?Hash {
+    const t = try db.tx();
+    const v = try t.get(db.meta, meta_built) orelse return null;
+    if (v.len != 32) return error.CorruptProgress;
+    return v[0..32].*;
+}
+
+/// `snapshot.buildRecords` + the `snap/built` marker, committed. Usable without peers (e.g.
+/// `zest-snap-sync --build-only 2`: the build then costs no live network time).
+pub fn buildAndMark(db: *statedb.Db, gpa: Allocator, bs: *snapshot.BuildStats) !Hash {
+    const r = try snapshot.buildRecords(db, gpa, bs);
+    const t = try db.writeTxn();
+    try t.put(db.meta, meta_built, &r, 0);
+    try db.commitWrites();
+    return r;
+}
+
 pub fn localRootOf(db: *statedb.Db, gpa: Allocator) !Hash {
     const r = try db.snapSlotRef(gpa, null, "") orelse return trie.empty_root;
     return if (r.ref.is_hash) r.ref.buf else trie.keccak(r.ref.buf[0..r.ref.len]);
+}
+
+/// The second highest announced head (maxInt / 0 = none announced: eth/68, genesis-only);
+/// 0 with fewer than two announcements. Two peers must claim at least this height.
+pub fn robustHead(heads: []const u64) u64 {
+    var top: [2]u64 = .{ 0, 0 };
+    var n: usize = 0;
+    for (heads) |h| {
+        if (h == std.math.maxInt(u64) or h == 0) continue;
+        n += 1;
+        if (h > top[0]) {
+            top[1] = top[0];
+            top[0] = h;
+        } else if (h > top[1]) top[1] = h;
+    }
+    return if (n >= 2) top[1] else 0;
+}
+
+/// Is a pivot header with `timestamp` recent enough at wall-clock `now` (0 = no limit)?
+pub fn pivotFresh(timestamp: u64, now: u64, max_age_s: u64) bool {
+    return max_age_s == 0 or timestamp + max_age_s >= now;
+}
+
+test "snap: robust head and pivot freshness" {
+    const max = std.math.maxInt(u64);
+    try std.testing.expectEqual(@as(u64, 0), robustHead(&.{}));
+    try std.testing.expectEqual(@as(u64, 0), robustHead(&.{26_371_716})); // one peer: not enough
+    try std.testing.expectEqual(@as(u64, 0), robustHead(&.{ 26_371_716, max, 0 }));
+    // One far-ahead (or simply the only current) peer cannot set the pivot alone.
+    try std.testing.expectEqual(@as(u64, 26_238_405), robustHead(&.{ 26_238_405, 26_371_716, 26_238_400 }));
+    try std.testing.expectEqual(@as(u64, 26_371_700), robustHead(&.{ 26_238_405, 26_371_716, 26_371_700, max }));
+    try std.testing.expectEqual(@as(u64, 7), robustHead(&.{ 7, 7 }));
+    // A header from 2026-10-21 (block 26,238,397 — what stuck peers agreed on) on 2026-11-08.
+    try std.testing.expect(!pivotFresh(1_792_554_707, 1_794_150_000, 900));
+    try std.testing.expect(pivotFresh(1_794_149_500, 1_794_150_000, 900));
+    try std.testing.expect(pivotFresh(1, 1_794_150_000, 0));
 }
 
 fn oneHeader(payload: []const u8) ?eth.Header {
@@ -1543,6 +1767,12 @@ const PivotSeq = struct {
 };
 
 fn runSync(gpa: Allocator, states: []const *const TState, switch_after: u32, opts: Options, expect_heal: bool) !Stats {
+    return runSyncPipelined(gpa, states, switch_after, opts, expect_heal, 1, false);
+}
+
+/// `prebuild`: build the records offline after the download (`buildAndMark`, as
+/// `zest-snap-sync --build-only 2` does) — `finish` must then reuse them (no second build).
+fn runSyncPipelined(gpa: Allocator, states: []const *const TState, switch_after: u32, opts: Options, expect_heal: bool, pipeline: u32, prebuild: bool) !Stats {
     const io = testing.io;
     var chain = try testpeer.Chain.init(gpa, 20);
     defer chain.deinit();
@@ -1552,6 +1782,7 @@ fn runSync(gpa: Allocator, states: []const *const TState, switch_after: u32, opt
     defer for (servers) |sv| sv.stop();
     var cfg: peers.Config = .{ .net = chain.network(), .sk = @splat(0x6a), .allow_private = true, .dial_interval_ms = 0, .dial_timeout_ms = 2000, .request_timeout_ms = 2000, .snap = true, .require_snap = true };
     cfg.redial_min_ms = 300;
+    cfg.pipeline = pipeline;
     const m = try peers.Manager.init(gpa, io, cfg);
     defer m.deinit();
     defer m.stop();
@@ -1575,7 +1806,16 @@ fn runSync(gpa: Allocator, states: []const *const TState, switch_after: u32, opt
     s.initTasks();
     const deadline = s.nowMs() + 60_000;
     try s.download(deadline);
+    if (prebuild) {
+        try testing.expect(s.downloadComplete());
+        var bs: snapshot.BuildStats = .{};
+        const r = try buildAndMark(&db, gpa, &bs);
+        try testing.expectEqual(r, (try builtRoot(&db)).?);
+        try testing.expect(bs.accounts > 0);
+    }
     const p = try s.finish(deadline);
+    if (prebuild) try testing.expectEqual(@as(i64, 0), s.st.build_ms);
+    try testing.expect((try builtRoot(&db)) == null); // cleared with the progress keys
     const want = states[states.len - 1];
     try testing.expectEqual(want.root, p.root);
     // The store: head = pivot, root exact (from scratch too), records consistent, every account.
@@ -1611,6 +1851,28 @@ test "snap sync: a known state from three loopback snap peers, root exact, no he
     try testing.expect(st.account_reqs > 16);
     try testing.expect(st.large_tries >= 1);
     try testing.expectEqual(@as(u64, 0), st.bad);
+}
+
+test "snap sync: pipelined requests (3 per peer): root exact, then a pivot move + healing" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(33);
+    const a = try TState.random(ar, prng.random(), 1500, 3000);
+    const o: Options = .{ .account_bytes = 6000, .storage_bytes = 4000, .code_batch = 16, .storage_batch = 16, .stale_peers = 1 };
+    const st1 = try runSyncPipelined(gpa, &.{a}, std.math.maxInt(u32), o, false, 3, false);
+    try testing.expect(st1.max_pipelined >= 2 and st1.max_pipelined <= 3);
+    try testing.expectEqual(@as(u64, 0), st1.bad);
+    const b = try TState.mutate(a, ar, prng.random());
+    const st2 = try runSyncPipelined(gpa, &.{ a, b }, 20, o, true, 3, false);
+    // Records built offline after the download (snap/built), then healing in the same store.
+    const st4 = try runSyncPipelined(gpa, &.{ a, b }, 20, o, true, 2, true);
+    try testing.expect(st4.heal_rounds >= 1);
+    try testing.expect(st2.pivots >= 2 and st2.max_pipelined >= 2);
+    // Depth 1 never has two out at one peer.
+    const st3 = try runSync(gpa, &.{a}, std.math.maxInt(u32), o, false);
+    try testing.expectEqual(@as(u32, 1), st3.max_pipelined);
 }
 
 test "snap sync: the pivot moves mid-download, healing converges on the new root" {

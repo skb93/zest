@@ -15,7 +15,7 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet` and `hoodi`, `fromFixture` (EEST networks), `fromGenesis` (geth `config`) |
 | `src/chain/genesis.zig` | geth `genesis.json` → spec + alloc state + genesis header (go-ethereum `toBlock` rules; Cancun must be active at genesis) |
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
-| `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`), snap/1 codecs (`snap.zig`) (see known gaps 7, 7b, 7c, 7e). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
+| `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi + mainnet params (`hoodi.zig`, `mainnet.zig`, one descriptor per network in `chains.zig`), peer manager (`peers.zig`), scripted test peers (`testpeer.zig`), snap/1 codecs (`snap.zig`) (see known gaps 7, 7b, 7c, 7e). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`); user JSON-RPC: `eth.zig` (eth_/net_/web3_ methods, item 5d), `call.zig` (eth_call execution), `chaindata.zig` (receipts + tx-lookup interface: `Mem`, `ChainDb`) |
 | `src/node/` | the `zest` node (item 5e): `node.zig` (datadir, servers, p2p, lifecycle, `/metrics` content), `sync.zig` (CL-driven sync driver), `log.zig`, `metrics.zig`, `discovery.zig`, `synctest.zig`; `tools/zest.zig` = the CLI, `tools/nodetest.zig` = `zest-nodetest` |
 | `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider), `rangeproof.zig` (snap range proofs), `snap.zig` (snap/1 state sync driver), `handoff.zig` (snap → full-sync hand-off at the pivot; tests in `handoff_test.zig`); `download.zig` follow mode (head polling) — known gaps 7c, 7d, 7e |
@@ -59,6 +59,9 @@ zest-p2p-sync --db DBDIR --enrs enrs.txt [--serve 1] ; zest-p2p-sync --db DBDIR 
 zest-snap-sync --db DBDIR --enrs enrs.txt [--max-secs 3600]
 # snapped store → hand-off at the pivot → pipeline to the head → follow it (live; resumes at any stage)
 zest-p2p-sync --db DBDIR --enrs enrs.txt --follow 1 [--lag-csv FILE] [--max-secs 3600]
+# mainnet (item 7f): the same two tools with --chain mainnet (DNS list: all.mainnet.ethdisco.net)
+zest-snap-sync --chain mainnet --db DIR --enrs mainnet-enrs.txt --max-dials 1500 --max-attempts 12000 --redial-ms 60000 --pipeline 2
+zest-p2p-sync --chain mainnet --db DIR --enrs mainnet-enrs.txt --follow 1 --lag-csv lag.csv
 ```
 Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`state_tests`, `blockchain_tests`,
 `blockchain_tests_engine` only). Also (item 9, not commit gates): EEST `tests@v21.0.2` in
@@ -1171,6 +1174,32 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    2,232 + 2,700 s + the 16 s hand-off ≈ 82 min. DB `/home/eth/zest-vectors/agent36-db`: 35 GB (`du`), head 3,976,074
    `0xbc352af8…`, resumable with `zest-p2p-sync --db … --follow 1`.
 
+   **7f. Mainnet (11-08, agent 37): chain parameter, mainnet peers, snap at mainnet scale:**
+   | file | what |
+   |---|---|
+   | `p2p/mainnet.zig` | mainnet devp2p parameters: network id 1, genesis, `forkid.mainnet` schedule, genesis TD 2^34, bootnodes = go-ethereum `params/bootnodes.go` `MainnetBootnodes` (5 EF NodeOps ENRs kept verbatim + decoded, 4 legacy enodes), DNS list `enrtree://AKA3…@all.mainnet.ethdisco.net` (geth `KnownDNSNetwork`); tests: the decoded table = the ENRs (zest's own `enr.decodeText`), genesis-only fork id `0xfc64ec04`/next 1,150,000 (EIP-2124), today's `0x07c9462e` accepted both ways, Hoodi ids are not mainnet hashes and vice versa |
+   | `p2p/chains.zig` | `Chain` = one descriptor per network (name, chain/network id, genesis, fork schedule, genesis TD, bootnodes, DNS tree, execution `ChainSpec`, `from_genesis`); `hoodi_chain`, `mainnet_chain`, `byName`; `net()` (Status), `matches()` (ENR `eth` filter = `forkid.isChainHash`); test: p2p ForkID = spec ForkID at every fork of both chains |
+   | `tools/snap_sync.zig`, `tools/p2p_sync.zig` (+) | `--chain hoodi\|mainnet` (default Hoodi: every Hoodi command line unchanged); every former `hoodi.*` use (Status, ENR filter, bootnodes, genesis check, banner) goes through the chain; mainnet opens only a snap-synced store (`from_genesis = false`: no genesis.json, the built-in spec). SIGINT/SIGTERM = clean stop (progress committed / pipeline drained, summary printed; a second signal exits). Dial budget split: `--max-dials` = distinct nodes, `--max-attempts` = connects incl. redials, `--redial-ms` / `--max-backoff-ms` (too_many_peers backoff); snap: `--dial-ms`, `--slow-dial-ms`, `--slow-after`, `--pipeline`, `--max-heal-rounds` (default 64); p2p_sync: `--handoff-dials` |
+   | `sync/snap.zig` (+) | `bindChain` (meta `net/genesis`: a store belongs to one chain; stores from before the key are Hoodi's); pivot rules for a real network: `robustHead` (second-highest announced head: one peer cannot set the pivot), `pivotFresh` (`max_pivot_age_s`: header timestamp vs wall clock), peers proven stuck (their head ≈ a rejected old header, or > `max_behind` below the robust head) dismissed, snap requests only to peers whose announced head reaches the pivot (`canServe`); only empty *account* / trie answers count towards a pivot move; pipelined requests (`busyPeer` = `peers.Config.pipeline` outstanding); `Options.cancel`; `netLine` (dial outcomes, disconnect reasons, every session) every 60 s; `Stats.old_pivots/stuck_peers/max_pipelined` |
+   | `p2p/peers.zig` (+) | `Config.pipeline` (1 … `max_pipeline` = 4 requests outstanding per peer, matched by request id; default 1 = the old behaviour for the eth downloader / hand-off / node), `Config.max_distinct_dials` (no new node beyond it; redials of tried nodes continue under `max_dial_attempts`), `dismiss(slot, gen)` (useless_peer, no redial), `statsCopy()` |
+
+   **Why the pivot rules (live, 11-08).** The first mainnet runs picked pivot 26,238,397 — confirmed by two peers, but
+   its header is from **2026-10-21** (18 days old; Blockscout): mainnet has stuck nodes (Geth v1.17.8 at 26,238,405 in
+   several runs) and *their slots are the free ones* — nobody else keeps them — so a fresh outbound-only node meets
+   them first. A stuck Geth serves snap for its own old root (800 k accounts arrived before this was noticed). Now the
+   pivot is the second-highest announced head − 8, its header must be ≤ 900 s old, and the peers whose heads match a
+   rejected header are dismissed. Then: Nethermind peers answered GetStorageRanges empty in ~20 ms while serving the
+   root; two such empties made the pivot "stale" and the pivot choice then waited forever because the Geth peers still
+   had (answered) requests in `inflight` (`busyPeer`) — both fixed (only account/trie empties count; the header
+   requests ask any idle peer the manager accepts).
+
+   **Mainnet peers, outbound only.** Of 1,000 DNS-list ENRs (root signature checked) 998 were mainnet candidates;
+   ~88 % of dials end in `Disconnect(too_many_peers)` at Hello or Status, ~6 % RLPx failures, ~2 % timeouts; a
+   *current* serving Geth ≈ 1 per 300–600 distinct dials (crawlers `enrscout` and stuck nodes are the rest of the
+   sessions). Two current peers took 9.5 min in run 4. Redials of nodes that were full (backoff 60 s doubling to 8 min)
+   find slots as their peers churn; the distinct-node budget (≤ 1,500/run) is the binding limit, connects are capped
+   separately (≤ 12,000/run here).
+
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
      checked against execution-specs `forks/cancun` vs `forks/prague` (fork.py, transactions.py, vm/interpreter.py,
@@ -1485,6 +1514,12 @@ mismatches all InvalidBlockHash), block 2.40M (2.28M blocks re-encoded identical
 * DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).
 
 ## Gotchas
+- **Mainnet peers** (11-08, item 7f): outbound-only, nearly every node is full (`too_many_peers` ~88 % of dials); the
+  nodes with free slots are crawlers and **stuck nodes** (e.g. Geth at a head 18 days old) — two of them once agreed on
+  an old pivot header. Never trust announced heads or a two-peer header alone: the pivot is the second-highest announced
+  head and its header timestamp must be within 15 min of the wall clock (`snap.Options.max_pivot_age_s`). Nethermind
+  answers some GetStorageRanges empty while it serves the root: only empty *account* answers say "root gone".
+  Never `pkill -f` a pattern like `zig build -Doptimize=ReleaseFast` on this host: other agents run the same command.
 - **Following the head** (11-08): post-merge there is no NewBlock / NewBlockHashes to wait for, and eth/69 peers send
   BlockRangeUpdate only every few dozen blocks, so the announced heads lag the tip: the downloader polls
   (`Config.follow`: GetBlockHeaders from `last + 1` every second, round robin) and, in follow mode, does not filter

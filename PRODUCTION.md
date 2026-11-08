@@ -54,6 +54,9 @@ mainnet last, and mainnet only as a non-validating follower.
       p99 7.0 s) until a real 1-block Hoodi reorg orphaned our head; reorgs ≤ 64 deep are now followed (fork-point
       search + `Pipeline.rewind`; run 2 recovered from that very orphan in ~20 s).
       Open: fork choice from a consensus client (the follower's head = what two peers serve), reorgs > 64 blocks
+- [x] Chain as a parameter of the p2p/sync tools (Hoodi | mainnet: `p2p/chains.zig`, `--chain`), mainnet bootnodes + DNS
+      list from go-ethereum, store bound to its chain; pivot rules that survive a real network (robust head, header age
+      vs wall clock, stuck peers dismissed), pipelined snap requests, distinct-node dial budget (11-08, agent 37, HANDOFF 7f)
 - [~] Serving peers: ✅ GetBlockHeaders/Bodies/Receipts from the chain DB (eth/69 receipts, 1024 items / 2 MiB), Status = our head, eth/69 BlockRangeUpdate (agent 26, `p2p/serve.zig`); open: tx gossip (eth/68 announcements), inbound listener
 
 ## P4 — Engine API
@@ -88,7 +91,9 @@ mainnet last, and mainnet only as a non-validating follower.
 ## P7 — Conformance + live trials (need Sam's OK: they run Docker / extra services on this host)
 - [ ] Hive simulators (engine, rpc-compat, devp2p, consensus) — Hive runs clients in Docker
 - [ ] zest + a Hoodi consensus client, following head for ≥ 7 days (no validator keys)
-- [ ] Mainnet non-validating follower (after snap sync), side by side with reth
+- [~] Mainnet non-validating follower (after snap sync), side by side with reth — stage 1 (11-08, agent 37, HANDOFF 7f):
+      snap-sync the mainnet state from mainnet peers, hand-off, follow the head without a CL; DB `/mnt/data6/zest-mainnet/db`
+      (see 7f for what was reached). Open: pairing with a CL (no validator keys), the comparison with reth
 
 ## P8 — Hardening
 - [x] Fuzz every network-facing decoder (11-08: 12 `zest-fuzz` targets — Snappy, RLPx handshake + frames,
