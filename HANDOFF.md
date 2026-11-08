@@ -214,7 +214,14 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    reth's witnesses carry no proof for SYSTEM_ADDRESS, so system calls must not read it: a zero-value
    CALL no longer debits/touches the caller (geth: `SubBalance(0)` is a no-op; every other caller is
    non-empty, so this is unobservable). A touched-but-never-existing account must not be deleted
-   from the trie (no-op, and the witness has no absence proof for it).
+   from the trie (no-op, and the witness has no absence proof for it). A CALL pays its access (+ 9000
+   transfer) cost before reading the target, and the delegate's access cost before reading the EIP-7702
+   delegate (11-08): revm skips the cold load when the gas left cannot cover it (`skip_cold_load`), so an
+   out-of-gas CALL's target has no proof (mainnet 26367202 tx 120: cold CALL with 1,782 gas left;
+   26367222 tx 96: value CALL with 4,504 < 11,600; both FAILed "unprovable read of account" before;
+   mainnet-glam now 199 / 199).
+   Unit test "CALL reads its target only after …" (both mutations — old order, delegate charged after
+   its read — fail it). Other account-reading ops (BALANCE, EXTCODE*, SELFDESTRUCT) already charge first.
    **5b (open): full-state import** into the disk store, using `State.attach(db)`.
    Needs: a head/genesis bootstrap (no snap yet → start from a small chain or a state export; load it
    with `apply` + `Db.commitBase(number, hash)`, which writes no changesets), cache eviction smarter than
