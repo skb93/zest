@@ -1,7 +1,7 @@
 //! zest-enginetest: run EEST BlockchainTestEngine fixtures
 //! (`blockchain_tests_engine`): the chain is fed as `engine_newPayloadVN` calls.
 //!
-//!   zest-enginetest [--fork Prague|Osaka] [--verbose] [--verify-root] [--negative]
+//!   zest-enginetest [--fork Cancun|Prague|Osaka] [--verbose] [--verify-root] [--negative]
 //!                   [--db <scratch-dir> [--cold] [--record-min N]] <dir-or-file>...
 //!
 //! For each test: load the pre-state, rebuild the genesis header from its JSON
@@ -32,8 +32,8 @@
 //! sets the branch-record threshold.
 //!
 //! Networks and transitions follow zest-blocktest (`fixture.zig`): forks zest
-//! does not implement (Paris … Cancun, and transitions out of them) are counted
-//! as unsupported, as are payload versions other than V4.
+//! does not implement (Paris … Shanghai, and transitions out of them) are counted
+//! as unsupported, as are payload versions other than V3 and V4.
 
 const std = @import("std");
 const zest = @import("zest");
@@ -162,11 +162,11 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     return stats;
 }
 
-/// Prague and Osaka (and BPO) payloads all use engine_newPayloadV4.
+/// Cancun payloads use engine_newPayloadV3; Prague and Osaka (and BPO) engine_newPayloadV4.
 fn unsupportedVersion(t: json.ObjectMap) ?[]const u8 {
     for (t.get("engineNewPayloads").?.array.items) |p| {
         const v = p.object.get("newPayloadVersion").?.string;
-        if (!std.mem.eql(u8, v, "4")) return v;
+        if (!std.mem.eql(u8, v, "3") and !std.mem.eql(u8, v, "4")) return v;
     }
     return null;
 }

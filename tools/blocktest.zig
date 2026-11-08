@@ -1,6 +1,6 @@
 //! zest-blocktest: run EEST BlockchainTest fixtures (RLP-encoded blocks).
 //!
-//!   zest-blocktest [--fork Prague|Osaka] [--verbose] [--verify-root]
+//!   zest-blocktest [--fork Cancun|Prague|Osaka] [--verbose] [--verify-root]
 //!                  [--db <scratch-dir>] <dir-or-file>...
 //!
 //! `--witness` (in-memory mode) also executes every block statelessly: the

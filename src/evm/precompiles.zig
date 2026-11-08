@@ -1,4 +1,4 @@
-//! Precompiled contracts (Prague set: 0x01–0x11).
+//! Precompiled contracts (Cancun: 0x01–0x0a; Prague adds EIP-2537 0x0b–0x11; Osaka P256VERIFY).
 //!
 //! Implemented: ecrecover, sha256, ripemd160, identity, modexp, blake2f,
 //! bn254 add/mul/pairing (pure Zig reference), KZG point evaluation
@@ -17,6 +17,12 @@ const p256 = @import("../crypto/p256.zig");
 const Fork = @import("interpreter.zig").Fork;
 
 pub const last: u8 = 0x11;
+/// Last precompile before Prague (EIP-4844 point evaluation, Cancun); 0x0b–0x11 are EIP-2537 (Prague).
+pub const last_cancun: u8 = 0x0a;
+
+fn lastOf(fork: Fork) u16 {
+    return if (fork.atLeast(.prague)) last else last_cancun;
+}
 
 /// EIP-7951 P256VERIFY (Osaka).
 pub const p256_verify: u16 = 0x100;
@@ -24,7 +30,7 @@ pub const p256_verify: u16 = 0x100;
 pub fn index(fork: Fork, addr: P.Address) ?u16 {
     for (addr[0..18]) |b| if (b != 0) return null;
     const id = std.mem.readInt(u16, addr[18..20], .big);
-    if (id >= 1 and id <= last) return id;
+    if (id >= 1 and id <= lastOf(fork)) return id;
     if (id == p256_verify and fork.atLeast(.osaka)) return id;
     return null;
 }
@@ -33,7 +39,7 @@ pub fn index(fork: Fork, addr: P.Address) ?u16 {
 pub fn warmSet(fork: Fork, buf: *[last + 1]u16) []const u16 {
     var n: usize = 0;
     var id: u16 = 1;
-    while (id <= last) : (id += 1) {
+    while (id <= lastOf(fork)) : (id += 1) {
         buf[n] = id;
         n += 1;
     }

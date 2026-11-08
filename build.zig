@@ -146,6 +146,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(rpcreplay);
 
+    // Execute a chain from genesis with blocks from a public JSON-RPC endpoint (Hoodi).
+    const sync_rpc = b.addExecutable(.{
+        .name = "zest-sync-rpc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/syncrpc.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(sync_rpc);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
@@ -170,6 +182,16 @@ pub fn build(b: *std.Build) void {
         }),
     }));
 
+    // Hoodi genesis (test/hoodi/genesis.json, eth-clients/hoodi): state root + genesis hash.
+    const hoodi_test = b.addRunArtifact(b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/hoodi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    }));
+
     // Differential fuzz targets (test/fuzz/): regression inputs + a short smoke run in
     // `zig build test`; the zest-fuzz driver via `zig build fuzz`: ReleaseSafe (safety checks on) unless
     // -Dfuzz-optimize=Debug (full stack traces for a crash repro).
@@ -190,6 +212,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit + conformance tests");
     test_step.dependOn(&unit.step);
     test_step.dependOn(&conf.step);
+    test_step.dependOn(&hoodi_test.step);
     test_step.dependOn(&fuzz_regress.step);
 }
 
