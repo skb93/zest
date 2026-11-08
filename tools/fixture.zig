@@ -214,8 +214,12 @@ pub fn caseSpec(ar: Allocator, t: json.ObjectMap, fork: []const u8, fork_id: For
 /// the head's branch, tx index = its transactions), and through the read
 /// APIs the JSON-RPC will use: every canonical block by number and by hash
 /// (decoded again, = the tree's header and body), its receipts (their trie
-/// root = the header's receipts root), every transaction's receipt by tx
-/// hash. Returns a failure reason or null.
+/// root = the header's receipts root, blooms recomputed from the compact
+/// store; the eth/69 form = the consensus receipts minus blooms), every
+/// transaction's receipt by tx hash. History expiry: the canonical blocks
+/// below the tail answer `error.HistoryExpired` (body / receipts), keep
+/// their headers + canonical hashes, and `historyRange` starts at the tail.
+/// Returns a failure reason or null.
 pub fn checkChainStore(ar: Allocator, db: *zest.db.statedb.Db, tree: *const zest.chain.tree.Tree, chain_id: u256) !?[]const u8 {
     const cdb = zest.db.chaindb;
     _ = cdb.verify(db, ar, tree.chain_opts) catch |e| return try std.fmt.allocPrint(ar, "chain store: {t}", .{e});
@@ -237,6 +241,7 @@ pub fn checkChainStore(ar: Allocator, db: *zest.db.statedb.Db, tree: *const zest
         const rs = (try r.receipts(ar, &cur)) orelse return "chain store: receipts missing";
         if (rs.len != b.txs.len) return "chain store: receipt count";
         if (!std.mem.eql(u8, &(try zest.trie.orderedRoot(ar, rs)), &hdr.receipts_root)) return try std.fmt.allocPrint(ar, "chain store: block {d}: stored receipts do not hash to the receipts root", .{n});
+        if (!std.mem.eql(u8, (try r.receipts69(ar, &cur)).?, try cdb.encodeReceipts69(ar, rs))) return try std.fmt.allocPrint(ar, "chain store: block {d}: eth/69 receipts differ", .{n});
         for (b.txs, sb.block.txs, 0..) |*tx, *stx, i| {
             if (!std.mem.eql(u8, &tx.hash, &stx.hash) or !std.mem.eql(u8, &tx.tx.sender, &stx.tx.sender)) return "chain store: tx differs";
             const tr = (try r.receiptByTxHash(ar, &tx.hash)) orelse return "chain store: receipt by tx hash missing";
@@ -246,6 +251,22 @@ pub fn checkChainStore(ar: Allocator, db: *zest.db.statedb.Db, tree: *const zest
                 return try std.fmt.allocPrint(ar, "chain store: receipt by tx hash (block {d} tx {d})", .{ n, i });
         }
         cur = node.header.parent_hash;
+    }
+    // Expired history (below the tail; the tree's root is at or above it).
+    const base = (try r.base()).?;
+    const tail = try r.historyTail();
+    const range = try r.historyRange();
+    if (range.earliest != (if (tail > base.number + 1) tail else base.number)) return "chain store: history range";
+    var n = base.number + 1;
+    while (n < tail) : (n += 1) {
+        const h = (try r.canonicalHash(n)) orelse return try std.fmt.allocPrint(ar, "chain store: expired block {d}: no canonical hash", .{n});
+        const hdr = (try r.header(ar, &h)) orelse return try std.fmt.allocPrint(ar, "chain store: expired block {d}: no header", .{n});
+        if (hdr.number != n) return "chain store: expired header differs";
+        if (r.receipts(ar, &h)) |_| return try std.fmt.allocPrint(ar, "chain store: expired block {d}: receipts still readable", .{n}) else |e| if (e != error.HistoryExpired) return e;
+        const empty = std.mem.eql(u8, &hdr.transactions_root, &zest.trie.empty_root) and std.mem.eql(u8, &hdr.withdrawals_root, &zest.trie.empty_root);
+        if (r.blockByNumber(ar, n, chain_id)) |sb| {
+            if (!empty or sb == null) return try std.fmt.allocPrint(ar, "chain store: expired block {d}: body still readable", .{n});
+        } else |e| if (e != error.HistoryExpired or empty) return e;
     }
     return null;
 }

@@ -113,13 +113,17 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    committing with `finalizeBlock()` (zero hash) → both fail (`StoreHeadMismatch` at the next checkout); `ChangesetPruned` not mapped → the history test fails (StateStore instead of ReorgTooDeep).
    Open: `zest-engine`/`Node` (`src/rpc/engine.zig`) has no `--db` yet (see 2b, 5c); finer reorgs (keep the
    changesets of undone blocks to re-apply instead of re-execute); a reorg-depth answer for the Engine API.
-2b. ✅ **Chain database + restart recovery (11-08, agent 20)** — `src/db/chaindb.zig`, `Tree.commitBase` /
-   `commitBlock` / `setForkChoice` / `open` in `src/chain/tree.zig`, `zest-crashtest`.
-   * **Tables** (format version 3; in the state store's LMDB env, see `chaindb.zig` header): `hdr` hash → header
-     RLP; `body` hash → eth/68 BlockBodies entry `[[tx…],[],[withdrawal…]]`; `rcpt` hash → eth/68 Receipts entry
-     (consensus encodings); `blocks` number‖hash → RLP length (every stored block incl. side chains, number
+2b. ✅ **Chain database + restart recovery (11-08, agent 20; compact receipts, history expiry, incremental prune:
+   agent 28)** — `src/db/chaindb.zig`, `Tree.commitBase` / `commitBlock` / `setForkChoice` / `expireHistory` /
+   `open` in `src/chain/tree.zig`, `zest-crashtest`.
+   * **Tables** (format version 4; in the state store's LMDB env, see `chaindb.zig` header): `hdr` hash → header
+     RLP; `body` hash → eth/68 BlockBodies entry `[[tx…],[],[withdrawal…]]`; `rcpt` hash → `0x00` ‖ the eth/69
+     Receipts entry `[[tx-type, status-or-root, cumulative-gas, logs]…]` (EIP-7642, no blooms; v3 stores held the
+     eth/68 entry with blooms, first byte ≥ 0xc0, still read: v3 → v4 is a version rewrite, nothing converted);
+     `blocks` number‖hash → RLP length (every stored block incl. side chains, number
      order); `canon` number → hash (base..fork-choice head); `txidx` tx hash → block hash‖index (canonical only);
-     `meta/forkchoice` head‖safe‖finalized, `meta/chain_base`. v1/v2 stores upgrade in place (additive), but have
+     `meta/forkchoice` head‖safe‖finalized, `meta/chain_base`, `meta/history_tail` (expiry), `meta/prune_floor`
+     (incremental prune). v1/v2 stores upgrade in place (additive), but have
      no chain data: `Tree.init`/`open` answer `error.NoChainData` (restart from a base with `commitBase`).
    * **Atomicity**: one env, so `chaindb.putBlock` writes into the block's open write txn (`Db.writeTxn`: waits
      for the overlapped sync like any first write, marks the txn writing) and `Db.commitBlock` commits state +
@@ -138,11 +142,43 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    * **Pruning** (when `finalized` moves, in the fork-choice txn): `chaindb.prune` drops stored blocks that can
      never be canonical (non-canonical at/below finalized, and above it everything not descending from it), and
      changesets ≤ finalized (`Db.pruneChangesetsTo`; head − history still applies); deferred if the state head
-     would be dropped. The tree drops the same nodes, finalized becomes its root. Canonical receipts are kept
-     (`chaindb.Options.receipts = .keep`, the only policy so far).
+     would be dropped. The tree drops the same nodes, finalized becomes its root. **Incremental** (agent 28):
+     `meta/prune_floor` = every stored block at or below it is canonical; the scan starts above it, visits at most
+     `Options.prune_scan` (64 Ki) entries up to the finalized number (stops at a number boundary, the floor stops
+     there, the next finalization resumes) and every block above finalized; `putBlock` (a block attached at or
+     below the floor) and `setCanonical` (a reorg whose fork point is below it) lower the floor; `verify` checks
+     it (`SideBlockBelowPruneFloor`). Unit test "prune: incremental …": the second and later prunes visit exactly
+     the entries above the previous floor (20 of 43, …), a side block attached below the floor is found, a
+     bounded scan resumes. Then one history-expiry batch runs in the same txn (next bullet).
+   * **History expiry** (EIP-4444 style; agent 28): `chaindb.Options.history = .full | .{ .since_block = N } |
+     .{ .keep_last = N }`; `Options.since(chaindb.pre_merge.mainnet)` = since_block 15,537,393 + its hash
+     `0x55b11b91…bb286` (also `pre_merge.sepolia` = 1,450,409 / `0x229f6b18…02db`). **Source**: go-ethereum
+     `core/history/historymode.go`, `staticPrunePoints[KeepPostMerge]` (the `--history.chain postmerge` mode;
+     "pruning should truncate *up to* but excluding the given block"); 15,537,393 is the terminal PoW block
+     (difficulty 11,055,787,484,078,698; its child 15,537,394 = first PoS block, difficulty 0, parent hash =
+     0x55b11b91… — both checked on Blockscout 11-08). reth documents `--prune.receipts.before 15537394` (one block
+     higher); we keep the terminal PoW block like geth. With a cutoff hash nothing is deleted until the cutoff
+     block is canonical with that hash (`CutoffHashMismatch`, `waiting`). Deleted for canonical blocks in
+     (base, tail): body, receipts, their tx-index entries; kept: header, `blocks`, `canon` (BLOCKHASH via
+     `ancestry`, number → hash, header sync). `meta/history_tail` only moves up. Target = the policy's cutoff
+     (keep_last: finalized + 1 − N, N ≥ 1), capped at the finalized block and at the block where the state
+     head's branch meets `canon`, so `Tree.open` (root = finalized or that meeting point) and every reorg the fork
+     choice still allows find their bodies; skipped when the prune is deferred. Batches: `chaindb.expire(db, ar,
+     opts, max_blocks, max_txs)`; at finalization inside the fork-choice txn with `Options.expire_blocks` (64) /
+     `expire_txs` (16 Ki: bounds the random txidx deletes per txn); `Tree.expireHistory(max_blocks, max_txs)`
+     = one batch in its own txn for catching up (call between blocks while `!stats.done()`; e.g. switching an
+     existing mainnet store to pre-merge expiry: ~15.5 M blocks). Reads: `Reader.block` / `blockByNumber` /
+     `receipts` / `receipts69` of an expired block → `error.HistoryExpired` (an expired block with an empty body
+     still decodes: nothing was lost); `receiptByTxHash` / `txLocation` → null (index gone); `historyTail`,
+     `isExpired(n)`, `historyRange()` = eth/69 `{earliest, latest}` (earliest = tail, or the base if nothing
+     expired). `verify`: canonical blocks below the tail have no body/receipts (`ExpiredBodyKept`,
+     `ExpiredReceiptsKept`), txidx = the txs of canonical blocks ≥ tail (`TxIndexExtra`), tail ≤ finalized,
+     body/rcpt counts. `fixture.checkChainStore` checks the expired range through the read APIs.
    * **Read APIs** (`chaindb.Reader`, `.of(db)` = the store's txn or `.begin(db)`/`.end()` = a read-only snapshot
      for another thread): `canonicalHash`, `header`, `block` (by hash, senders recovered), `blockByNumber`,
-     `receipts`, `txLocation`, `receiptByTxHash`, `forkChoice`, `base`.
+     `receipts` (consensus encodings, blooms recomputed from the logs: `chaindb.logsBloom`), `receipts69` (the
+     eth/69 entry: the stored bytes), `txLocation`, `receiptByTxHash`, `forkChoice`, `base`, `historyTail`,
+     `isExpired`, `historyRange`.
    * **Runners**: `zest-blocktest --db` / `zest-enginetest --db` commit through the tree (blocktest: `.make_head`
      in the block's txn; engine: `commitBlock` then `setHead` = the fcU as its own txn) and end every case with
      `fixture.checkChainStore` (verify + every canonical block by number/hash re-decoded, receipts root
@@ -173,14 +209,48 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      (`StateHeadNotStored` before open); canonical index not rewritten on a reorg (`setCanonical` returns when the
      fork point is below the old top) → the unit test "chain store: …" fails and side-chain `zest-blocktest --db`
      fails 4,625 / 9,250 (`fixture.checkChainStore`; plain EEST passes: it never reorgs).
+     **With history expiry** (agent 28, 11-08; `--history keep_last:N|since:N`, `--expire-batch B` = blocks per
+     batch in the fork-choice txn, `--expire-step S` = an extra `Tree.expireHistory(S)` txn after each head; the
+     self-kills land right before/after those commits too; every reopen runs `chaindb.verify` with the policy
+     before and after `Tree.open`, the end `checkChainStore` incl. the expired range). Osaka develop, all 111 cases
+     with ≥ 3 valid blocks, 8 iterations each, **0 failures in 3,552 runs (1,978 kills), 52,089 blocks expired**:
+     | campaign | runs | killed (self) | before base | 1 behind | repaired | expired blocks |
+     |---|---|---|---|---|---|---|
+     | `--finalize-lag 1 --history keep_last:1 --expire-batch 1` | 888 | 465 (191) | 55 | 0 | 0 | 16,865 |
+     | same `--expire-step 1 --overlap` | 888 | 507 (191) | 91 | 172 | 0 | 16,933 |
+     | `--expire-batch 0 --expire-step 1 --separate-fc` (catch-up path only) | 888 | 471 (191) | 59 | 0 | 62 | 16,828 |
+     | `--history since:3 --expire-batch 1 --overlap --separate-fc` | 888 | 535 (191) | 103 | 127 | 113 | 1,463 |
+     The `osaka/` gate dir (33 cases, mostly 2-block chains) with four expiry campaigns: 0 failures in 1,056 runs
+     but only ~23 blocks expired per campaign (lag 1 + keep_last 1 needs ≥ 3 blocks). **Mutations** (unit tests,
+     11-08): expiry also deleting `canon` entries, or headers → 3 of the 4 expiry tests fail; deleting the tx
+     index but not bodies/receipts → 4 fail (`ExpiredBodyKept`); receipts read back with a zero bloom → 5 fail
+     (both receipt tests + 3 expiry tests: receipts root); `putBlock` not lowering the prune floor → the
+     incremental-prune test fails.
    * **Per-block overhead** (`zest-import --chain-db`, mainnet-50 = 50 blocks / 13,056 txs, real disk): encoded
-     header 644 B, body 160.8 KB, receipts 273.6 KB per block (blooms are 256 B per receipt: ~25 % of that; a
-     bloom-less receipt encoding is the obvious later saving); in the B-trees 440 KB/block (hdr 1.4 K, body
-     162 K, rcpt 276 K, blocks 81 B); the tx index adds an estimated 80–110 B/tx (a 78 B LMDB entry + page
+     header 644 B, body 160.8 KB, receipts **205.0 KB** per block (format v4, compact; v3 with blooms: 273.6 KB,
+     −25.1 %); in the B-trees **371 KB/block** (hdr 1.4 K, body 162 K, rcpt **207.3 K** (v3: 275.7 K, −24.8 %),
+     blocks 81 B; v3 total 440 KB, −15.6 %). Same run, same cores (11-08, agent 28; v3 = the main checkout's
+     binary): puts 1.03 vs 1.05 ms/block, write+commit 3.68 vs 3.66 ms/block — no measurable write cost. Reads
+     pay one keccak per log address/topic to rebuild the blooms (not measured; ~3.5 per log on mainnet); the tx index adds an estimated 80–110 B/tx (a 78 B LMDB entry + page
      slack: ≈ 20–29 KB/block at 260 txs) and `canon` ~50 B/block — estimated, not measured (`zest-import` stores
      no chain base, so it cannot build the canonical index). Time: the puts ≈ 1.0 ms/block on the critical
      path (inside the block's commit); a chain-only commit with fsync 3.5 ms/block. In a node the fsync is the
      state commit's (one txn), so the extra cost is the puts + ~110 more dirty pages to flush.
+   * **Hooks for the other modules (history expiry / compact receipts; not wired, agent 28 did not touch
+     src/rpc, src/p2p, src/sync)**: *node/engine*: pass the policy as `Tree.open(…, .{ .chain = opts })` or set
+     `tree.chain_opts` after `Tree.init` (CLI e.g. `--history full|postmerge|keep-last:N`, postmerge =
+     `chaindb.Options.since(chaindb.pre_merge.mainnet)`); when idle, `tree.expireHistory(64, 16384)` until
+     `.done()`. *p2p (eth/69)*: Status / BlockRangeUpdate `earliestBlock`, `latestBlock` =
+     `Reader.historyRange()` (send a BlockRangeUpdate when `ExpireStats.blocks > 0` or the head moves);
+     GetReceipts: eth/69 → `Reader.receipts69` (the stored bytes, no re-encoding), eth/68 → `Reader.receipts`
+     (consensus encodings with blooms); GetBlockBodies / GetReceipts for an expired block (`HistoryExpired`) →
+     leave it out of the answer (the eth spec allows shorter answers), headers are always served. *JSON-RPC*:
+     `HistoryExpired` → error code 4444 "pruned history unavailable" (EIP-4444 "JSON-RPC changes"; go-ethereum
+     `history.PrunedHistoryError`, reth `PrunedHistoryUnavailable`) for eth_getBlockBy* with bodies,
+     eth_getBlockReceipts, eth_getLogs over an expired range (`isExpired(from)`); eth_getTransactionByHash /
+     Receipt of an expired tx is null (index gone) — answer null like geth. *sync*: with a since/keep_last
+     policy the pipeline needs bodies/receipts only from `historyTail()` (or the cutoff) up; headers below it
+     still have to be downloaded and verified (the canonical chain is kept whole).
    * **For `zest-engine --db`** (`src/rpc/engine.zig`, not touched here): open `statedb.Db`, `st.attach`,
      `enableTracking`; if `db.getHead()` is null → load the genesis alloc, `commitRoot`, `Tree.commitBase(st,
      &genesis)`, `Tree.init`; else `Tree.open(gpa, spec, st, .{})` (do not reload the alloc). newPayload VALID →
@@ -676,7 +746,7 @@ blen = mlen = 1 at ~1.1e10 gas — above any block gas limit, so unobservable (t
   `Db.commit()` = `commitBlock(head+1, zero hash)`; `commitBlock` requires `number == head + 1`. `unwind`
   checks all needed changesets exist before touching anything, then undoes one block per transaction and
   verifies each resulting root against the stored previous root. Pruning on commit: blocks ≤ head − history.
-  `meta/version` = 3 since 11-08 (chain tables, item 2b); versions 1 and 2 are upgraded in place (additive), a higher one refused.
+  `meta/version` = 4 since 11-08 (3: chain tables, 4: compact receipts + expiry, item 2b); versions 1..3 are upgraded in place (additive; v3 receipt values stay readable), a higher one refused.
   Mutations (unit tests, 11-07): not recording slot pre-values / the full storage before a wipe /
   account pre-values / first-wins merge, not deleting inserted code, not rewriting records during undo,
   not restoring the head → each fails 4–6 of the changeset tests. EEST `--unwind` (Osaka, record_min 2):
@@ -692,7 +762,12 @@ blen = mlen = 1 at ~1.1e10 gas — above any block gas limit, so unobservable (t
   statedb header. Recovery: marker file `zest-unsynced` present at open → `lmdb.rollbackToPreviousSnapshot`
   (copies the older meta page over the newer: LMDB 1.0's MDB_PREVSNAPSHOT, absent in 0.9.33; meta layout
   checked by a unit test). Tested with fork + SIGKILL at random points (reopen → root = model root of the
-  head's block, `checkRecords`, changesets still unwind). Not testable here: power loss (page-cache loss);
+  head's block, `checkRecords`, changesets still unwind). The kill point is progress-based since agent 28
+  (it was wall-clock only: 5–166 ms after fork, so under host load a child could die before committing and
+  `recovered >= 4` failed, e.g. seed 0x95751b53): trial 0 kills 5 ms after fork (open / first commits, maybe
+  none), trials 1..7 wait until the commit of block 50·t returned, then kill after 1–4 ms; now
+  `recovered >= 7` and `done >= 50·t` are asserted. 60/60 runs with seed 0x95751b53, two busy loops pinned
+  to the same 2 cores + a concurrent ReleaseFast build, host load ~17. Not testable here: power loss (page-cache loss);
   that part rests on the argument.
 * `MDB_WRITEMAP` is on: the data file is *sparse at the map size* (1 TB default). Fine on ext4, but
   keep data dirs out of backup paths; the bench deletes its DB.

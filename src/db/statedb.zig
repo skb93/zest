@@ -225,7 +225,11 @@ pub const Options = struct {
     lmdb: lmdb.Env.Options = .{},
 };
 
-pub const format_version: u32 = 3;
+/// 1: state; 2: + changesets (`undo`); 3: + chain tables; 4: compact
+/// receipts (no blooms) + history expiry (`chaindb.zig`). Every step is
+/// readable by the next one's code (v3 receipt values stay readable), so
+/// older stores are upgraded in place by rewriting the version.
+pub const format_version: u32 = 4;
 
 /// Present while an overlapped-sync store may be ahead of the disk.
 pub const unsynced_marker = "zest-unsynced";
@@ -405,7 +409,8 @@ pub const Db = struct {
         const old: ?u32 = if (try t.get(db.meta, "version")) |v| (if (v.len == 4) std.mem.readInt(u32, v[0..4], .big) else return error.UnsupportedFormat) else null;
         if (old != null and old.? > format_version) return error.UnsupportedFormat;
         if (old == null or old.? < format_version) {
-            // New store, or version 1 / 2 (additive changes: upgrade in place).
+            // New store, or version 1..3 (additive changes / both receipt
+            // formats read: upgrade in place).
             var v: [4]u8 = undefined;
             std.mem.writeInt(u32, &v, format_version, .big);
             try t.put(db.meta, "version", &v, 0);
@@ -2137,7 +2142,7 @@ test "changesets: pruned beyond the history depth; commitBase drops them" {
     db.abort();
 }
 
-test "statedb: format version (v1 upgraded in place, unknown versions refused)" {
+test "statedb: format version (v1..v3 upgraded in place, unknown versions refused)" {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2161,6 +2166,18 @@ test "statedb: format version (v1 upgraded in place, unknown versions refused)" 
         try testing.expectEqual(format_version, std.mem.readInt(u32, (try t.get(db.meta, "version")).?[0..4], .big));
         var v: [4]u8 = undefined;
         std.mem.writeInt(u32, &v, 2, .big);
+        try t.put(db.meta, "version", &v, 0);
+        db.dirty = true;
+        try db.commit();
+    }
+    {
+        // Version 3 (receipts with blooms): upgraded in place.
+        var db = try Db.open(gpa, path, opts);
+        defer db.close();
+        const t = try db.tx();
+        try testing.expectEqual(format_version, std.mem.readInt(u32, (try t.get(db.meta, "version")).?[0..4], .big));
+        var v: [4]u8 = undefined;
+        std.mem.writeInt(u32, &v, 3, .big);
         try t.put(db.meta, "version", &v, 0);
         db.dirty = true;
         try db.commit();
@@ -2230,7 +2247,28 @@ test "overlapped sync: killed at random points, the store reopens at a committed
             }
         }
         try testing.expect(pid > 0);
-        const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast((5 + trial * 23) * std.time.ns_per_ms) };
+        // Kill point: progress-based, so host load cannot change what is
+        // tested. Trial 0 kills after a short delay alone (anywhere from
+        // opening the store to the first commits, possibly before any);
+        // trial t ≥ 1 first waits until the child's commit of block 50·t
+        // returned, then kills after a 1–4 ms jitter (inside or between the
+        // following commits): a committed store is guaranteed to exist.
+        if (trial > 0) {
+            const target: i64 = @intCast(50 * trial);
+            var waited: usize = 0;
+            while (shared[1].load(.seq_cst) < target) : (waited += 1) {
+                var st: c_int = 0;
+                if (std.c.waitpid(pid, &st, std.c.W.NOHANG) == pid) return error.ChildExited;
+                if (waited > 300_000) { // 60 s: the child is stuck
+                    _ = std.c.kill(pid, .KILL);
+                    _ = std.c.waitpid(pid, &st, 0);
+                    return error.ChildStuck;
+                }
+                const poll: std.c.timespec = .{ .sec = 0, .nsec = 200 * std.time.ns_per_us };
+                _ = std.c.nanosleep(&poll, null);
+            }
+        }
+        const ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast((if (trial == 0) 5 else 1 + trial % 4) * std.time.ns_per_ms) };
         _ = std.c.nanosleep(&ts, null);
         _ = std.c.kill(pid, .KILL);
         var status: c_int = 0;
@@ -2247,6 +2285,7 @@ test "overlapped sync: killed at random points, the store reopens at a committed
         const done = shared[1].load(.seq_cst);
         const head = try db.getHead();
         const got: i64 = if (head) |x| @intCast(x.number) else -1;
+        if (trial > 0) try testing.expect(done >= @as(i64, @intCast(50 * trial)));
         if (committing == done) {
             try testing.expectEqual(@max(done - 1, -1), got);
         } else {
@@ -2269,7 +2308,8 @@ test "overlapped sync: killed at random points, the store reopens at a committed
             db.abort();
         }
     }
-    try testing.expect(recovered >= 4);
+    // Trials 1..7 killed after ≥ 50 committed blocks: all reopen at one.
+    try testing.expect(recovered >= 7);
 }
 
 /// Key whose first byte is `b0` (so its first nibble is b0 >> 4).
