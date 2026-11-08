@@ -3,7 +3,7 @@
 //!
 //!   zest --datadir DIR (--network hoodi|mainnet | --genesis FILE | --fixture FILE [--case NAME])
 //!        [--authrpc.addr 127.0.0.1] [--authrpc.port 8551] [--authrpc.jwtsecret FILE]
-//!        [--http] [--http.addr 127.0.0.1] [--http.port 8545]
+//!        [--http] [--http.addr 127.0.0.1] [--http.port 8545] [--http.api eth,net,web3[,debug]]
 //!        [--metrics] [--metrics.addr 127.0.0.1] [--metrics.port 6060]
 //!        [--p2p on|off] [--maxpeers 10] [--maxdials 600] [--maxdialing 8] [--enrs FILE]
 //!        [--bootnodes enode://…,enode://…] [--serve on|off]
@@ -35,7 +35,8 @@ fn usage() noreturn {
     std.debug.print(
         \\usage: zest --datadir DIR (--network hoodi|mainnet | --genesis FILE | --fixture FILE [--case NAME])
         \\            [--authrpc.addr A] [--authrpc.port P] [--authrpc.jwtsecret FILE]
-        \\            [--http] [--http.addr A] [--http.port P] [--metrics] [--metrics.addr A] [--metrics.port P]
+        \\            [--http] [--http.addr A] [--http.port P] [--http.api eth,net,web3[,debug]]
+        \\            [--metrics] [--metrics.addr A] [--metrics.port P]
         \\            [--p2p on|off] [--maxpeers N] [--maxdials N] [--maxdialing N] [--enrs FILE] [--bootnodes LIST] [--serve on|off]
         \\            [--sync-target cl|latest] [--sync-max-block N] [--db.sync overlap|full|none] [--db.map-gb N]
         \\            [--history full|postmerge|keep-last:N|since:N]
@@ -117,6 +118,12 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (eql(a, "--http.port")) {
             http = true;
             http_port = std.fmt.parseInt(u16, val(args, &i), 10) catch usage();
+        } else if (eql(a, "--http.api")) {
+            http = true;
+            cfg.http_api = zest.rpc.eth.Apis.parse(val(args, &i)) catch {
+                std.debug.print("zest: --http.api takes a list out of eth, net, web3, debug\n", .{});
+                std.process.exit(2);
+            };
         } else if (eql(a, "--metrics")) met = true else if (eql(a, "--metrics.addr")) {
             met = true;
             met_addr = val(args, &i);

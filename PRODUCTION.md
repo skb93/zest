@@ -62,21 +62,25 @@ mainnet last, and mainnet only as a non-validating follower.
 - [x] Persistent node (`zest --datadir`), SYNCING with backfill from p2p: unknown-parent payloads kept + imported later,
       fcU to an unknown head → hash walk back to our chain (+ forward download for long gaps) → execute → VALID;
       -38006 / ACCEPTED for reorgs beyond the changeset history (11-08, agent 32, HANDOFF 5e; ✅ newPayloadV2/V3 routes, agent 22)
-- [~] Blob pool (EIP-4844 sidecars, Osaka cell proofs) → real getBlobsV1/V2: ✅ core (11-08, HANDOFF 5c "Blob pool core":
+- [x] Blob pool (EIP-4844 sidecars, Osaka cell proofs) → real getBlobsV1/V2: ✅ core (11-08, HANDOFF 5c "Blob pool core":
       network-form decode + KZG blob/cell proof checks, geth-style pool with caps/eviction/limbo/reorg, builder
-      `blobsBundle` V1/V2, lookups by versioned hash; KZG vectors 255/255); open: the `src/rpc` wiring (getBlobsV1/V2
-      JSON, bundle JSON in getPayloadV4/V5, `onNewHead`/`finalize` on forkchoiceUpdated), on-disk sidecar store
+      `blobsBundle` V1/V2, lookups by versioned hash; KZG vectors 255/255); ✅ RPC wiring (11-08, agent 38, HANDOFF 5g:
+      `engine_getBlobsV1/V2/V3`, `blobsBundle` in getPayloadV4/V5, `onNewHead` / `finalize` on forkchoiceUpdated; HTTP
+      end to end Osaka + Prague, both wrapper versions). Open: on-disk sidecar store, the pool following blocks the
+      sync pipeline executes (only Engine API forkchoice moves it)
 
 ## P5 — User JSON-RPC
 - [x] eth_getBalance/Code/StorageAt/TransactionCount, eth_call, eth_estimateGas, eth_createAccessList, eth_getLogs,
       receipts, blocks/txs by hash/number/index, eth_feeHistory, eth_gasPrice/maxPriorityFeePerGas/blobBaseFee,
       net_/web3_ — agent 22 (11-08; separate no-JWT port, `zest-engine --http`; `zest-rpctest` over every EEST engine
       chain: 21,686 / 21,686; HANDOFF 5d)
-- [~] eth_getProof + debug_trace* cores (11-08, agent 34; HANDOFF 5e): proofs in memory + on disk with an independent
+- [x] eth_getProof + debug_trace* cores (11-08, agent 34; HANDOFF 5f): proofs in memory + on disk with an independent
       verifier (EEST Osaka: 338,242 account + 2,304,843 slot proofs verified against head roots, memory and disk), tracer
       hooks (+0.013 % instructions off), struct logger / callTracer / prestateTracer (+ diffMode), historical replay;
-      geth tracer goldens 7 / 7 applicable exact. Open: the RPC routes (`eth_getProof`, `debug_traceTransaction`,
-      `debug_traceBlockBy*`, `debug_traceCall`) — wiring listed in HANDOFF 5e
+      geth tracer goldens 7 / 7 applicable exact. ✅ RPC routes (11-08, agent 38, HANDOFF 5g): `eth_getProof`,
+      `debug_traceTransaction`, `debug_traceBlockByNumber/Hash`, `debug_traceCall` (`--http.api …,debug`; time /
+      entries / bytes caps per request); verified over HTTP on every EEST Osaka engine chain (`zest-rpctest`) and the 7
+      goldens via `zest-tracetest --rpc`. Open: historical traces/proofs in disk mode (head only today)
 - [ ] Still open: eth_simulateV1, filters/subscriptions (WebSocket),
       txpool_*, a log bloom index beyond the per-block header bloom, concurrent (lock-free) reads, `--db` node wiring
       of `chaindata.ChainDb`
@@ -88,7 +92,8 @@ mainnet last, and mainnet only as a non-validating follower.
       (README "Running a node"; no config file yet, flags only)
 - [~] ✅ Prometheus `/metrics` (loopback), structured `key=value` logs, graceful SIGINT/SIGTERM shutdown (restart needs no
       repair; `zest-nodetest`), 11-08 agent 32; open: bounded memory under load (measured only for the sync pipeline)
-- [ ] Resource limits / DoS: request size, peer limits, tx pool caps, RPC timeouts
+- [~] Resource limits / DoS: request size, batch / nesting caps, eth_call gas cap + estimate timeout, trace time /
+      size caps, proof key cap (user port, 11-08); open: peer limits audit, tx pool caps by price, per-IP rate limits
 
 ## P7 — Conformance + live trials (need Sam's OK: they run Docker / extra services on this host)
 - [ ] Hive simulators (engine, rpc-compat, devp2p, consensus) — Hive runs clients in Docker

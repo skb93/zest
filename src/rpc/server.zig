@@ -284,7 +284,17 @@ pub const Client = struct {
         try w.print("content-length: {d}\r\n\r\n", .{body.len});
         try w.writeAll(body);
         try w.flush();
+        return c.readResponse(ar);
+    }
 
+    /// Send `bytes` as they are (tests: a hand-made request head).
+    pub fn sendRaw(c: *Client, bytes: []const u8) !void {
+        try c.writer.interface.writeAll(bytes);
+        try c.writer.interface.flush();
+    }
+
+    /// Read one response (status line, headers, a `content-length` body).
+    pub fn readResponse(c: *Client, ar: Allocator) !Response {
         const r = &c.reader.interface;
         const status_line = try r.takeDelimiterInclusive('\n');
         if (status_line.len < 12 or !std.mem.startsWith(u8, status_line, "HTTP/1.1 ")) return error.BadResponse;
@@ -321,16 +331,10 @@ fn testNow() i64 {
     return test_now_value;
 }
 
-/// Bind 127.0.0.1 on the first free port of 48690..48699.
+/// Bind 127.0.0.1 on an ephemeral port (port 0; the bound port is `Server.port`):
+/// a fixed range collided with other test runs on this host.
 fn startTestServer(handler: rpc.Handler, secret: jwt.Secret) !*Server {
-    var port: u16 = 48690;
-    while (port < 48700) : (port += 1) {
-        return Server.start(testing.allocator, testing.io, .{ .address = .{ .ip4 = net.Ip4Address.loopback(port) }, .secret = secret, .now = testNow }, handler) catch |e| switch (e) {
-            error.AddressInUse => continue,
-            else => return e,
-        };
-    }
-    return error.AddressInUse;
+    return Server.start(testing.allocator, testing.io, .{ .address = .{ .ip4 = net.Ip4Address.loopback(0) }, .secret = secret, .now = testNow }, handler);
 }
 
 test "server: loopback only" {
@@ -342,7 +346,7 @@ test "server: loopback only" {
     var dummy: u8 = 0;
     const h: rpc.Handler = .{ .ctx = &dummy, .call = TestHandler.call };
     // Never actually bound: the check comes first.
-    try testing.expectError(error.NonLoopbackAddress, Server.start(testing.allocator, testing.io, .{ .address = try net.IpAddress.parse("0.0.0.0", 48699), .secret = @as(jwt.Secret, @splat(0)) }, h));
+    try testing.expectError(error.NonLoopbackAddress, Server.start(testing.allocator, testing.io, .{ .address = try net.IpAddress.parse("0.0.0.0", 0), .secret = @as(jwt.Secret, @splat(0)) }, h));
 }
 
 test "server: JWT required on every request (HTTP 401), keep-alive, batch" {

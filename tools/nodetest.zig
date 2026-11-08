@@ -55,6 +55,7 @@ const Totals = struct {
     requests: usize = 0,
     accounts: usize = 0,
     slots: usize = 0,
+    proofs: usize = 0,
     behind: usize = 0,
     killed_between: usize = 0,
 };
@@ -135,7 +136,7 @@ pub fn main(init: std.process.Init) !u8 {
             continue :files;
         }
     }
-    std.debug.print("TOTAL: {d} / {d} cases pass ({s}; {d} restarts, {d} HTTP requests, {d} accounts + {d} slots checked after restarts; reopened one commit behind {d}, killed between newPayload and forkchoiceUpdated {d})\n", .{ tot.ok, tot.cases, if (o.kill == .term) "SIGTERM mid-replay" else "SIGKILL at a random request", tot.restarts, tot.requests, tot.accounts, tot.slots, tot.behind, tot.killed_between });
+    std.debug.print("TOTAL: {d} / {d} cases pass ({s}; {d} restarts, {d} HTTP requests, {d} accounts + {d} slots checked after restarts, {d} eth_getProof verified on disk; reopened one commit behind {d}, killed between newPayload and forkchoiceUpdated {d})\n", .{ tot.ok, tot.cases, if (o.kill == .term) "SIGTERM mid-replay" else "SIGKILL at a random request", tot.restarts, tot.requests, tot.accounts, tot.slots, tot.proofs, tot.behind, tot.killed_between });
     return if (tot.ok == tot.cases and tot.cases > 0) 0 else 1;
 }
 
@@ -423,18 +424,63 @@ fn doStep(r: *Rpc, payloads: []const json.Value, s: Step, genesis_hex: []const u
     return null;
 }
 
+fn hexList(ar: Allocator, v: json.Value) ![]const []const u8 {
+    const out = try ar.alloc([]const u8, v.array.items.len);
+    for (v.array.items, out) |x, *o| o.* = try fx.hexBytes(ar, x.string);
+    return out;
+}
+
 fn hexInt(s: []const u8) !u256 {
     const h = if (std.mem.startsWith(u8, s, "0x")) s[2..] else s;
     if (h.len == 0) return 0;
     return std.fmt.parseInt(u256, h, 16);
 }
 
-/// Every postState account over `eth_*` at `latest`.
+/// Every postState account over `eth_*` at `latest`, and its `eth_getProof`
+/// (the disk store's proof, all listed slots) verified against the latest
+/// block's state root; a proof at `earliest` (not the store's block) must be
+/// refused with "historical state not available".
 fn checkPost(r: *Rpc, ar: Allocator, tot: *Totals, post: json.ObjectMap) !?[]const u8 {
+    const latest = try r.result("eth_getBlockByNumber", "[\"latest\",false]");
+    const root = try fx.hexHash(str(latest.object.get("stateRoot")).?);
     var it = post.iterator();
+    var first = true;
     while (it.next()) |kv| {
         const addr = kv.key_ptr.*;
         const a = kv.value_ptr.object;
+        if (first and !eqlHex(str(latest.object.get("number")), "0x0")) {
+            first = false;
+            const v = try r.call("eth_getProof", try std.fmt.allocPrint(ar, "[\"{s}\",[],\"earliest\"]", .{addr}));
+            const e = v.object.get("error") orelse return "eth_getProof at earliest answered on disk (expected: historical state not available)";
+            if (std.mem.indexOf(u8, str(e.object.get("message")) orelse "", "historical state not available") == null) return "eth_getProof at earliest: wrong error";
+        }
+        {
+            var keys: std.ArrayList(u8) = .empty;
+            try keys.append(ar, '[');
+            if (a.get("storage")) |sv| {
+                var sit = sv.object.iterator();
+                var k: usize = 0;
+                while (sit.next()) |skv| : (k += 1) try keys.print(ar, "{s}\"{s}\"", .{ if (k == 0) "" else ",", skv.key_ptr.* });
+            }
+            try keys.append(ar, ']');
+            const pv = try r.result("eth_getProof", try std.fmt.allocPrint(ar, "[\"{s}\",{s},\"latest\"]", .{ addr, keys.items }));
+            const po = pv.object;
+            var pr: zest.proof.AccountProof = .{
+                .address = try fx.hexAddr(addr),
+                .account_proof = try hexList(ar, po.get("accountProof").?),
+                .balance = try hexInt(str(po.get("balance")).?),
+                .code_hash = try fx.hexHash(str(po.get("codeHash")).?),
+                .nonce = @intCast(try hexInt(str(po.get("nonce")).?)),
+                .storage_hash = try fx.hexHash(str(po.get("storageHash")).?),
+            };
+            const spv = po.get("storageProof").?.array.items;
+            const sps = try ar.alloc(zest.proof.StorageProof, spv.len);
+            for (spv, sps) |x, *d| d.* = .{ .key = P.u256ToBytes(try hexInt(str(x.object.get("key")).?)), .value = try hexInt(str(x.object.get("value")).?), .proof = try hexList(ar, x.object.get("proof").?) };
+            pr.storage_proof = sps;
+            zest.proof.verifyAccount(root, &pr) catch |e| return try std.fmt.allocPrint(ar, "eth_getProof {s} on disk: {t}", .{ addr, e });
+            if (pr.balance != try hexInt(str(a.get("balance")) orelse "0x0")) return try std.fmt.allocPrint(ar, "eth_getProof {s}: balance != fixture", .{addr});
+            tot.proofs += 1;
+        }
         const fields = [_]struct { m: []const u8, f: []const u8 }{ .{ .m = "eth_getBalance", .f = "balance" }, .{ .m = "eth_getTransactionCount", .f = "nonce" } };
         for (fields) |x| {
             const got = try hexInt(str(try r.result(x.m, try std.fmt.allocPrint(ar, "[\"{s}\",\"latest\"]", .{addr}))) orelse "");

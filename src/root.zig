@@ -51,6 +51,7 @@ pub const rpc = struct {
     pub const server = @import("rpc/server.zig");
     pub const eth = @import("rpc/eth.zig");
     pub const call = @import("rpc/call.zig");
+    pub const debug = @import("rpc/debug.zig");
     pub const chaindata = @import("rpc/chaindata.zig");
 };
 pub const node = struct {

@@ -2,13 +2,15 @@
 //! `blockchain_tests_engine` fixtures over HTTP + JWT against a real
 //! `rpc.server.Server` on 127.0.0.1 and checks every answer.
 //!
-//!   zest-rpcreplay [--fork Osaka|Prague] [--threads N] [--port-base 48600]
+//!   zest-rpcreplay [--fork Osaka|Prague] [--threads N] [--port-base 0|48600]
 //!                  [--verbose] [--node <zest-engine> --node-cases N --scratch <dir>]
 //!                  <dir-or-file>...
 //!
 //! Each worker thread serves one case at a time: a fresh `engine.Node` on the
-//! case's genesis + pre-state behind a fresh server on 127.0.0.1:(port-base +
-//! worker), so every case also exercises a clean start and stop. Per case:
+//! case's genesis + pre-state behind a fresh server on 127.0.0.1 — an ephemeral
+//! port by default (`--port-base 0`: bind port 0, read the bound port back; no
+//! fixed range to collide with other runs on the host), or (port-base +
+//! worker, < 48650) — so every case also exercises a clean start and stop. Per case:
 //!   * every `engineNewPayloads` entry is sent as `engine_newPayloadV4`:
 //!     `errorCode` → that JSON-RPC error; `validationError` → INVALID with a
 //!     `validationError` and `latestValidHash` null or the parent; otherwise
@@ -34,8 +36,10 @@
 //! `engine_getClientVersionV1`, `engine_getBlobsV1/V2`.
 //!
 //! `--node`: additionally runs the first N runnable cases against the real
-//! `zest-engine` binary (spawned per case on a free port of 127.0.0.1:48650-48689, JWT secret
-//! written to `--scratch`), stopped through stdin EOF; it must exit 0.
+//! `zest-engine` binary (spawned per case with `--port 0`: it binds an ephemeral port and
+//! logs it, the replay reads it from the child's stderr log; with a fixed `--port-base` a free
+//! port of 127.0.0.1:48650-48689; JWT secret written to `--scratch`), stopped through stdin
+//! EOF; it must exit 0.
 
 const std = @import("std");
 const zest = @import("zest");
@@ -58,6 +62,7 @@ const Ctx = struct {
     io: std.Io,
     files: []const []const u8,
     next: std.atomic.Value(usize) = .init(0),
+    next_log: std.atomic.Value(usize) = .init(0),
     fork: []const u8,
     fork_id: zest.evm.interpreter.Fork,
     verbose: bool,
@@ -86,7 +91,7 @@ pub fn main(init: std.process.Init) !void {
     var fork: []const u8 = "Osaka";
     var verbose = false;
     var threads_n: ?usize = null;
-    var port_base: u16 = 48600;
+    var port_base: u16 = 0;
     var node_bin: ?[]const u8 = null;
     var node_cases: usize = 0;
     var scratch: ?[]const u8 = null;
@@ -119,8 +124,8 @@ pub fn main(init: std.process.Init) !void {
     fx.sortPaths(files.items);
     const fork_id = try fx.parseFork(fork);
     const n = @min(threads_n orelse (std.Thread.getCpuCount() catch 2), 48);
-    if (port_base < 48600 or port_base + n > 48650) {
-        std.debug.print("ports must stay in 48600..48649 (base {d}, {d} workers)\n", .{ port_base, n });
+    if (port_base != 0 and (port_base < 48600 or port_base + n > 48650)) {
+        std.debug.print("ports must stay in 48600..48649 (base {d}, {d} workers), or --port-base 0 (default: ephemeral ports)\n", .{ port_base, n });
         std.process.exit(2);
     }
 
@@ -162,7 +167,10 @@ fn worker(ctx: *Ctx, w: usize, n: usize) void {
     var ports_buf: [50]u16 = undefined;
     var np: usize = 0;
     var p: usize = ctx.port_base + w;
-    while (p < 48650) : (p += n) {
+    if (ctx.port_base == 0) {
+        ports_buf[0] = 0; // ephemeral: the kernel picks a free port, read back from the server
+        np = 1;
+    } else while (p < 48650) : (p += n) {
         ports_buf[np] = @intCast(p);
         np += 1;
     }
@@ -303,6 +311,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: zest.chain.spec.Ch
             else => return e,
         };
     } else return error.AddressInUse;
+    address = .{ .ip4 = std.Io.net.Ip4Address.loopback(server.port) }; // port 0: the bound one
     // Stopped before the client closes (below), so the TIME_WAIT side is the server's
     // SO_REUSEADDR socket and the port can be bound again right away.
     var server_up = true;
@@ -562,7 +571,7 @@ fn runNodeCases(ctx: *Ctx, arena: Allocator, bin: []const u8, scratch: []const u
             // The child may still find the port taken by an outgoing connection: retry on the next.
             var attempt: usize = 0;
             const why = while (true) : (attempt += 1) {
-                const port: u16 = p: for (0..40) |k| {
+                const port: u16 = if (ctx.port_base == 0) 0 else p: for (0..40) |k| {
                     const cand: u16 = @intCast(48650 + (done + attempt + k) % 40);
                     const probe = srv.Client.connect(gpa, io, .{ .ip4 = std.Io.net.Ip4Address.loopback(cand) }) catch break :p cand;
                     probe.close();
@@ -588,8 +597,9 @@ fn runNodeCase(ctx: *Ctx, ar: Allocator, bin: []const u8, secret_path: []const u
     const gpa = std.heap.smp_allocator;
     var port_buf: [8]u8 = undefined;
     const port_s = try std.fmt.bufPrint(&port_buf, "{d}", .{port});
-    // The child's stderr goes to <scratch>/zest-engine-<port>.log (quoted on failure).
-    const log_path = try std.fmt.allocPrint(ar, "{s}/zest-engine-{d}.log", .{ std.fs.path.dirname(secret_path).?, port });
+    // The child's stderr goes to <scratch>/zest-engine-<port>.log (quoted on failure; port 0:
+    // the child binds an ephemeral port and logs it, `listening on 127.0.0.1:N`).
+    const log_path = try std.fmt.allocPrint(ar, "{s}/zest-engine-{d}-{d}.log", .{ std.fs.path.dirname(secret_path).?, port, ctx.next_log.fetchAdd(1, .monotonic) });
     const log_file = try std.Io.Dir.cwd().createFile(io, log_path, .{});
     defer log_file.close(io);
     var child = try std.process.spawn(io, .{
@@ -603,7 +613,27 @@ fn runNodeCase(ctx: *Ctx, ar: Allocator, bin: []const u8, secret_path: []const u
         child.kill(io);
     };
 
-    const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+    var bound = port;
+    if (port == 0) {
+        // Wait for the child's "listening on" line (it parses the whole fixture file first).
+        const marker = "zest-engine: listening on 127.0.0.1:";
+        for (0..1000) |_| {
+            const log = std.Io.Dir.cwd().readFileAlloc(io, log_path, ar, .limited(1 << 16)) catch "";
+            if (std.mem.indexOf(u8, log, marker)) |at| {
+                const rest = log[at + marker.len ..];
+                const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+                bound = std.fmt.parseInt(u16, rest[0..end], 10) catch 0;
+                if (bound != 0) break;
+            }
+            if (std.mem.indexOf(u8, log, "cannot listen") != null) break;
+            io.sleep(.fromNanoseconds(20 * std.time.ns_per_ms), .awake) catch {};
+        }
+        if (bound == 0) {
+            const log = std.Io.Dir.cwd().readFileAlloc(io, log_path, ar, .limited(4096)) catch "";
+            return try fail(ar, "zest-engine did not report its port; its stderr:\n{s}", .{log});
+        }
+    }
+    const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(bound) };
     // Wait for the listener (the binary parses the whole fixture file first).
     var client: ?*srv.Client = null;
     var last_err: anyerror = error.None;

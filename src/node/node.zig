@@ -72,6 +72,8 @@ pub const Config = struct {
     /// JWT secret file (hex); null: `<datadir>/jwt.hex`, created if missing.
     jwt_path: ?[]const u8 = null,
     http: ?Io.net.IpAddress = null,
+    /// Namespaces of the user RPC port (`--http.api`).
+    http_api: zest.rpc.eth.Apis = .{},
     metrics: ?Io.net.IpAddress = null,
     allow_non_loopback: bool = false,
     p2p: bool = true,
@@ -426,6 +428,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
     }
     const node = o.node;
     node.build_opts = cfg.build;
+    node.user_opts.apis = cfg.http_api;
     node.client.commit = cfg.client_commit;
 
     var publ: Published = .{ .io = io, .gpa = gpa, .db = &o.db };
@@ -457,7 +460,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
             log.err("cannot listen (user RPC)", .{ .addr = a, .err = e });
             return 1;
         };
-        log.info("user RPC listening", .{ .addr = a, .port = user_srv.?.port });
+        log.info("user RPC listening", .{ .addr = a, .port = user_srv.?.port, .debug = cfg.http_api.debug });
     }
 
     // devp2p: outbound only.
