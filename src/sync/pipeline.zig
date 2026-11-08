@@ -211,12 +211,15 @@ pub const Pipeline = struct {
     }
 
     /// Following the head: the network replaced the blocks above `to` (a block of the tree,
-    /// an ancestor of the head). Stop the executor (queued blocks dropped), move the state and
-    /// the head back to `to` (`Tree.checkout`: changeset unwind; `setHead`: canonical index;
-    /// the replaced blocks stay stored as side blocks until a finalization prunes them),
-    /// restart; `put` continues at `to + 1`. Call on the thread that drives the store.
+    /// an ancestor of the head). Stop both threads (executor and decoder; queued blocks of
+    /// the old branch dropped, decoded or not), move the state and the head back to `to`
+    /// (`Tree.checkout`: changeset unwind; `setHead`: canonical index; the replaced blocks
+    /// stay stored as side blocks until a finalization prunes them), reset the queue cursors
+    /// (`put_next` and the decoder's `dec_next` = `to + 1`), restart. Call on the thread that
+    /// drives the store. Decoded blocks of the old branch stay in their chunk arenas (the
+    /// tree may still reference executed ones) until `finalize` frees the arena.
     pub fn rewind(self: *Pipeline, to: Hash) !void {
-        self.stop();
+        self.stop(); // joins the executor and the decoder
         if (self.failure() != null) return error.PipelineFailed;
         const t = self.tree;
         const h = (t.header(to) orelse return error.UnknownBlock).*;
@@ -232,6 +235,7 @@ pub const Pipeline = struct {
         self.qbytes = 0;
         self.put_next = h.number + 1;
         self.put_hash = to;
+        self.dec_next = h.number + 1; // else the decoder waits for a number past the new blocks
         self.exec = .{ .earliest = self.exec.earliest, .number = h.number, .hash = to, .time = h.timestamp };
         self.stopping = false;
         self.closing = false;
@@ -480,8 +484,10 @@ pub const Pipeline = struct {
         defer self.chunk_mu.unlock(self.io);
         if (self.chunks.items.len > 0) {
             const c = &self.chunks.items[self.chunks.items.len - 1];
-            if (n < c.first + self.opts.chunk_blocks) {
-                c.last = n;
+            // After a `rewind`, numbers repeat: never lower `last` (an arena is freed once its
+            // `last` is below the tree's root, and it may hold higher blocks of the old branch).
+            if (n >= c.first and n < c.first + self.opts.chunk_blocks) {
+                c.last = @max(c.last, n);
                 return c.arena.allocator();
             }
         }
@@ -709,6 +715,12 @@ const TestChain = struct {
     rlps: [][]const u8,
 
     fn init(n: usize) !TestChain {
+        return initFork(n, n + 1, 0);
+    }
+
+    /// The same blocks below `fork_at`; from it on the withdrawals carry `salt` more gwei
+    /// (another branch: other states, other hashes).
+    fn initFork(n: usize, fork_at: usize, salt: u64) !TestChain {
         const gpa = testing.allocator;
         var c: TestChain = .{ .arena = .init(gpa), .headers = undefined, .rlps = undefined };
         errdefer c.arena.deinit();
@@ -738,7 +750,7 @@ const TestChain = struct {
             if (i > 0) {
                 const parent = c.headers[i - 1];
                 const to: P.Address = @splat(@as(u8, @truncate(i % 7)) + 1);
-                const gwei: u64 = 1000 + i;
+                const gwei: u64 = 1000 + i + (if (i >= fork_at) salt else 0);
                 var w_raw: std.ArrayList(u8) = .empty;
                 const m = try rlp.beginList(&w_raw, ar);
                 try rlp.appendUint(&w_raw, ar, @as(u64, i));
@@ -1007,6 +1019,92 @@ test "pipeline: decode failures (decoder thread) stop the pipeline at the parent
         try expectAt(&n, &c, 19);
         n.close();
     }
+}
+
+/// `on_commit` hook that holds the executor after block `at` (once) until the pipeline stops.
+const Hold = struct {
+    pl: ?*Pipeline = null,
+    at: u64,
+    held: std.atomic.Value(bool) = .init(false),
+
+    fn hook(ctx: ?*anyopaque, number: u64) void {
+        const h: *Hold = @ptrCast(@alignCast(ctx.?));
+        if (number != h.at or h.held.load(.acquire)) return;
+        h.held.store(true, .release);
+        const p = h.pl.?;
+        while (true) {
+            p.lock();
+            const s = p.stopping;
+            p.unlock();
+            if (s) return;
+            testing.io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+    }
+};
+
+test "pipeline: rewind while the decoder holds decoded blocks of the old branch" {
+    var a = try TestChain.init(40);
+    defer a.deinit();
+    var b = try TestChain.initFork(40, 19, 7); // another block 19 and branch
+    defer b.deinit();
+    try testing.expectEqualSlices(u8, &a.headers[18].hash, &b.headers[18].hash);
+    try testing.expect(!std.mem.eql(u8, &a.headers[19].hash, &b.headers[19].hash));
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [128]u8 = undefined;
+    var n: Node = .{ .path = try std.fmt.bufPrintSentinel(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0) };
+    var hold: Hold = .{ .at = 20 };
+    // Small arenas: the old branch's decoded blocks span several chunks.
+    try n.open(&a, .{ .on_commit = Hold.hook, .on_commit_ctx = &hold, .chunk_blocks = 4, .finalize_every = 8, .finalize_lag = 4 });
+    defer n.closeIfOpen();
+    hold.pl = n.pl;
+    try n.pl.start();
+    const s = n.pl.store();
+    for (1..31) |i| try s.put(i, a.headers[i].hash, a.rlps[i]);
+    // The executor sits after block 20; the decoder runs ahead through 21..30 (old branch).
+    const deadline = nowMs() + 20_000;
+    while (true) {
+        n.pl.lock();
+        const dn = n.pl.dec_next;
+        n.pl.unlock();
+        if (hold.held.load(.acquire) and dn == 31) break;
+        if (nowMs() > deadline) return error.Timeout;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expectEqual(@as(u64, 20), n.pl.head().number);
+    {
+        n.pl.lock();
+        defer n.pl.unlock();
+        const q = n.pl.queue.items[n.pl.qhead..];
+        try testing.expectEqual(@as(usize, 10), q.len);
+        for (q, 21..) |it, i| {
+            try testing.expectEqual(@as(u64, i), it.number);
+            try testing.expect(it.block != null); // decoded, waiting for the executor
+        }
+    }
+    // The network switched to branch b at 19: undo 19..20 (executed), drop 21..30 (decoded).
+    try n.pl.rewind(a.headers[18].hash);
+    try testing.expectEqual(@as(u64, 18), n.pl.head().number);
+    try testing.expectEqual(@as(u64, 18), s.head().?.number);
+    try testing.expectEqualSlices(u8, &a.headers[18].hash, &s.head().?.hash);
+    for (19..41) |i| try s.put(i, b.headers[i].hash, b.rlps[i]);
+    while (n.pl.head().number < 40) {
+        if (n.pl.failure() != null) return error.PipelineFailed;
+        if (nowMs() > deadline) {
+            n.pl.stop();
+            return error.Timeout; // e.g. the decoder still waiting for a number of the old branch
+        }
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    if (n.pl.finish() != null) return error.PipelineFailed;
+    try testing.expectEqual(@as(u64, 1), n.pl.stats.rewinds);
+    try testing.expect(n.pl.stats.fc_updates >= 2 and n.pl.stats.chunks_freed >= 2);
+    try expectAt(&n, &b, 40);
+    // The old branch's executed blocks are side blocks (pruned once finalized past them).
+    const r = try chaindb.Reader.begin(&n.db);
+    defer r.end();
+    try testing.expect(try r.hasBlock(&a.headers[20].hash) or n.tree.pruned > 0);
+    try testing.expectEqualSlices(u8, &b.headers[20].hash, &(try r.canonicalHash(20)).?);
 }
 
 test "serving: Status announces the executed head; headers/bodies/receipts from the chain DB; BlockRangeUpdate" {

@@ -1251,7 +1251,16 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    progress). In follow mode the unconfirmed-tail dissent logic drops instead of banning. `pipeline.zig` (+, additive):
    `Pipeline.rewind(F)` = stop (queue dropped) → `Tree.checkout(F)` (changeset unwind) → `Tree.setHead(F)` (canonical
    index + tx index rewritten; the replaced blocks stay stored as side blocks, pruned once finalized) → restart, `put`
-   at F + 1; `Stats.rewinds`. `zest-p2p-sync --follow 1` drives both (`reorg …` line, summary: reorgs / deepest /
+   at F + 1; `Stats.rewinds`. With agent 29's decoder thread (merged later) `rewind` must also reset the decoder's
+   cursor `dec_next` = F + 1 (`stop` joins both threads and the queue — decoded or not — is dropped): without it the
+   decoder waited for a number past the new branch and the executor for a decoded block forever (the hand-off test
+   timed out on the merged tree). `chunkFor` no longer lowers a chunk arena's `last` when numbers repeat after a
+   rewind. Unit test "pipeline: rewind while the decoder holds decoded blocks of the old branch": executor held after
+   block 20 by an `on_commit` hook, the decoder runs ahead through 21..30 of branch a (all decoded, asserted), rewind to
+   18, branch b (other block 19) 19..40 executed, head = b's 40 with `expectAt` (roots, `chaindb.verify`, every block
+   byte-equal), 1 rewind, arenas freed across the old/new numbers. Mutation: no `dec_next` reset → that test and the
+   hand-off test both time out; `chunkFor` lowering `last` again → not caught (benign today: a lowered value is a
+   new-branch number that later blocks raise before the root can pass it; kept as a defensive fix). `zest-p2p-sync --follow 1` drives both (`reorg …` line, summary: reorgs / deepest /
    rewinds / deep forks). Test: step 5 of the hand-off test now has the new peers serve a *different* block 320 and its
    branch to 340 (other prev_randao, other hashes), after a restart at our 320: exactly one reorg, one rewind, head =
    the new branch's 340 with every check of `expectNode` against the new chain. **Mutations**: M4 `rewind` without the
