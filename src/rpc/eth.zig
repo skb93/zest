@@ -127,7 +127,7 @@ pub const Options = struct {
 /// Limits of the user port (no authentication): request body and JSON-RPC
 /// shape. The Engine API port: 64 MiB, `jsonrpc.engine_limits` (1024 / 128).
 pub const user_max_body: usize = 5 << 20;
-pub const user_limits: rpc.Limits = .{ .max_batch = 100, .max_depth = 32 };
+pub const user_limits: rpc.Limits = .{ .max_batch = 100, .max_depth = 32, .max_values = 50_000 };
 
 fn nowNs(io: std.Io) i96 {
     return std.Io.Clock.awake.now(io).nanoseconds;
@@ -797,10 +797,45 @@ fn getBlockReceipts(n: *Node, ar: Allocator, params: []const json.Value) !Outcom
 
 // --- eth_getLogs -----------------------------------------------------------------
 
+/// eth_getLogs filter size (go-ethereum's limits): addresses, and alternatives per topic
+/// position. Without them one 5 MiB request named ~110k addresses and cost a keccak per address
+/// per block under the node mutex (~73 ms/block, ~12 min over 10,000 blocks: security review S8).
+pub const max_filter_addresses = 1000;
+/// eth_feeHistory reward percentiles per request (go-ethereum `maxQueryLimit`).
+pub const max_reward_percentiles = 100;
+pub const max_filter_alternatives = 1000;
+
+/// The (≤ 3) bloom bytes / bits one value sets: computed once per filter, not per block.
+const BloomProbe = struct {
+    n: u8 = 0,
+    at: [3]u8 = undefined,
+    mask: [3]u8 = undefined,
+
+    fn of(data: []const u8) BloomProbe {
+        var b: blk.Bloom = @splat(0);
+        blk.addToBloom(&b, data);
+        var p: BloomProbe = .{};
+        for (b, 0..) |x, i| if (x != 0) {
+            p.at[p.n] = @intCast(i);
+            p.mask[p.n] = x;
+            p.n += 1;
+        };
+        return p;
+    }
+
+    fn in(p: *const BloomProbe, bloom: *const blk.Bloom) bool {
+        for (p.at[0..p.n], p.mask[0..p.n]) |i, m| if (bloom[i] & m != m) return false;
+        return true;
+    }
+};
+
 const Filter = struct {
     addresses: []const Address,
     /// Per position: null = any, else one of these.
     topics: []const ?[]const Hash,
+    /// Bloom probes of `addresses` / `topics` (same shapes).
+    address_probes: []const BloomProbe = &.{},
+    topic_probes: []const ?[]const BloomProbe = &.{},
 
     fn matches(f: *const Filter, l: *const state_mod.Log) bool {
         if (f.addresses.len > 0) {
@@ -824,15 +859,15 @@ const Filter = struct {
 
     /// The block's bloom may contain a matching log.
     fn mayMatch(f: *const Filter, bloom: *const blk.Bloom) bool {
-        if (f.addresses.len > 0) {
-            for (f.addresses) |a| {
-                if (bloomHas(bloom, &a)) break;
+        if (f.address_probes.len > 0) {
+            for (f.address_probes) |*p| {
+                if (p.in(bloom)) break;
             } else return false;
         }
-        for (f.topics) |want| {
+        for (f.topic_probes) |want| {
             const set = want orelse continue;
-            for (set) |h| {
-                if (bloomHas(bloom, &h)) break;
+            for (set) |*p| {
+                if (p.in(bloom)) break;
             } else return false;
         }
         return true;
@@ -851,7 +886,10 @@ fn parseFilter(ar: Allocator, o: json.ObjectMap) !?Filter {
     if (o.get("address")) |a| switch (a) {
         .null => {},
         .string => try addrs.append(ar, addressParam(a) orelse return null),
-        .array => |l| for (l.items) |x| try addrs.append(ar, addressParam(x) orelse return null),
+        .array => |l| {
+            if (l.items.len > max_filter_addresses) return null;
+            for (l.items) |x| try addrs.append(ar, addressParam(x) orelse return null);
+        },
         else => return null,
     };
     var topics: std.ArrayList(?[]const Hash) = .empty;
@@ -871,6 +909,7 @@ fn parseFilter(ar: Allocator, o: json.ObjectMap) !?Filter {
                         try topics.append(ar, null);
                         continue;
                     }
+                    if (alts.items.len > max_filter_alternatives) return null;
                     const set = try ar.alloc(Hash, alts.items.len);
                     for (alts.items, set) |y, *h| h.* = hashParam(y) orelse return null;
                     try topics.append(ar, set);
@@ -880,7 +919,15 @@ fn parseFilter(ar: Allocator, o: json.ObjectMap) !?Filter {
         },
         else => return null,
     };
-    return .{ .addresses = addrs.items, .topics = topics.items };
+    const aps = try ar.alloc(BloomProbe, addrs.items.len);
+    for (addrs.items, aps) |*a, *p| p.* = .of(a);
+    const tps = try ar.alloc(?[]const BloomProbe, topics.items.len);
+    for (topics.items, tps) |t, *tp| tp.* = if (t) |set| blk2: {
+        const ps = try ar.alloc(BloomProbe, set.len);
+        for (set, ps) |*h, *p| p.* = .of(h);
+        break :blk2 ps;
+    } else null;
+    return .{ .addresses = addrs.items, .topics = topics.items, .address_probes = aps, .topic_probes = tps };
 }
 
 /// Block number of a filter bound (hash strings are not accepted).
@@ -1012,6 +1059,10 @@ fn feeHistory(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
     if (params.len == 3 and params[2] != .null) {
         if (params[2] != .array) return bad();
         const items = params[2].array.items;
+        // go-ethereum's maxQueryLimit. Unbounded, ~1.3M percentiles in a 5 MiB body made every
+        // block of the range allocate 32 B + print ~4 B per percentile: ~1.5 GiB for 8 blocks,
+        // ~190 GiB for 1,024 (security review S9).
+        if (items.len > max_reward_percentiles) return badMsg(try std.fmt.allocPrint(ar, "invalid reward percentile: over the query limit {d}", .{max_reward_percentiles}));
         pcts = try ar.alloc(f64, items.len);
         for (items, pcts, 0..) |x, *p, i| {
             p.* = switch (x) {
@@ -2087,5 +2138,62 @@ test "eth: header fields per fork (Shanghai 17, Cancun 20, Prague 21 fields)" {
         try testing.expectEqual(!l.no_req, v.object.get("requestsHash") != null);
         for ([_][]const u8{ "parentBeaconBlockRoot", "blobGasUsed", "excessBlobGas" }) |k| try testing.expectEqual(!l.no_blob, v.object.get(k) != null);
         try testing.expect(v.object.get("withdrawalsRoot") != null and v.object.get("baseFeePerGas") != null);
+    }
+}
+
+test "eth: getLogs filter size capped, bloom probes match bloomHas (security review S8)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    // Probes agree with the per-call bloom test, both ways.
+    var bloom: blk.Bloom = @splat(0);
+    const a1: Address = @splat(0x11);
+    const t1: Hash = @splat(0x22);
+    blk.addToBloom(&bloom, &a1);
+    blk.addToBloom(&bloom, &t1);
+    for (0..200) |i| {
+        var x: Hash = @splat(@intCast(i));
+        x[0] ^= 0x5a;
+        try testing.expectEqual(bloomHas(&bloom, &x), BloomProbe.of(&x).in(&bloom));
+        try testing.expectEqual(bloomHas(&bloom, x[0..20]), BloomProbe.of(x[0..20]).in(&bloom));
+    }
+    try testing.expect(BloomProbe.of(&a1).in(&bloom) and BloomProbe.of(&t1).in(&bloom));
+    // Sizes: 1000 addresses / alternatives parse, 1001 are -32602.
+    for ([_]usize{ 1000, 1001 }) |count| for ([_]bool{ false, true }) |as_topic| {
+        var txt: std.ArrayList(u8) = .empty;
+        try txt.appendSlice(ar, if (as_topic) "{\"topics\":[[" else "{\"address\":[");
+        for (0..count) |i| {
+            if (i > 0) try txt.append(ar, ',');
+            if (as_topic) try txt.print(ar, "\"0x{x:0>64}\"", .{i}) else try txt.print(ar, "\"0x{x:0>40}\"", .{i});
+        }
+        try txt.appendSlice(ar, if (as_topic) "]]}" else "]}");
+        const v = try json.parseFromSliceLeaky(json.Value, ar, txt.items, .{});
+        const f = try parseFilter(ar, v.object);
+        try testing.expectEqual(count <= 1000, f != null);
+        if (f) |ff| {
+            try testing.expectEqual(ff.addresses.len, ff.address_probes.len);
+            try testing.expectEqual(ff.topics.len, ff.topic_probes.len);
+        }
+    };
+}
+
+test "eth: feeHistory percentile count capped (security review S9)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var t: TestChain = undefined;
+    try testChain(&t, ar);
+    defer t.deinit();
+    const h = handler(t.n);
+    for ([_]usize{ 100, 101 }) |count| {
+        var p: std.ArrayList(u8) = .empty;
+        try p.appendSlice(ar, "[\"0x3\",\"latest\",[");
+        for (0..count) |i| try p.appendSlice(ar, if (i == 0) "50" else ",50");
+        try p.appendSlice(ar, "]]");
+        if (count <= max_reward_percentiles) {
+            const r = try rpcResult(ar, h, "eth_feeHistory", p.items);
+            try testing.expectEqual(@as(usize, 3), r.object.get("reward").?.array.items.len);
+            try testing.expectEqual(count, r.object.get("reward").?.array.items[0].array.items.len);
+        } else try expectCode(ar, h, "eth_feeHistory", p.items, rpc.invalid_params);
     }
 }

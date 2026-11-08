@@ -73,6 +73,10 @@ mainnet last, and mainnet only as a non-validating follower.
 - [x] Fuzz every network-facing decoder (11-08: 12 `zest-fuzz` targets — Snappy, RLPx handshake + frames,
       discv4, ENR, p2p/eth messages, ForkID, JSON-RPC, JWT, HTTP, newPayload, block RLP; 2 pre-auth HTTP crashes,
       Snappy over-allocation, BlockBodies padding, ForkID rule 1a fixed; HANDOFF "Network-facing decoders")
-- [ ] External-style security review of p2p/RPC/engine attack surface; JSON-RPC batch-size / nesting caps;
+- [~] External-style security review of p2p/RPC/engine attack surface (11-08, agent 33:
+      `SECURITY-REVIEW-2026-11.md`, PoCs in `zig build secpoc`; fixed: HTTP connection cap + read deadlines,
+      discv4 Neighbors flood, per-IP/24 dial limits, getLogs filter size, feeHistory percentiles, JSON value
+      cap; open: sync anchoring (S6/S7), tx pool flooding (S2), eth_call State-arena growth (S3), user RPC on
+      the engine mutex (S4)); JSON-RPC batch-size / nesting caps ✅ (agent 22);
       re-fuzz decoders the peer manager / downloader / user RPC add (snap/1, receipts, tx gossip)
 - [ ] Release build, reproducible version string, upgrade notes

@@ -69,8 +69,14 @@ pub const Config = struct {
     ping_timeout_ms: i64 = 20_000,
     max_timeouts: u32 = 3,
     evict_score: i32 = -20,
-    /// Loopback/private endpoints allowed (tests only).
+    /// Loopback/private endpoints allowed (tests only; also lifts the per-IP / per-/24 limits
+    /// below, since test peers all live on 127.0.0.1).
     allow_private: bool = false,
+    /// Dials + sessions at once to one IPv4 address, and to one /24 (security review S6: one
+    /// host with many node keys could otherwise take every slot — an eclipse that makes the
+    /// downloader's two-peer confirmation meaningless).
+    max_per_ip: u32 = 1,
+    max_per_subnet: u32 = 2,
     /// Accept a Status fork id whose hash is any fork hash of `net.schedule` (nodes of the same
     /// chain on an older schedule), not only an EIP-2124 `ok`.
     accept_chain_forks: bool = true,
@@ -392,10 +398,25 @@ pub const Manager = struct {
         }
     }
 
+    /// May one more dial go to `ip` (per-IP / per-/24 limits over dials + sessions)?
+    fn ipRoom(self: *const Manager, ip: v4.Ip) bool {
+        if (self.cfg.allow_private or ip.len != 4) return true;
+        var same_ip: u32 = 0;
+        var same_net: u32 = 0;
+        for (self.cands.values()) |o| {
+            if (o.state != .dialing and o.state != .connected) continue;
+            if (o.node.ip.len != 4 or !std.mem.eql(u8, o.node.ip.b[0..3], ip.b[0..3])) continue;
+            same_net += 1;
+            if (o.node.ip.b[3] == ip.b[3]) same_ip += 1;
+        }
+        return same_ip < self.cfg.max_per_ip and same_net < self.cfg.max_per_subnet;
+    }
+
     fn pickCandidate(self: *Manager, now: i64) ?usize {
         var best: ?usize = null;
         for (self.cands.values(), 0..) |c, i| {
             if (c.state != .idle) continue;
+            if (!self.ipRoom(c.node.ip)) continue;
             if (c.attempts > 0 and (now < c.next_dial_ms or now - c.last_dial_ms < self.cfg.redial_min_ms)) continue;
             if (c.attempts == 0) return i; // fresh first, in discovery order
             if (best == null or c.next_dial_ms < self.cands.values()[best.?].next_dial_ms) best = i;
@@ -1094,4 +1115,42 @@ test "manager: request timeout, max timeouts → drop; dial budget" {
     }
     m.stop();
     try testing.expect(m.stats.attempts <= 2);
+}
+
+test "manager: at most max_per_ip / max_per_subnet dials + sessions per address (security review S6)" {
+    // Before the fix the candidate pick ignored addresses: ten node keys on one host could be
+    // dialled into all ten session slots.
+    var chain = try testpeer.Chain.init(testing.allocator, 2);
+    defer chain.deinit();
+    const m = try Manager.init(testing.allocator, testing.io, .{ .net = chain.network(), .sk = @splat(0x31) });
+    defer m.deinit();
+    const ips = [_][4]u8{ .{ 1, 2, 3, 4 }, .{ 1, 2, 3, 4 }, .{ 1, 2, 3, 5 }, .{ 1, 2, 3, 6 }, .{ 5, 6, 7, 8 } };
+    for (ips, 0..) |ip, i| {
+        var id: secp.PublicKey = @splat(0x5a);
+        id[0] = @intCast(i + 1);
+        try testing.expect(m.addCandidate(.{ .ip = .v4(ip), .udp = 0, .tcp = @intCast(30303 + i), .id = id }, 1));
+    }
+    m.lock();
+    defer m.unlock();
+    const now = m.nowMs();
+    var picked: [4]usize = undefined;
+    var n: usize = 0;
+    while (m.pickCandidate(now)) |i| {
+        try testing.expect(n < picked.len);
+        picked[n] = i;
+        n += 1;
+        m.cands.values()[i].state = .dialing; // as `tick` does
+    }
+    // 1.2.3.4 once (not twice), one more of 1.2.3.0/24 (2 per /24), and 5.6.7.8.
+    try testing.expectEqual(@as(usize, 3), n);
+    var in_net: usize = 0;
+    for (picked[0..n]) |i| {
+        const ip = m.cands.values()[i].node.ip;
+        if (ip.b[0] == 1) in_net += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), in_net);
+    // A session ending frees its address again.
+    m.cands.values()[picked[0]].state = .idle;
+    m.cands.values()[picked[0]].attempts = 0;
+    try testing.expect(m.pickCandidate(now) != null);
 }

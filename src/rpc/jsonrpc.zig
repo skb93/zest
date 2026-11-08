@@ -93,6 +93,10 @@ pub const Limits = struct {
     max_batch: usize = std.math.maxInt(usize),
     /// Nesting depth of arrays/objects in the body (-32600 above it).
     max_depth: usize = std.math.maxInt(usize),
+    /// JSON values in the body (counted before parsing: commas + containers + 1). std.json
+    /// turns a body of small values into ~200x its size (a 5 MiB `[0,0,…]` → ~1 GiB) before any
+    /// check can run (security review S10).
+    max_values: usize = std.math.maxInt(usize),
 };
 
 /// Engine API port (authenticated, a CL): generous but finite.
@@ -101,7 +105,14 @@ pub const engine_limits: Limits = .{ .max_batch = 1024, .max_depth = 128 };
 /// Is the JSON nesting depth of `body` at most `max`? (Bytes inside strings
 /// are skipped; malformed JSON is left to the parser.)
 pub fn depthWithin(body: []const u8, max: usize) bool {
+    return shapeWithin(body, max, std.math.maxInt(usize));
+}
+
+/// `depthWithin` and at most `max_values` JSON values (an upper bound: every value but the
+/// first of a container follows a comma, every container is one value).
+pub fn shapeWithin(body: []const u8, max: usize, max_values: usize) bool {
     var depth: usize = 0;
+    var values: usize = 1;
     var in_str = false;
     var i: usize = 0;
     while (i < body.len) : (i += 1) {
@@ -115,10 +126,13 @@ pub fn depthWithin(body: []const u8, max: usize) bool {
             '[', '{' => {
                 depth += 1;
                 if (depth > max) return false;
+                values += 1;
             },
             ']', '}' => depth -|= 1,
+            ',' => values += 1,
             else => {},
         }
+        if (values > max_values) return false;
     }
     return true;
 }
@@ -130,6 +144,7 @@ pub fn handle(ar: Allocator, body: []const u8, h: Handler) Allocator.Error!?[]co
 /// `handle` with explicit `Limits`.
 pub fn handleLimited(ar: Allocator, body: []const u8, h: Handler, lim: Limits) Allocator.Error!?[]const u8 {
     if (!depthWithin(body, lim.max_depth)) return try errorResponse(ar, .null, .{ .code = invalid_request, .message = "nesting too deep" });
+    if (!shapeWithin(body, std.math.maxInt(usize), lim.max_values)) return try errorResponse(ar, .null, .{ .code = invalid_request, .message = "too many values" });
     const v = json.parseFromSliceLeaky(json.Value, ar, body, .{ .duplicate_field_behavior = .use_last }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return try errorResponse(ar, .null, .{ .code = parse_error }),
@@ -335,4 +350,24 @@ test "jsonrpc: limits (batch size, nesting depth)" {
     try testing.expect(depthWithin("[[[[[[[[[]]]]]]]]]", 9));
     // Defaults (`handle`): no limit.
     try testing.expect(std.mem.indexOf(u8, (try handle(ar, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test_count\",\"params\":[[[[[[1]]]]]]}", e.handler())).?, "\"result\":1") != null);
+}
+
+test "jsonrpc: value-count limit before parsing (security review S10)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    try std.testing.expect(shapeWithin("[1,2,3]", 8, 4));
+    try std.testing.expect(!shapeWithin("[1,2,3,4]", 8, 4));
+    try std.testing.expect(shapeWithin("[\",,,,\"]", 8, 2)); // commas inside strings do not count
+    try std.testing.expect(shapeWithin("{\"a\":[1]}", 8, 3));
+    try std.testing.expect(!shapeWithin("{\"a\":[1,2]}", 8, 3));
+    const h: Handler = .{ .ctx = undefined, .call = struct {
+        fn f(_: *anyopaque, _: Allocator, _: []const u8, _: []const json.Value) Outcome {
+            return .{ .result = "1" };
+        }
+    }.f };
+    const ok = (try handleLimited(ar, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"params\":[1,2]}", h, .{ .max_values = 7 })).?;
+    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1}", ok);
+    const no = (try handleLimited(ar, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"params\":[1,2,3]}", h, .{ .max_values = 7 })).?;
+    try std.testing.expect(std.mem.indexOf(u8, no, "too many values") != null);
 }

@@ -17,6 +17,7 @@ const http = std.http;
 const Allocator = std.mem.Allocator;
 const jwt = @import("jwt.zig");
 const rpc = @import("jsonrpc.zig");
+const TimedReader = @import("../p2p/session.zig").TimedReader;
 
 pub const Options = struct {
     address: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(8551) },
@@ -29,6 +30,14 @@ pub const Options = struct {
     limits: rpc.Limits = .{},
     /// Unix time in seconds (tests inject a fixed clock); null = the real clock.
     now: ?*const fn () i64 = null,
+    /// Connections served at once; one more is accepted and closed right away. Each
+    /// connection is a thread (256 MiB stack reservation) and 128 KiB of buffers, and nothing
+    /// about it is authenticated before its first head arrives (security review S1).
+    max_connections: usize = 64,
+    /// A request's head and body must arrive within this many ms of its first byte.
+    request_timeout_ms: i64 = 30_000,
+    /// A connection with no request in progress is closed after this many ms (keep-alive idle).
+    idle_timeout_ms: i64 = 120_000,
 };
 
 const ip6_loopback = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
@@ -44,6 +53,8 @@ pub const Stats = struct {
     connections: std.atomic.Value(usize) = .init(0),
     requests: std.atomic.Value(usize) = .init(0),
     unauthorized: std.atomic.Value(usize) = .init(0),
+    /// Connections closed at accept because `max_connections` were open.
+    refused: std.atomic.Value(usize) = .init(0),
 };
 
 const Conn = struct {
@@ -74,6 +85,16 @@ pub const Server = struct {
         errdefer gpa.destroy(s);
         var listener = try opts.address.listen(io, .{ .reuse_address = true });
         errdefer listener.deinit(io);
+        // std's `reuse_address` sets SO_REUSEPORT as well as SO_REUSEADDR: any process of the same
+        // user could then bind this port too and get a share of the CL's connections (JWTs,
+        // forged answers) — security review S17. Keep SO_REUSEADDR (TIME_WAIT re-binds), drop
+        // SO_REUSEPORT before anything can join.
+        {
+            const linux = std.os.linux;
+            var zero: i32 = 0;
+            if (linux.errno(linux.setsockopt(listener.socket.handle, linux.SOL.SOCKET, linux.SO.REUSEPORT, @ptrCast(&zero), @sizeOf(i32))) != .SUCCESS)
+                return error.SetSockOptFailed;
+        }
         s.* = .{ .gpa = gpa, .io = io, .opts = opts, .handler = handler, .listener = listener, .port = listener.socket.address.getPort() };
         s.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{s});
         return s;
@@ -117,6 +138,14 @@ pub const Server = struct {
                 return;
             }
             s.reap();
+            s.conns_mutex.lockUncancelable(s.io);
+            const full = s.conns.items.len >= s.opts.max_connections;
+            s.conns_mutex.unlock(s.io);
+            if (full) {
+                _ = s.stats.refused.fetchAdd(1, .monotonic);
+                stream.close(s.io);
+                continue;
+            }
             const c = s.gpa.create(Conn) catch {
                 stream.close(s.io);
                 continue;
@@ -169,10 +198,15 @@ pub const Server = struct {
         defer s.gpa.free(in_buf);
         const out_buf = s.gpa.alloc(u8, 64 << 10) catch return;
         defer s.gpa.free(out_buf);
-        var r = c.stream.reader(s.io, in_buf);
+        // Reads have deadlines (an idle wait, then one per request): a peer that connects and
+        // sends nothing, or a head / body byte by byte, cannot hold the thread forever.
+        var r: TimedReader = .init(s.io, c.stream, in_buf);
         var w = c.stream.writer(s.io, out_buf);
         var hs = http.Server.init(&r.interface, &w.interface);
         while (!s.stopping.load(.acquire)) {
+            r.setTimeout(s.opts.idle_timeout_ms);
+            if (r.interface.bufferedLen() == 0) r.interface.fillMore() catch return;
+            r.setTimeout(s.opts.request_timeout_ms);
             var req = hs.receiveHead() catch return;
             const keep = s.serveOne(&req) catch return;
             if (!keep) return;
@@ -426,4 +460,75 @@ test "server: a head std.http cuts short does not reach HeaderIterator (fuzz reg
     try testing.expectEqualStrings("Bearer a.b.c", authorizationHeader("POST / HTTP/1.1\r\nx\r\nAuthorization:  Bearer a.b.c \r\n\r\n").?);
     try testing.expect(authorizationHeader("POST / HTTP/1.1\r\nauthorization") == null);
     try testing.expect(authorizationHeader("POST / HTTP/1.1\r\nhost: x") == null);
+}
+
+/// Raw TCP connect to the test server (no request sent).
+fn rawConnect(port: u16) !net.Stream {
+    return (net.IpAddress{ .ip4 = net.Ip4Address.loopback(port) }).connect(testing.io, .{ .mode = .stream });
+}
+
+/// Did the server close `s` within `ms`? (poll for readability, then a 0-byte read = EOF)
+fn closedWithin(s: net.Stream, ms: i32) bool {
+    const linux = std.os.linux;
+    var pfd = [1]linux.pollfd{.{ .fd = s.socket.handle, .events = linux.POLL.IN, .revents = 0 }};
+    const rc = linux.poll(&pfd, 1, ms);
+    if (rc == 0) return false;
+    var b: [64]u8 = undefined;
+    const n = linux.recvfrom(s.socket.handle, &b, b.len, 0, null, null);
+    return linux.errno(n) != .SUCCESS or n == 0;
+}
+
+test "server: idle / slow pre-auth connections are capped and timed out (security review S1)" {
+    // Before the fix every accepted connection got its own thread (256 MiB stack reservation)
+    // and blocked in receiveHead forever: N idle sockets = N threads, no limit, no timeout —
+    // a pre-auth slow-loris on the Engine API port (and the unauthenticated user port).
+    const secret: jwt.Secret = @splat(0x42);
+    var dummy: u8 = 0;
+    const h: rpc.Handler = .{ .ctx = &dummy, .call = TestHandler.call };
+    var port: u16 = 49100;
+    const s = while (port < 49110) : (port += 1) {
+        break Server.start(testing.allocator, testing.io, .{ .address = .{ .ip4 = net.Ip4Address.loopback(port) }, .secret = secret, .now = testNow, .max_connections = 4, .request_timeout_ms = 300, .idle_timeout_ms = 400 }, h) catch |e| switch (e) {
+            error.AddressInUse => continue,
+            else => return e,
+        };
+    } else return error.AddressInUse;
+    defer s.stop();
+    var idle: [4]net.Stream = undefined;
+    for (&idle) |*x| x.* = try rawConnect(s.port);
+    defer for (idle) |x| x.close(testing.io);
+    // A slow head: the request line and nothing else.
+    const slow = try rawConnect(s.port);
+    defer slow.close(testing.io);
+    var wb: [64]u8 = undefined;
+    var sw = slow.writer(testing.io, &wb);
+    try sw.interface.writeAll("POST / HTTP/1.1\r\n");
+    try sw.interface.flush();
+    // The fifth / sixth connection is over the cap: closed at once.
+    try testing.expect(closedWithin(slow, 1000));
+    // The idle ones are closed after idle_timeout_ms.
+    for (idle) |x| try testing.expect(closedWithin(x, 2000));
+    // And the server still serves a well-behaved client.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var buf: [256]u8 = undefined;
+    const good = try std.fmt.allocPrint(arena.allocator(), "Bearer {s}", .{try jwt.sign(&buf, &secret, test_now_value)});
+    const c = try Client.connect(testing.allocator, testing.io, .{ .ip4 = net.Ip4Address.loopback(s.port) });
+    defer c.close();
+    const r = try c.post(arena.allocator(), good, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\"}");
+    try testing.expectEqual(@as(u16, 200), r.status);
+}
+
+test "server: a second listener cannot share the port (no SO_REUSEPORT, security review S17)" {
+    var dummy: u8 = 0;
+    const h: rpc.Handler = .{ .ctx = &dummy, .call = TestHandler.call };
+    var port: u16 = 49120;
+    const a = while (port < 49130) : (port += 1) {
+        break Server.start(testing.allocator, testing.io, .{ .address = .{ .ip4 = net.Ip4Address.loopback(port) }, .secret = null }, h) catch |e| switch (e) {
+            error.AddressInUse => continue,
+            else => return e,
+        };
+    } else return error.AddressInUse;
+    defer a.stop();
+    // Before the fix this second start succeeded and the kernel split connections between the two.
+    try testing.expectError(error.AddressInUse, Server.start(testing.allocator, testing.io, .{ .address = .{ .ip4 = net.Ip4Address.loopback(a.port) }, .secret = null }, h));
 }

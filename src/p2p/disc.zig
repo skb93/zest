@@ -17,6 +17,8 @@ const Id = [32]u8;
 
 pub const alpha = 3;
 pub const k = v4.bucket_size;
+/// Nodes taken from the Neighbors answers to one FindNode (a bucket's worth, as go-ethereum).
+pub const k_nodes_per_findnode = k;
 
 pub const Options = struct {
     /// Answer Ping/FindNode/ENRRequest from nodes we never pinged (a listener; tests only).
@@ -40,6 +42,8 @@ pub const Peer = struct {
     findnode_at: i64 = 0,
     neighbors_pkts: u32 = 0,
     last_neighbors_at: i64 = 0,
+    /// Nodes taken from Neighbors since the last FindNode to this peer (≤ k_nodes_per_findnode).
+    findnode_got: u32 = 0,
     enr_req_hash: ?[32]u8 = null,
     enr_req_at: i64 = 0,
     enr: ?enr.Record = null,
@@ -174,6 +178,7 @@ pub const Service = struct {
         if (!p.bonded() or !self.contactable(&p.node)) return;
         _ = try self.send(&p.node, .{ .find_node = .{ .target = target.*, .expiration = self.exp() } });
         p.findnode_at = self.nowMs();
+        p.findnode_got = 0;
     }
 
     pub fn requestEnr(self: *Service, id: *const Id) !void {
@@ -264,6 +269,10 @@ pub const Service = struct {
                 self.stats.neighbors_nodes += x.nodes.len;
                 for (x.nodes) |n| {
                     if (self.peers.count() >= self.opts.max_nodes) break;
+                    // One FindNode is answered with at most a bucket of nodes, however many
+                    // Neighbors packets arrive (else one responder fills `max_nodes`: S5).
+                    if (peer.findnode_got >= k_nodes_per_findnode) break;
+                    peer.findnode_got += 1;
                     const nid = keccak(&n.id);
                     const fresh = !self.peers.contains(nid);
                     const got = try self.addNode(n, false) orelse continue;
@@ -494,4 +503,44 @@ test "unsolicited packets are ignored by an outbound-only service" {
     try c.ping(&nid);
     try testing.expectEqual(@as(u64, 0), c.stats.pkts_out);
     try testing.expectEqual(@as(usize, 0), c.table.len());
+}
+
+test "Neighbors flood: one bonded peer cannot fill the node set (security review S5)" {
+    // Before the fix a bonded node could answer one FindNode with any number of Neighbors
+    // packets within the 10 s window; every node in them was recorded (and put in the table,
+    // unverified) until `max_nodes`, after which nothing else is learnt: one responder could
+    // make every later candidate its own (eclipse).
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const lo: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var a = try Service.init(gpa, io, @splat(0x71), lo, .{ .allow_private = true });
+    defer a.deinit();
+    var b = try Service.init(gpa, io, @splat(0x72), lo, .{ .allow_private = true, .accept_unsolicited = true });
+    defer b.deinit();
+    {
+        const t = try std.Thread.spawn(.{}, serveThread, .{ &b, b.nowMs() + 1200 });
+        defer t.join();
+        const bid = (try a.addNode(.{ .ip = .v4(.{ 127, 0, 0, 1 }), .udp = b.localPort(), .tcp = 0, .id = b.pubkey }, false)).?;
+        try testing.expectEqual(@as(usize, 1), try a.bond(&.{bid}, 1000));
+        try a.findNode(&bid, &a.pubkey);
+    }
+    // B answers the one FindNode with 20 packets of 12 made-up (public) nodes each.
+    const to: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(a.localPort()) };
+    var fake: u16 = 0;
+    for (0..20) |_| {
+        var ns: [12]Node = undefined;
+        for (&ns) |*n| {
+            var id: secp.PublicKey = @splat(0x5a);
+            std.mem.writeInt(u16, id[0..2], fake, .big);
+            n.* = .{ .ip = .v4(.{ 1, 2, @truncate(fake >> 8), @truncate(fake) }), .udp = 30303, .tcp = 30303, .id = id };
+            fake += 1;
+        }
+        var out: [v4.max_packet]u8 = undefined;
+        const e = try v4.encode(&out, &b.sk, .{ .neighbors = .{ .nodes = &ns, .expiration = b.exp() } });
+        try b.sock.send(io, &to, e.bytes);
+    }
+    try a.pollUntil(a.nowMs() + 300);
+    // At most one bucket's worth (k = 16) per FindNode, plus B itself.
+    try testing.expect(a.peers.count() <= 1 + k_nodes_per_findnode);
+    try testing.expect(a.peers.count() < a.opts.max_nodes);
 }
