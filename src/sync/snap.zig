@@ -811,7 +811,10 @@ pub const Syncer = struct {
                         // Only an empty account range (or trie-node answer) says "I lack this root": some
                         // peers (Nethermind, mainnet 11-08) answer storage requests empty in ~20 ms while
                         // serving the root; those empties only cost them score.
-                        if (f.kind == .account or f.kind == .trie) s.stale.put(s.gpa, f.key, {}) catch {};
+                        // An empty answer to a request for an older root (sent before the last pivot
+                        // move) says nothing about the current one.
+                        const current = if (s.pivot) |p| std.mem.eql(u8, &f.root, &p.root) else false;
+                        if ((f.kind == .account or f.kind == .trie) and current) s.stale.put(s.gpa, f.key, {}) catch {};
                         if (f.kind != .storage) s.requeue(&f);
                     },
                     .bad => {
