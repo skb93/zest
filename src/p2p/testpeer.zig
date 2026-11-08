@@ -289,7 +289,7 @@ pub const Server = struct {
         var c = try Conn.accept(gpa, io, &r.interface, &w.interface, self.sk);
         defer c.deinit();
         if (self.opts.behavior == .too_many_peers) {
-            try c.write(proto.MsgId.disconnect, &proto.encodeDisconnect(.too_many_peers));
+            try c.write(proto.MsgId.disconnect, proto.encodeDisconnect(.too_many_peers));
             return;
         }
         if ((try c.read()).code != proto.MsgId.hello) return error.ExpectedHello;

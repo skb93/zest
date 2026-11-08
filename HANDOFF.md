@@ -717,6 +717,66 @@ RLP's `len < 56` long-form rejection fails `rlp` on input 0; accepting short tx 
 Not reported as a bug: Prague MODEXP with a length > 2^32 always fails, though EIP-2565 prices e.g. elen = 2^32,
 blen = mlen = 1 at ~1.1e10 gas — above any block gas limit, so unobservable (the harness caps gas at 2^30).
 
+### Network-facing decoders (P8, 11-08: `test/fuzz/net.zig`, seeds in `test/fuzz/seeds/`)
+Twelve more targets, one per decoder that sees untrusted bytes. Oracles in `ref.zig`: a Snappy decoder written
+from format_description.txt (output grown per element, never sized from the header), EIP-2124 id + validation
+transcribed from the EIP / go-ethereum, `decodePrefixLoose` + `prefixOf` (an accepted EIP-8 message must
+re-encode to a prefix-tree of its RLP: extra list elements dropped, nothing changed; parts a lazy decoder never
+reads need not be well formed, as go-ethereum keeps tails as raw values). Allocation budget: `Target.alloc_ratio`
+/ `alloc_base` cap live bytes per input (`overalloc` verdict); decoders whose inputs the target synthesises
+(snappy, block, p2pmsg) additionally check single allocations / peak bytes against the decoded input's own size.
+| target | what | oracle / invariant |
+|---|---|---|
+| `snappy` | `decodeAlloc` on raw, hand-built (lying headers, all element kinds) and mutated blocks; encode round trips | ref decoder agrees exactly; no allocation > 22 B per input byte |
+| `rlpx` | `parseAuthBody`/`parseAckBody`, `readAuth`/`readAck` through ECIES (EIP-8 + legacy 307/210-byte), `packetLen`, `Handshake.handleAuth`→`handleAck`→`secrets` | fields + `rest` vs ref RLP; any tampered packet rejected; both sides derive equal secrets |
+| `frame` | `Session.seal`/`openHeader`/`openBody`, `Conn.read` over sealed frames with garbage codes / lying Snappy | bit flips → `BadMac`; payload = ref Snappy decode, ≤ `max_payload` |
+| `discv4` | generated packets (all 6 types), byte mutants, re-signed RLP mutants, expiry | round trip; tampered datagrams rejected; accepted ⇒ re-encoding is a prefix of the sent RLP |
+| `enr` | `enr.encode` records with valid/invalid known entries, byte mutants, re-signed content mutants, text form | EIP-778 oracle with a pure-Zig signature check; zest and oracle agree both ways |
+| `p2pmsg` | Hello, Disconnect, Status 68/69, GetBlockHeaders, `requestId`, BlockHeaders → `parseHeader` → `verifyHeaders` (as `Peer.getHeaders`), BlockBodies → `verifyBody` (fixture bodies + 40k-entry bulk bodies) | prefix oracle; Disconnect reason round trip; header field oracle; verifyHeaders vs reference rules; accepted body ⇒ same trie values / ommers / withdrawals; peak memory ≤ bytes + 200 B per gas-allowed tx |
+| `forkid` | random schedules (dups, zeros, ≤ genesis time, u64 max, threshold ±1), heads at fork boundaries | `forks`, `forkId`, `validate` vs the EIP transcription |
+| `jsonrpc` | generated requests/batches (bad versions/ids/params, dup keys, 3000-deep nesting, 300-digit / 1e400 numbers, bad UTF-8/escapes), mutated text | spec oracle: which elements are answered, ids echoed, error codes, handler-call count |
+| `jwt` | `signRaw` tokens with alg variants (none/HS512/dup keys/escaped), iat kinds, wrong keys, mutated text, header prefixes | accepted ⇒ independent base64url + HMAC + iat-window check; genuine fresh tokens accepted |
+| `http` | `Server.serveOne` over in-memory streams (`std.http.Server`), methods, auth variants, CL (lying/huge/dup/negative), chunked, CL+TE, Expect, mutations; `R‖bytes` replays a literal stream | handler runs at most twice per copy of the valid token in the stream; responses start with a status line |
+| `payload` | the 7 EEST `engineNewPayloadV4` params in `seeds/payloads.json` (blobs, requests, 7702, legacy, extraData), JSON-tree and text mutations | `fromJson`/`checkParams`/`toBlock` never crash; ref header RLP hash = blockHash ⇔ not `InvalidBlockHash`; accepted ⇒ versioned hashes, tx bytes, and a getPayload-style re-encoding round-trip to the same block |
+| `block` | `decodeBlock`/`decodeHeader`/`eth.parseHeader` on the 8 blocks in `seeds/blocks.hex` (Prague/Osaka 21-field, Cancun 20-field, a mainnet header + 2 txs of each type), byte + RLP-tree mutants, 20k-entry bulk bodies | accepted ⇒ byte-identical re-encoding; header oracle; no allocation sized by the item count |
+Findings (each with a unit test in the module that fails without the fix; `http` ones also as `regress.zig` cases):
+* **Snappy over-allocation** (`snappy.decodedLen`): the header was trusted up to the caller's limit, so a 4-byte
+  message announcing 16 MiB made `Conn.read` allocate 16 MiB. Now a header above `maxDecodedLen(body) = 22·body`
+  (no element emits more than 64 bytes per 3) is `Corrupt` before any allocation.
+* **HTTP pre-auth crash #1** (`server.serveOne`): std.http (0.17.1) `HeadParser` ends the 21-byte head
+  `"POST  HTTP/1.0\r\nx\r\n\r\n"` 2 bytes early; `Request.iterateHeaders()` then unwraps a missing CRLF (panic in
+  safe builds, UB in ReleaseFast) — reachable by anyone who can connect to the engine port. zest now reads
+  Authorization with its own tolerant scan (`server.authorizationHeader`). Upstream std bug, not reported yet.
+* **HTTP pre-auth crash #2**: a non-POST with a Content-Length/chunked body cut short by EOF: the keep-alive 405 made
+  std's `discardBody` hit `assert(r.state == .ready)`. 405 now closes the connection.
+* **BlockBodies padding** (`eth.verifyBody`): an empty string appended to a body's transactions is an empty trie
+  value (no entry), so the transactions root did not change and the padded body verified. Typed-tx items must now
+  be ≥ 2 bytes with type < 0x7f.
+* **Header kinds** (`eth.parseHeader`): extraData / baseFee / blob gas / beacon root / requests hash were not
+  type-checked (a list extraData was accepted). Now typed as go-ethereum decodes them; gasLimit must fit u64.
+* **ForkID** (`forkid.validate`): with no time forks the sentinel compared the head *time* (go-ethereum: block),
+  accepting a peer whose announced FORK_NEXT the local block had passed (rule 1a); a head of 2^64-1 reached
+  `unreachable`. Both fixed (accept at 2^64-1, as geth).
+* **Disconnect** (`proto.encodeDisconnect`): reasons 0x80–0xff (accepted by `decodeDisconnect`) encoded as invalid
+  RLP `c1 xx`; now a static 2/3-byte table, returning `[]const u8` (callers drop the `&`).
+* Resource limits from the same runs: `Peer.getHeaders` checks `count ≤ limit` before allocating Headers (~200 B
+  each per received byte); `blk.decodeBlock` grows txs/withdrawals per decoded item instead of `count()·400 B`;
+  `eth.verifyBody` allows ≤ `gas_limit / 21000` transactions (16 MiB of `c0` built a 16M-entry trie) and requires
+  withdrawals of exactly 4 fields.
+Not fixed / notes: JSON-RPC has no batch-size or nesting cap (only `max_body` 64 MiB, after JWT — a deeply nested
+64 MiB body costs memory proportional to its depth in std.json); float ids are echoed by value (`1.0` → `1`); `requestId` and
+Disconnect read lazily (trailing garbage after the first element is ignored, as go-ethereum). Harness bugs found on
+the way (aliasing `insert(i, items[i])`, shallow-copied `json.ObjectMap`, `&.{t}` of a temporary) are the
+reason the json/tree mutators copy before inserting.
+Campaign after the fixes (10 min each, seed 23, one core each of 2/10 shared with a gate run; rlpx, discv4, http
+ran before the merge of main 09f43f9, whose changes do not touch their code; 0 failures everywhere): rlpx 2.35M
+(321k full handshakes, 1.0M tampered packets rejected), discv4 1.60M (895k re-signed mutants accepted + prefix-checked),
+enr 1.56M (733k accepted, both-way oracle agreement), frame 15.6M (8.0M frames opened, 6.1M tampered rejected,
+7.5M `Conn.read`), snappy 10.8M (2.1M accepted vs ref, 5.4M round trips), p2pmsg 14.7M (1.1M bulk bodies,
+2.1M accepted bodies, 5.4M headers parsed), forkid 38.1M (610M validations), jsonrpc 11.9M, jwt 95.7M (3.3M
+accepted), http 66.6M (5.0M reached the handler), payload 2.18M (408k accepted + round-tripped, 101k blockHash
+mismatches all InvalidBlockHash), block 2.40M (2.28M blocks re-encoded identically, 3.06M headers).
+
 ## Runner invariants (don't weaken)
 * Every block test ends with: head == `lastblockhash` AND from-scratch root of the final state == head
   state root. The second check caught a deliberately broken rollback (1,190 failures) that the first missed.

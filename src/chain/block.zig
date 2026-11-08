@@ -158,30 +158,31 @@ pub fn decodeBlock(ar: Allocator, raw: []const u8, chain_id: u256) DecodeError!B
     if (try it.count() != 4) return error.InvalidBody;
     const header = try decodeHeader(try nextItem(&it));
 
+    // Grown per decoded tx, not sized from the item count: a block of n empty lists made this
+    // allocate n·@sizeOf(Decoded) (~400 bytes per input byte) before the first tx failed.
     var txs_it = try (try nextItem(&it)).list();
-    const txs = try ar.alloc(txdec.Decoded, try txs_it.count());
-    for (txs) |*t| t.* = try txdec.decode(ar, (try txs_it.next()).?, chain_id);
+    var txs_list: std.ArrayList(txdec.Decoded) = .empty;
+    while (try txs_it.next()) |t| try txs_list.append(ar, try txdec.decode(ar, t, chain_id));
+    const txs = txs_list.items;
 
     var ommers = try (try nextItem(&it)).list();
     if (try ommers.count() != 0) return error.InvalidBody;
 
     var w_it = try (try nextItem(&it)).list();
-    const nw = try w_it.count();
-    const ws = try ar.alloc(Withdrawal, nw);
-    const ws_raw = try ar.alloc([]const u8, nw);
-    for (ws, ws_raw) |*w, *wr| {
-        const wi = (try w_it.next()).?;
-        wr.* = wi.raw;
+    var ws: std.ArrayList(Withdrawal) = .empty;
+    var ws_raw: std.ArrayList([]const u8) = .empty;
+    while (try w_it.next()) |wi| {
         var f = try wi.list();
         if (try f.count() != 4) return error.InvalidBody;
-        w.* = .{
+        try ws.append(ar, .{
             .index = try (try nextItem(&f)).uint(u64),
             .validator_index = try (try nextItem(&f)).uint(u64),
             .address = try fixed(20, try nextItem(&f)),
             .amount_gwei = try (try nextItem(&f)).uint(u64),
-        };
+        });
+        try ws_raw.append(ar, wi.raw);
     }
-    return .{ .header = header, .txs = txs, .withdrawals = ws, .withdrawals_raw = ws_raw };
+    return .{ .header = header, .txs = txs, .withdrawals = ws.items, .withdrawals_raw = ws_raw.items };
 }
 
 // ---------------------------------------------------------------------------
