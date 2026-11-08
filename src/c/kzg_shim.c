@@ -89,3 +89,55 @@ int zest_kzg_full_prove(const uint8_t *blob, const uint8_t z[32], uint8_t commit
         return -1;
     return 0;
 }
+
+/* ------------------------------------------------------------------------------------------
+ * Blob pool (EIP-4844 blob proofs, EIP-7594 cell proofs). These need the full settings:
+ * roots of unity, the Lagrange G1 table, and the FK20 tables for computing cell proofs.
+ * The caller (src/crypto/kzg.zig `ensureFull`) loads them once, before any of these runs.
+ * Return codes: verify → 1 valid, 0 invalid, -1 malformed input (bad point / field element /
+ * cell index); compute → 0 ok, -1 malformed input.
+ * ------------------------------------------------------------------------------------------ */
+
+int zest_kzg_verify_blob_proof_batch(const uint8_t *blobs, const uint8_t *commitments,
+                                     const uint8_t *proofs, uint64_t n) {
+    bool ok = false;
+    C_KZG_RET r = verify_blob_kzg_proof_batch(&ok, (const Blob *)blobs, (const Bytes48 *)commitments,
+                                              (const Bytes48 *)proofs, n, &zest_full_settings);
+    if (r != C_KZG_OK) return -1;
+    return ok ? 1 : 0;
+}
+
+int zest_kzg_verify_blob_proof(const uint8_t *blob, const uint8_t commitment[48], const uint8_t proof[48]) {
+    bool ok = false;
+    C_KZG_RET r = verify_blob_kzg_proof(&ok, (const Blob *)blob, (const Bytes48 *)commitment,
+                                        (const Bytes48 *)proof, &zest_full_settings);
+    if (r != C_KZG_OK) return -1;
+    return ok ? 1 : 0;
+}
+
+/* commitments: one per cell (n), cell_indices: n, cells: n × 2048 bytes, proofs: n × 48. */
+int zest_kzg_verify_cell_proof_batch(const uint8_t *commitments, const uint64_t *cell_indices,
+                                     const uint8_t *cells, const uint8_t *proofs, uint64_t n) {
+    bool ok = false;
+    C_KZG_RET r = verify_cell_kzg_proof_batch(&ok, (const Bytes48 *)commitments, cell_indices,
+                                              (const Cell *)cells, (const Bytes48 *)proofs, n,
+                                              &zest_full_settings);
+    if (r != C_KZG_OK) return -1;
+    return ok ? 1 : 0;
+}
+
+/* cells: NULL or 128 × 2048 bytes out; proofs: NULL or 128 × 48 bytes out (not both NULL). */
+int zest_kzg_compute_cells_and_proofs(const uint8_t *blob, uint8_t *cells, uint8_t *proofs) {
+    return compute_cells_and_kzg_proofs((Cell *)cells, (KZGProof *)proofs, (const Blob *)blob,
+                                        &zest_full_settings) == C_KZG_OK ? 0 : -1;
+}
+
+int zest_kzg_blob_to_commitment(const uint8_t *blob, uint8_t commitment[48]) {
+    return blob_to_kzg_commitment((KZGCommitment *)commitment, (const Blob *)blob, &zest_full_settings) == C_KZG_OK
+               ? 0 : -1;
+}
+
+int zest_kzg_compute_blob_proof(const uint8_t *blob, const uint8_t commitment[48], uint8_t proof[48]) {
+    return compute_blob_kzg_proof((KZGProof *)proof, (const Blob *)blob, (const Bytes48 *)commitment,
+                                  &zest_full_settings) == C_KZG_OK ? 0 : -1;
+}

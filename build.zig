@@ -105,6 +105,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(buildtest);
 
+    const kzgtest = b.addExecutable(.{
+        .name = "zest-kzgtest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/kzgtest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(kzgtest);
+    b.step("kzgtest", "Build only zig-out/bin/zest-kzgtest").dependOn(&b.addInstallArtifact(kzgtest, .{}).step);
+
     const import_tool = b.addExecutable(.{
         .name = "zest-import",
         .root_module = b.createModule(.{
