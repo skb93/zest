@@ -36,7 +36,7 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 |---|---|
 | State | LMDB: flat account/storage tables keyed by hashed address/slot (trie order = snap-sync order); slim account encoding; storage as DUPSORT under the account key; **no leaf nodes stored** |
 | State root | Incremental: only dirty paths re-hashed; branch records persisted only for subtrees with ≥ 64 leaves (3.5 B/leaf), smaller subtrees re-derived from the flat state by range scan; one LMDB write txn per block (abort = exact rollback); per-block changesets for the last 128 blocks (`unwind` = reorg undo; branch records re-derived, not stored) |
-| History | EIP-4444 expiry: keep only recent blocks/receipts (configurable window); no tx-hash index by default |
+| History | Headers, bodies, receipts, canonical + tx-hash index in the state store's LMDB env (one txn per block with its state); side blocks + changesets pruned at finalization; EIP-4444-style receipt/body expiry: planned (policy flag) |
 | Beacon side | Finalized state + recent blocks only; blobs pruned at the 4096-epoch retention boundary |
 | Sync | Checkpoint sync (CL) + snap-style state download (EL) — never full replay from genesis |
 | Execution | Interpreter with per-fork comptime jump tables, stack on a fixed array, gas checked per basic block |
@@ -94,6 +94,12 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    re-execution) and on disk (unwind to the fork point from the per-block changesets, re-execute the other
    branch; fork point at most 128 blocks below the store head, else `error.ReorgTooDeep` with nothing changed).
    `zest-blocktest --db` and `zest-enginetest --db` run every chain on disk this way.
+   ✅ **Chain database + restart recovery** (`src/db/chaindb.zig`, format v3): headers, bodies, receipts (consensus
+   encoding), number → canonical hash, tx hash → (block, index), head/safe/finalized — in the state store's LMDB
+   environment, a block's chain data committed in the *same* transaction as its state. The tree is persisted
+   (side chains included) and `Tree.open` restores it after a restart or crash (state moved to the fork-choice head
+   if needed); finalization prunes changesets and dead side blocks. `zest-crashtest` SIGKILLs a disk node at random
+   points and requires every reopen to be consistent and to finish the chain correctly (HANDOFF item 2b).
    Next: 5b full-state import into the disk store (needs a state bootstrap: snap or a reth export).
 6. 🚧 **devp2p / snap** — ✅ **RLPx groundwork** (`src/p2p/`): secp256k1 node keys, ECDH and recoverable
    signatures (libsecp256k1 `ecdh` + `recovery`), RLPx ECIES (concat KDF/SHA-256, AES-128-CTR,
@@ -283,7 +289,14 @@ cd ../zest-vectors/eest/fixtures/state_tests
 Blockchain tests: `zest-blocktest --fork Osaka|Prague|Cancun [--verify-root] [--db <scratch> [--cold] [--record-min N]] <dir>`
 (`--db` runs on a fresh LMDB store per test; `--cold` drops the cache after every block; `--unwind`
 then undoes the chain block by block from its changesets, checking every earlier header state root).
-`zig build test -Dtest-filter=changesets` runs a subset of the unit tests.
+`zig build test -Dtest-filter=changesets` runs a subset of the unit tests. With `--db` every case ends with a
+check of the chain store through its read APIs (canonical index, blocks by number/hash, receipts + their root,
+receipt by tx hash).
+
+Crash recovery: `zest-crashtest --scratch <dir> [--fork Osaka] [--iters N] [--overlap] [--finalize-lag K] <dir>`
+(per multi-block case: N forked child nodes importing the chain on disk, SIGKILLed after a random delay; each reopen
+must land on a commit the child made, pass `chaindb.verify` + `checkRecords` before and after `Tree.open`, and
+then finish the chain with the fixture's final head and state).
 
 Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague|Cancun [--verify-root] [--negative] [--db <scratch> [--cold] [--record-min N]] <dir>`
 (`--negative` also submits corrupted copies of every valid payload — flipped `blockHash`, dropped / extra /

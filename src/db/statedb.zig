@@ -12,11 +12,18 @@
 //!   undo   block number (8 B, BE)         → changeset (how to undo that block)
 //!   meta   "head"                         → block number ‖ hash ‖ state root
 //!          "version"                      → on-disk format (u32 BE, `format_version`)
+//!          "forkchoice", "chain_base"     → chain pointers (`chaindb.zig`)
+//!   hdr, body, rcpt, blocks, canon, txidx → chain data (`chaindb.zig`), in the
+//!          same environment so a block's chain data and its state commit
+//!          are one LMDB transaction
 //!
 //! Format versions: 1 = no `undo` table, no "version" key (before 2026-11-07);
-//! 2 = changesets + head written on every commit. A version-1 store is
-//! upgraded in place on open (the change is additive; blocks committed
-//! before the upgrade cannot be undone).
+//! 2 = changesets + head written on every commit; 3 = chain tables (2026-11-08).
+//! Versions 1 and 2 are upgraded in place on open (both changes are additive:
+//! blocks committed before an upgrade cannot be undone, and an upgraded
+//! store has no chain data, so `chain.tree.Tree.open` refuses it with
+//! `error.NoChainData`: start it again from a base with `Tree.commitBase`).
+//! A higher version is refused (`error.UnsupportedFormat`).
 //!
 //! Changesets (`undo`): every committed block stores the state before it —
 //! for each changed account its previous value (or "absent"), the previous
@@ -218,7 +225,7 @@ pub const Options = struct {
     lmdb: lmdb.Env.Options = .{},
 };
 
-pub const format_version: u32 = 2;
+pub const format_version: u32 = 3;
 
 /// Present while an overlapped-sync store may be ahead of the disk.
 pub const unsynced_marker = "zest-unsynced";
@@ -286,6 +293,8 @@ pub const Db = struct {
     atrie: lmdb.Dbi,
     strie: lmdb.Dbi,
     undo: lmdb.Dbi,
+    /// Chain tables (`chaindb.zig`).
+    chain: ChainDbis,
     opts: Options,
     txn: ?lmdb.Txn = null,
     /// The open write transaction holds writes (it is no longer the last
@@ -306,6 +315,20 @@ pub const Db = struct {
     /// Its result (heap cell: the thread may outlive a move of `Db`). Sticky:
     /// after a failed sync every write fails.
     sync_rc: *c_int,
+    /// Called around every commit of a transaction that wrote something
+    /// (the crash test records which commits landed).
+    commit_hook: ?CommitHook = null,
+    /// Committed write transactions (diagnostics).
+    commits: u64 = 0,
+
+    pub const ChainDbis = struct { hdr: lmdb.Dbi, body: lmdb.Dbi, rcpt: lmdb.Dbi, blocks: lmdb.Dbi, canon: lmdb.Dbi, txidx: lmdb.Dbi };
+
+    pub const CommitHook = struct {
+        ctx: *anyopaque,
+        /// `landed` false: about to commit (`head` = the head it will hold);
+        /// true: committed (`head` read back from a fresh read transaction).
+        f: *const fn (ctx: *anyopaque, landed: bool, head: ?Head) void,
+    };
 
     pub const Timing = struct {
         applies: u64 = 0,
@@ -325,6 +348,9 @@ pub const Db = struct {
     /// `path` must be an existing directory.
     pub fn open(gpa: Allocator, path: [:0]const u8, opts: Options) !Db {
         std.debug.assert(opts.ref_min >= 2 and opts.record_min >= opts.ref_min);
+        // Killed while the environment was first created: nothing was ever
+        // committed, start fresh (`lmdb.removeUnfinishedCreate`).
+        _ = try lmdb.removeUnfinishedCreate(path);
         // A store left by an overlapped-sync session that did not close
         // cleanly may be ahead of the disk: go back to the older meta page,
         // which always names a durable tree (see "Overlapped commit").
@@ -362,16 +388,24 @@ pub const Db = struct {
             .atrie = try t.openDb("atrie", c),
             .strie = try t.openDb("strie", c),
             .undo = try t.openDb("undo", c),
+            .chain = .{
+                .hdr = try t.openDb("hdr", c),
+                .body = try t.openDb("body", c),
+                .rcpt = try t.openDb("rcpt", c),
+                .blocks = try t.openDb("blocks", c),
+                .canon = try t.openDb("canon", c),
+                .txidx = try t.openDb("txidx", c),
+            },
             .opts = opts,
             .workers = workers,
             .pending = .{ .arena = .init(gpa) },
             .dir = dir,
             .sync_rc = rc,
         };
-        if (try t.get(db.meta, "version")) |v| {
-            if (v.len != 4 or std.mem.readInt(u32, v[0..4], .big) != format_version) return error.UnsupportedFormat;
-        } else {
-            // New store, or version 1 (additive change: upgrade in place).
+        const old: ?u32 = if (try t.get(db.meta, "version")) |v| (if (v.len == 4) std.mem.readInt(u32, v[0..4], .big) else return error.UnsupportedFormat) else null;
+        if (old != null and old.? > format_version) return error.UnsupportedFormat;
+        if (old == null or old.? < format_version) {
+            // New store, or version 1 / 2 (additive changes: upgrade in place).
             var v: [4]u8 = undefined;
             std.mem.writeInt(u32, &v, format_version, .big);
             try t.put(db.meta, "version", &v, 0);
@@ -457,11 +491,55 @@ pub const Db = struct {
 
     fn commitTxn(db: *Db) !void {
         const t = db.txn orelse return;
-        db.txn = null;
         const wrote = db.dirty;
+        const hook = if (wrote) db.commit_hook else null;
+        if (hook) |h| h.f(h.ctx, false, db.getHead() catch null);
+        db.txn = null;
         db.pending.reset();
         try t.commit();
+        if (wrote) db.commits += 1;
         if (db.opts.overlap_sync and wrote) db.startSync();
+        if (hook) |h| {
+            const rt = db.env.begin(true) catch return;
+            defer rt.abort();
+            const v = rt.get(db.meta, "head") catch null;
+            h.f(h.ctx, true, if (v) |x| (if (x.len == 72) Head{ .number = std.mem.readInt(u64, x[0..8], .big), .hash = x[8..40].*, .state_root = x[40..72].* } else null) else null);
+        }
+    }
+
+    /// The open write transaction, for writes outside the state tables
+    /// (chain data, `chaindb.zig`) that must commit with it. Like any first
+    /// write of a transaction it waits for the overlapped sync of the last
+    /// commit, and it marks the transaction as writing (its commit then
+    /// syncs). Call it after the block's `apply`: in a transaction marked
+    /// writing, later roots are computed without the read snapshot
+    /// (correct, single-threaded).
+    pub fn writeTxn(db: *Db) !lmdb.Txn {
+        const t = try db.tx();
+        try db.waitSync();
+        db.dirty = true;
+        return t;
+    }
+
+    /// Commit a transaction that wrote no state (e.g. a fork-choice update);
+    /// one that applied state changes must be committed as a block.
+    pub fn commitWrites(db: *Db) !void {
+        if (db.pending.active) return error.UncommittedBlock;
+        try db.commitTxn();
+    }
+
+    /// Delete the changesets of blocks ≤ `limit` (e.g. the finalized block:
+    /// nothing at or below it is unwound to). In the open write transaction.
+    pub fn pruneChangesetsTo(db: *Db, limit: u64) !void {
+        const t = try db.writeTxn();
+        const c = try t.cursor(db.undo);
+        defer c.close();
+        var it = try c.get(.first, null, null);
+        while (it) |kv| {
+            if (kv.key.len != 8 or std.mem.readInt(u64, kv.key[0..8], .big) > limit) break;
+            try c.del(false);
+            it = try c.get(.next, null, null);
+        }
     }
 
     fn syncMain(env: lmdb.Env, rc: *c_int) void {
@@ -1054,6 +1132,8 @@ pub const Db = struct {
         records_storage: usize,
         changesets: usize,
         bytes: [7]usize, // meta, acct, stor, code, atrie, strie, undo (B-tree pages × page size)
+        /// hdr, body, rcpt, blocks, canon, txidx (B-tree pages × page size)
+        chain_bytes: [6]usize,
         file_bytes: usize, // pages in use × page size
     };
 
@@ -1078,6 +1158,10 @@ pub const Db = struct {
                 6 => s.changesets = st.entries,
                 else => {},
             }
+        }
+        inline for (.{ db.chain.hdr, db.chain.body, db.chain.rcpt, db.chain.blocks, db.chain.canon, db.chain.txidx }, 0..) |d, i| {
+            const st = try t.stat(d);
+            s.chain_bytes[i] = (st.branch_pages + st.leaf_pages + st.overflow_pages) * st.psize;
         }
         s.file_bytes = (db.env.info().last_pgno + 1) * 4096;
         return s;
@@ -2066,6 +2150,18 @@ test "statedb: format version (v1 upgraded in place, unknown versions refused)" 
         const t = try db.tx();
         try testing.expectEqual(format_version, std.mem.readInt(u32, (try t.get(db.meta, "version")).?[0..4], .big));
         _ = try t.del(db.meta, "version", null); // as written by version 1
+        db.dirty = true;
+        try db.commit();
+    }
+    {
+        // Version 2 (no chain tables): upgraded in place too.
+        var db = try Db.open(gpa, path, opts);
+        defer db.close();
+        const t = try db.tx();
+        try testing.expectEqual(format_version, std.mem.readInt(u32, (try t.get(db.meta, "version")).?[0..4], .big));
+        var v: [4]u8 = undefined;
+        std.mem.writeInt(u32, &v, 2, .big);
+        try t.put(db.meta, "version", &v, 0);
         db.dirty = true;
         try db.commit();
     }

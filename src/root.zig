@@ -28,6 +28,7 @@ pub const db = struct {
     pub const lmdb = @import("db/lmdb.zig");
     pub const builder = @import("db/builder.zig");
     pub const statedb = @import("db/statedb.zig");
+    pub const chaindb = @import("db/chaindb.zig");
 };
 pub const p2p = @import("p2p/p2p.zig");
 pub const rpc = struct {

@@ -58,6 +58,20 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(blocktest);
 
+    const crashtest = b.addExecutable(.{
+        .name = "zest-crashtest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/crashtest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(crashtest);
+    // Single-tool steps (each tool compiles the whole library: ~3 min in ReleaseFast on 2 cores).
+    b.step("crashtest", "Build only zig-out/bin/zest-crashtest").dependOn(&b.addInstallArtifact(crashtest, .{}).step);
+    b.step("blocktest", "Build only zig-out/bin/zest-blocktest").dependOn(&b.addInstallArtifact(blocktest, .{}).step);
+
     const enginetest = b.addExecutable(.{
         .name = "zest-enginetest",
         .root_module = b.createModule(.{

@@ -339,6 +339,38 @@ pub fn rollbackToPreviousSnapshot(dir: []const u8) MetaError!?u64 {
     return @min(t0, t1);
 }
 
+/// An environment whose creation was interrupted (process killed inside
+/// the first `mdb_env_open`: LMDB creates `data.mdb`, with MDB_WRITEMAP
+/// extends it to the map size, and only then writes the two meta pages) is
+/// a data file shorter than two meta pages, or one whose first two pages
+/// are still all zero. It never held a commit; LMDB refuses to open it
+/// (MDB_INVALID). Remove it (and the lock file) so the store starts fresh.
+/// Returns whether it did. Found by the crash test (zest-crashtest).
+pub fn removeUnfinishedCreate(dir: []const u8) MetaError!bool {
+    var pbuf: [4096]u8 = undefined;
+    const path = try dataPath(&pbuf, dir, "data.mdb");
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return false;
+    var buf: [2 * 4096]u8 = undefined;
+    const n = std.c.pread(fd, &buf, buf.len, 0);
+    _ = std.c.close(fd);
+    if (n < 0) return error.MetaIo;
+    const got: usize = @intCast(n);
+    // Both meta pages are written by one pwrite, which a SIGKILL can cut
+    // short (the kernel stops between pages): page 0 alone, page 1 missing.
+    const page0_zero = std.mem.allEqual(u8, buf[0..@min(got, 4096)], 0);
+    const psize: usize = if (got >= meta_hdr + meta_len and std.mem.readInt(u32, buf[off_magic..][0..4], .little) == mdb_magic)
+        std.mem.readInt(u32, buf[off_psize..][0..4], .little)
+    else
+        4096;
+    const unfinished = page0_zero or (psize == 4096 and (got < 2 * 4096 or std.mem.allEqual(u8, buf[4096..8192], 0)));
+    if (!unfinished) return false;
+    if (std.c.unlink(path) != 0) return error.MetaIo;
+    removeFile(dir, "lock.mdb");
+    try syncDir(dir);
+    return true;
+}
+
 /// Create `dir/name` if missing and make its existence durable.
 pub fn createDurable(dir: []const u8, name: []const u8) MetaError!void {
     var pbuf: [4096]u8 = undefined;
@@ -413,4 +445,34 @@ test "lmdb: meta layout and previous-snapshot rollback" {
         try t.put(d, "k", &nv, 0);
         try t.commit();
     }
+}
+
+test "lmdb: an interrupted environment creation is removed, a real one never" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [128]u8 = undefined;
+    const dir = std.fmt.bufPrintSentinel(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0) catch unreachable;
+    var fbuf: [256]u8 = undefined;
+    const data = std.fmt.bufPrintSentinel(&fbuf, "{s}/data.mdb", .{dir}, 0) catch unreachable;
+    // Killed after create (empty file) and after the map-size extension (zeros).
+    for ([_]usize{ 0, 1 << 20 }) |len| {
+        const fd = std.c.open(data, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, @as(c_uint, 0o644));
+        try std.testing.expect(fd >= 0);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.ftruncate(fd, @intCast(len)));
+        _ = std.c.close(fd);
+        try std.testing.expect(try removeUnfinishedCreate(dir));
+        try std.testing.expect(!fileExists(dir, "data.mdb"));
+    }
+    // The meta pwrite cut short after page 0.
+    {
+        const env = try Env.open(dir, .{ .map_size = 1 << 24, .no_sync = true, .write_map = false });
+        env.close();
+        const fd = std.c.open(data, .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
+        try std.testing.expectEqual(@as(c_int, 0), std.c.ftruncate(fd, 4096));
+        _ = std.c.close(fd);
+        try std.testing.expect(try removeUnfinishedCreate(dir));
+    }
+    const env = try Env.open(dir, .{ .map_size = 1 << 24, .no_sync = true });
+    env.close();
+    try std.testing.expect(!try removeUnfinishedCreate(dir)); // freshly created, metas written
 }

@@ -9,7 +9,7 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/evm/` | interpreter (`interpreter.zig`), journaled state (`state.zig`), tx processing (`transaction.zig`), precompiles |
 | `src/crypto/` | BN254 (generic tower; `reference` oracle + `fast`), BLS12-381 (blst), KZG (c-kzg shim), P-256 |
 | `src/chain/` | tx decoding + sender recovery (`tx.zig`), header/body decode, validation, block execution (`block.zig`) |
-| `src/db/` | LMDB binding (`lmdb.zig`), stream trie builder with opaque subtrees (`builder.zig`), disk state store (`statedb.zig`) |
+| `src/db/` | LMDB binding (`lmdb.zig`), stream trie builder with opaque subtrees (`builder.zig`), disk state store (`statedb.zig`), chain store in the same env (`chaindb.zig`: headers, bodies, receipts, canonical + tx index, fork choice, pruning) |
 | `src/chain/payload.zig` | Engine API `engine_newPayloadV3` (Cancun) / `V4` (Prague, Osaka): JSON params → payload, payload → block (blockHash + blob versioned hashes), VALID / INVALID / -32602 / -38005 |
 | `src/chain/spec.zig` | `ChainSpec`: chain id + fork schedule (`configAt(timestamp)`), EIP-2124 fork id, built-in `mainnet` and `hoodi`, `fromFixture` (EEST networks), `fromGenesis` (geth `config`) |
 | `src/chain/genesis.zig` | geth `genesis.json` → spec + alloc state + genesis header (go-ethereum `toBlock` rules; Cancun must be active at genesis) |
@@ -37,6 +37,7 @@ zest-blocktest --fork Osaka --witness .                                   # ever
 zest-blocktest --fork Osaka --witness-lazy .                              # same, nothing preloaded (lazy proof reads)
 zest-enginetest --fork Osaka --db /tmp/zet --verify-root .                # engine payloads on disk (reorgs via changesets)
 python3 -I tools/sidechain-fixtures.py blockchain_tests . /tmp/sc --network Osaka   # forked chains from real tests (item 2)
+zest-crashtest --scratch /tmp/zc --fork Osaka [--overlap] [--separate-fc] [--finalize-lag 1] .  # SIGKILL loop (item 2b)
 # engine tests (the same chains fed as engine_newPayloadV4 calls; Cancun payloads V3)
 cd ../zest-vectors/eest/fixtures/blockchain_tests_engine         && ../../../../zest/zig-out/bin/zest-enginetest --fork Prague --verify-root --negative .
 cd ../zest-vectors/eest-develop/fixtures/blockchain_tests_engine && ../../../../zest/zig-out/bin/zest-enginetest --fork Osaka --verify-root --negative .
@@ -109,8 +110,84 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    the side-chain fixtures fail 9,250 / 9,250 blocktest `--db` and 9,247 / 9,250 enginetest `--db` (blocks of
    one branch executed on the other's state: InvalidTransaction; plain EEST is unaffected, it never forks); replay
    committing with `finalizeBlock()` (zero hash) → both fail (`StoreHeadMismatch` at the next checkout); `ChangesetPruned` not mapped → the history test fails (StateStore instead of ReorgTooDeep).
-   Open: `zest-engine`/`Node` (`src/rpc/engine.zig`) has no `--db` yet (see 5c); finer reorgs (keep the
+   Open: `zest-engine`/`Node` (`src/rpc/engine.zig`) has no `--db` yet (see 2b, 5c); finer reorgs (keep the
    changesets of undone blocks to re-apply instead of re-execute); a reorg-depth answer for the Engine API.
+2b. ✅ **Chain database + restart recovery (11-08, agent 20)** — `src/db/chaindb.zig`, `Tree.commitBase` /
+   `commitBlock` / `setForkChoice` / `open` in `src/chain/tree.zig`, `zest-crashtest`.
+   * **Tables** (format version 3; in the state store's LMDB env, see `chaindb.zig` header): `hdr` hash → header
+     RLP; `body` hash → eth/68 BlockBodies entry `[[tx…],[],[withdrawal…]]`; `rcpt` hash → eth/68 Receipts entry
+     (consensus encodings); `blocks` number‖hash → RLP length (every stored block incl. side chains, number
+     order); `canon` number → hash (base..fork-choice head); `txidx` tx hash → block hash‖index (canonical only);
+     `meta/forkchoice` head‖safe‖finalized, `meta/chain_base`. v1/v2 stores upgrade in place (additive), but have
+     no chain data: `Tree.init`/`open` answer `error.NoChainData` (restart from a base with `commitBase`).
+   * **Atomicity**: one env, so `chaindb.putBlock` writes into the block's open write txn (`Db.writeTxn`: waits
+     for the overlapped sync like any first write, marks the txn writing) and `Db.commitBlock` commits state +
+     chain data together. Two envs cannot share a txn, and `overlap_sync`'s recovery rolls back one env's meta
+     page only. Invariant (`chaindb.verify`): the state head is a stored block with the store's root; `canon` =
+     the fork-choice head's branch; `txidx` = exactly its txs. The state may sit on another stored block than the
+     fork-choice head (payload executed before forkchoiceUpdated): `Tree.open` moves it to the head.
+   * **Fork choice**: `setForkChoice(head, safe, fin)` (and `setHead`, `commitBlock(.make_head)` in the block's
+     own txn) rewrites `canon` from the fork point (first already-canonical ancestor) up, dropping the old
+     entries above it and their `txidx` entries, then writes the pointers — one txn. Safe/finalized must be
+     ancestors of the head (`InvalidForkChoice`).
+   * **Restart** (`Tree.open(gpa, spec, st, .{ .keep, .chain })`): root = finalized, or `keep` (default
+     `history` = 128) below min(head, state head), lowered until the state head's branch meets `canon`; every
+     stored block descending from the root is decoded back into the tree (tree-owned arena); `at` = state head;
+     if ≠ head → `checkout(head)` (`repaired`). BLOCKHASH below the root comes from `canon` (`ancestry`).
+   * **Pruning** (when `finalized` moves, in the fork-choice txn): `chaindb.prune` drops stored blocks that can
+     never be canonical (non-canonical at/below finalized, and above it everything not descending from it), and
+     changesets ≤ finalized (`Db.pruneChangesetsTo`; head − history still applies); deferred if the state head
+     would be dropped. The tree drops the same nodes, finalized becomes its root. Canonical receipts are kept
+     (`chaindb.Options.receipts = .keep`, the only policy so far).
+   * **Read APIs** (`chaindb.Reader`, `.of(db)` = the store's txn or `.begin(db)`/`.end()` = a read-only snapshot
+     for another thread): `canonicalHash`, `header`, `block` (by hash, senders recovered), `blockByNumber`,
+     `receipts`, `txLocation`, `receiptByTxHash`, `forkChoice`, `base`.
+   * **Runners**: `zest-blocktest --db` / `zest-enginetest --db` commit through the tree (blocktest: `.make_head`
+     in the block's txn; engine: `commitBlock` then `setHead` = the fcU as its own txn) and end every case with
+     `fixture.checkChainStore` (verify + every canonical block by number/hash re-decoded, receipts root
+     recomputed from the stored receipts, every tx's receipt by hash). `zest-import --chain-db <dir>` stores
+     mainnet blocks for size/time numbers.
+   * **Crash test** (`zest-crashtest --scratch <dir> [--iters N] [--overlap] [--finalize-lag K] <fixtures>`): see
+     the tool header. Kills: timer-based (uniform over the measured base-commit..end window, 1 in 8 over the whole
+     run) and 1 in 4 a self-SIGKILL inside the commit hook right before/after a random commit (the transaction
+     boundaries exactly). Results (11-08, Osaka develop: all 364 cases with ≥ 2 valid blocks; side-chain pairs
+     from `sidechain-fixtures.py`), 8 iterations per case, **0 failures in 24,448 runs (14,614 kills)**:
+     | campaign | runs | killed (self-kills) | killed before the base | reopened 1 commit behind | repaired on open |
+     |---|---|---|---|---|---|
+     | EEST, plain | 2,912 | 1,611 (650) | 400 | 0 | 0 |
+     | EEST, `--overlap` | 2,912 | 1,776 (669) | 924 | 1,137 | 0 |
+     | EEST, `--separate-fc` | 2,912 | 1,541 (666) | 332 | 0 | 311 |
+     | EEST, `--finalize-lag 1` | 2,912 | 1,551 (658) | 359 | 0 | 0 |
+     | side-chain pairs (800) | 6,400 | 3,858 (1,375) | 948 | 0 | 1,325 |
+     | side-chain pairs, `--overlap` (500) | 4,000 | 2,669 (850) | 1,088 | 1,659 | 614 |
+     | side-chain pairs, `--separate-fc --overlap` (300) | 2,400 | 1,608 (500) | 568 | 937 | 564 |
+     (`killed before the base` = the store reopened empty and the parent started it fresh; "finished before the
+     kill" runs are still checked.) Overlap mode reopens exactly one commit behind when the kill came after a
+     commit (`rollbackToPreviousSnapshot`); never 2 (that needs a power loss). **Found by it** (fixed, unit test
+     `lmdb: an interrupted environment creation…`): a process killed inside the *first* `mdb_env_open` leaves a
+     `data.mdb` that LMDB refuses (MDB_INVALID: empty, all-zero after the WRITEMAP extension, or with only meta
+     page 0 when the 2-page pwrite was cut short) and the overlap path's rollback failed on it (MetaIo):
+     `Db.open` now removes such a never-committed file first (`lmdb.removeUnfinishedCreate`).
+     **Mutations**: chain data in its own txn after the state commit → 239 / 364 cases fail
+     (`StateHeadNotStored` before open); canonical index not rewritten on a reorg (`setCanonical` returns when the
+     fork point is below the old top) → the unit test "chain store: …" fails and side-chain `zest-blocktest --db`
+     fails 4,625 / 9,250 (`fixture.checkChainStore`; plain EEST passes: it never reorgs).
+   * **Per-block overhead** (`zest-import --chain-db`, mainnet-50 = 50 blocks / 13,056 txs, real disk): encoded
+     header 644 B, body 160.8 KB, receipts 273.6 KB per block (blooms are 256 B per receipt: ~25 % of that; a
+     bloom-less receipt encoding is the obvious later saving); in the B-trees 440 KB/block (hdr 1.4 K, body
+     162 K, rcpt 276 K, blocks 81 B); the tx index adds an estimated 80–110 B/tx (a 78 B LMDB entry + page
+     slack: ≈ 20–29 KB/block at 260 txs) and `canon` ~50 B/block — estimated, not measured (`zest-import` stores
+     no chain base, so it cannot build the canonical index). Time: the puts ≈ 1.0 ms/block on the critical
+     path (inside the block's commit); a chain-only commit with fsync 3.5 ms/block. In a node the fsync is the
+     state commit's (one txn), so the extra cost is the puts + ~110 more dirty pages to flush.
+   * **For `zest-engine --db`** (`src/rpc/engine.zig`, not touched here): open `statedb.Db`, `st.attach`,
+     `enableTracking`; if `db.getHead()` is null → load the genesis alloc, `commitRoot`, `Tree.commitBase(st,
+     &genesis)`, `Tree.init`; else `Tree.open(gpa, spec, st, .{})` (do not reload the alloc). newPayload VALID →
+     `tree.commitBlock(b, rlp_len, st.last_receipts, .{})` instead of `finalizeBlock` + `add`; forkchoiceUpdated →
+     `tree.setForkChoice(head, safe, finalized)` instead of `setHead` + `n.safe/n.finalized` (it checks the
+     ancestors itself; map `InvalidForkChoice` → -38002, `StateStore` → internal error), then `checkout(head)` when
+     convenient; `ReorgTooDeep` from checkout → an answer, not a crash; `eth_getBlockBy*` /
+     `eth_getTransactionReceipt` → `chaindb.Reader`.
 3. **Milestone 5: import from the local reth.** ✅ **5a (11-07): stateless witness import.**
    `sudo python3 -I tools/fetch-witness.py <dir> <first> <count>` → `zest-import <dir>`. reth's HTTP
    RPC has no `debug` namespace; its IPC socket (`/proc/<pid>/root/tmp/reth.ipc`, host-only) serves
@@ -266,7 +343,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      JSON with a large alloc, or snap/reth export — `zest-engine` only takes an EEST fixture today); SYNCING with
      download (devp2p, or keep unknown-parent payloads and import when the parent arrives); blob txs in the pool
      (network-form sidecars + KZG cell-proof verification, then a real `blobsBundle` V2, and `getBlobsV2`); persistence
-     (`--db` mode for `Node`: the tree + changesets already reorg on disk, see item 2 — `Node` must commit the
+     (`--db` mode for `Node`: superseded by the call list in item 2b; the old note: the tree + changesets reorg on disk, see item 2 — `Node` must commit the
      pre-state with `st.finalizeBase(genesis.number, genesis.hash)` before `Tree.init`, call
      `st.finalizeBlockAs(number, hash)` instead of `finalizeBlock()` for VALID payloads, and map
      `Tree.checkout`'s `error.ReorgTooDeep` to an answer instead of an internal error; today everything is in
@@ -480,6 +557,9 @@ blen = mlen = 1 at ~1.1e10 gas — above any block gas limit, so unobservable (t
 * Every block test ends with: head == `lastblockhash` AND from-scratch root of the final state == head
   state root. The second check caught a deliberately broken rollback (1,190 failures) that the first missed.
 * A state-store error (`error.StateStore`) is a hard failure, never an "expected invalid block".
+* Disk mode: every case ends with `fixture.checkChainStore` (chain store = the tree, through the read APIs);
+  `zest-crashtest` checks `chaindb.verify` *before* `Tree.open` repairs anything (that is what catches state
+  committed without its chain data).
 * Disk mode: `--cold` matters. Without it the cache answers every read and a disabled DB read path
   still passed 100% (found by mutation). With `--cold`: no account reads → 20,299 failures, no storage
   reads → 5,637.
@@ -517,7 +597,7 @@ blen = mlen = 1 at ~1.1e10 gas — above any block gas limit, so unobservable (t
   `Db.commit()` = `commitBlock(head+1, zero hash)`; `commitBlock` requires `number == head + 1`. `unwind`
   checks all needed changesets exist before touching anything, then undoes one block per transaction and
   verifies each resulting root against the stored previous root. Pruning on commit: blocks ≤ head − history.
-  `meta/version` = 2; a store without it (version 1) is upgraded in place (additive), a higher one refused.
+  `meta/version` = 3 since 11-08 (chain tables, item 2b); versions 1 and 2 are upgraded in place (additive), a higher one refused.
   Mutations (unit tests, 11-07): not recording slot pre-values / the full storage before a wipe /
   account pre-values / first-wins merge, not deleting inserted code, not rewriting records during undo,
   not restoring the head → each fails 4–6 of the changeset tests. EEST `--unwind` (Osaka, record_min 2):

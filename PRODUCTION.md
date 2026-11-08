@@ -18,9 +18,13 @@ mainnet last, and mainnet only as a non-validating follower.
 ## P2 — Persistence
 - [x] Disk state store (LMDB, flat state + branch records), per-block changesets + `unwind`
 - [x] Reorgs on disk (tree ↔ `State.unwind`), real block numbers/hashes in commits (11-08; 9,250 forked EEST pairs pass on disk)
-- [ ] Chain DB: headers, bodies, receipts, canonical index, tx-hash lookup, block tree persisted
-- [ ] Restart recovery: reopen at the last committed block, fork choice restored, crash test (SIGKILL loop)
-- [ ] Pruning: changesets below finalized, receipts/history policy (EIP-4444 style)
+- [x] Chain DB: headers, bodies, receipts, canonical index, tx-hash lookup, block tree persisted — agent 20
+      (`src/db/chaindb.zig`, same LMDB env + txn as the state; format v3)
+- [x] Restart recovery: reopen at the last committed block, fork choice restored, crash test (SIGKILL loop) — agent 20
+      (`Tree.open`, `zest-crashtest`; incl. `overlap_sync`)
+- [ ] Pruning: ✅ changesets ≤ finalized + side blocks that can no longer be canonical (agent 20);
+      receipts/history expiry (EIP-4444 style) still open (`chaindb.Options.receipts` has only `.keep`)
+- [ ] `zest-engine --db` (`src/rpc/engine.zig` `Node` on the persisted tree: see HANDOFF item 2b)
 
 ## P3 — Sync
 - [x] RLPx, Hello, eth/68+69 Status, ForkID
