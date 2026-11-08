@@ -1,11 +1,13 @@
-//! HTTP/1.1 transport for the Engine API: JWT-authenticated JSON-RPC over
-//! POST, keep-alive, one thread per connection (handler calls are serialized
-//! by the handler itself, see `engine.Node`).
+//! HTTP/1.1 transport for JSON-RPC over POST, keep-alive, one thread per
+//! connection (handler calls are serialized by the handler itself, see
+//! `engine.Node`). Two uses: the Engine API (JWT required: `secret` set) and the
+//! user-facing `eth_` port (`secret = null`: no authentication, so it must stay
+//! on loopback unless the operator explicitly exposes it).
 //!
 //! Binding: loopback only (127.0.0.0/8, ::1) unless `allow_non_loopback` is
-//! set explicitly. Every request must carry `Authorization: Bearer <JWT>`
-//! (`jwt.zig`); a missing or invalid token is answered `401 Unauthorized`
-//! before the body is looked at. Other HTTP-level answers: non-POST → 405,
+//! set explicitly. With a `secret`, every request must carry `Authorization:
+//! Bearer <JWT>` (`jwt.zig`); a missing or invalid token is answered `401
+//! Unauthorized` before the body is looked at. Other HTTP-level answers: non-POST → 405,
 //! body over `max_body` → 413, a body of notifications only → 200 with an
 //! empty body. JSON-RPC errors are always 200 (the error is in the body).
 
@@ -20,8 +22,11 @@ pub const Options = struct {
     address: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(8551) },
     /// Refuse to start on anything but a loopback address unless this is set.
     allow_non_loopback: bool = false,
-    secret: jwt.Secret,
+    /// JWT secret (Engine API). Null: no authentication (user RPC port).
+    secret: ?jwt.Secret,
     max_body: usize = 64 << 20,
+    /// JSON-RPC request-shape limits (batch size, nesting depth).
+    limits: rpc.Limits = .{},
     /// Unix time in seconds (tests inject a fixed clock); null = the real clock.
     now: ?*const fn () i64 = null,
 };
@@ -174,21 +179,22 @@ pub const Server = struct {
         }
     }
 
-    /// Returns whether the connection may be reused.
-    fn serveOne(s: *Server, req: *http.Server.Request) !bool {
+    /// Returns whether the connection may be reused. Public for the `http` fuzz target, which
+    /// drives it over in-memory streams.
+    pub fn serveOne(s: *Server, req: *http.Server.Request) !bool {
         _ = s.stats.requests.fetchAdd(1, .monotonic);
-        var auth: ?[]const u8 = null;
-        var it = req.iterateHeaders();
-        while (it.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
-            auth = h.value;
-        };
+        const auth = authorizationHeader(req.head_buffer);
         const json_hdr: []const http.Header = &.{.{ .name = "content-type", .value = "application/json" }};
 
         if (req.head.method != .POST) {
-            try req.respond("", .{ .status = .method_not_allowed, .keep_alive = req.head.keep_alive });
-            return req.head.keep_alive;
+            // Close instead of keeping the connection: keep-alive makes std.http discard the
+            // unread body, and a Content-Length/chunked body cut short by EOF trips an assertion
+            // there (`r.state == .ready`, http/Server.zig discardBody) — a pre-auth panic in safe
+            // builds, UB in ReleaseFast (fuzz finding, `http` target).
+            try req.respond("", .{ .status = .method_not_allowed, .keep_alive = false });
+            return false;
         }
-        jwt.verifyHeader(&s.opts.secret, auth, s.now()) catch |e| {
+        if (s.opts.secret) |*secret| jwt.verifyHeader(secret, auth, s.now()) catch |e| {
             _ = s.stats.unauthorized.fetchAdd(1, .monotonic);
             var msg_buf: [96]u8 = undefined;
             const msg = std.fmt.bufPrint(&msg_buf, "{{\"error\":\"{t}\"}}", .{e}) catch unreachable;
@@ -213,11 +219,28 @@ pub const Server = struct {
             },
             else => return e,
         };
-        const resp = try rpc.handle(ar, body, s.handler);
+        const resp = try rpc.handleLimited(ar, body, s.handler, s.opts.limits);
         try req.respond(resp orelse "", .{ .keep_alive = keep_alive, .extra_headers = json_hdr });
         return keep_alive;
     }
 };
+
+/// The (last) `Authorization` header value of a request head, trimmed like std.http's
+/// HeaderIterator does. Not `Request.iterateHeaders()`: Zig 0.17.1's HeadParser can end a
+/// head 2 bytes early (`"POST  HTTP/1.0\r\nx\r\n\r\n"` → 19 of 21 bytes), and HeaderIterator
+/// then unwraps a missing "\r\n" — a pre-auth panic / UB from a 21-byte request (fuzz finding,
+/// `http` target). This never assumes the head is well terminated.
+pub fn authorizationHeader(head: []const u8) ?[]const u8 {
+    var auth: ?[]const u8 = null;
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next(); // request line
+    while (lines.next()) |line| {
+        if (line.len == 0) break;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], "authorization")) auth = std.mem.trim(u8, line[colon + 1 ..], " \t");
+    }
+    return auth;
+}
 
 // ---------------------------------------------------------------------------
 // Minimal HTTP/1.1 client (tests, the replay tool): keep-alive POSTs.
@@ -319,7 +342,7 @@ test "server: loopback only" {
     var dummy: u8 = 0;
     const h: rpc.Handler = .{ .ctx = &dummy, .call = TestHandler.call };
     // Never actually bound: the check comes first.
-    try testing.expectError(error.NonLoopbackAddress, Server.start(testing.allocator, testing.io, .{ .address = try net.IpAddress.parse("0.0.0.0", 48699), .secret = @splat(0) }, h));
+    try testing.expectError(error.NonLoopbackAddress, Server.start(testing.allocator, testing.io, .{ .address = try net.IpAddress.parse("0.0.0.0", 48699), .secret = @as(jwt.Secret, @splat(0)) }, h));
 }
 
 test "server: JWT required on every request (HTTP 401), keep-alive, batch" {
@@ -363,4 +386,44 @@ test "server: JWT required on every request (HTTP 401), keep-alive, batch" {
     try testing.expectEqual(@as(u16, 200), r3.status);
     try testing.expect(std.mem.indexOf(u8, r3.body, "-32700") != null);
     try testing.expectEqual(@as(usize, 5), s.stats.unauthorized.load(.monotonic));
+}
+
+/// Serve requests from `raw` through `serveOne` (no sockets); returns what was written.
+fn serveBuffered(ar: Allocator, raw: []const u8, handler: rpc.Handler) ![]const u8 {
+    var s: Server = .{ .gpa = ar, .io = undefined, .opts = .{ .secret = @splat(0x11), .now = testNow }, .handler = handler, .listener = undefined, .port = 0 };
+    var in: std.Io.Reader = .fixed(raw);
+    var out: std.Io.Writer.Allocating = .init(ar);
+    var hs = http.Server.init(&in, &out.writer);
+    for (0..8) |_| {
+        var req = hs.receiveHead() catch break;
+        if (!(s.serveOne(&req) catch break)) break;
+    }
+    return out.written();
+}
+
+test "server: non-POST with a body cut short by EOF closes instead of discarding (fuzz regression)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const h: rpc.Handler = .{ .ctx = undefined, .call = TestHandler.call };
+    // Before the fix: keep-alive 405 → std.http discardBody → assertion `r.state == .ready`.
+    for ([_][]const u8{
+        "GET / HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\nabc",
+        "PUT / HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n10\r\nabc",
+    }) |raw| {
+        const out = try serveBuffered(arena.allocator(), raw, h);
+        try testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 405"));
+        try testing.expect(std.mem.indexOf(u8, out, "connection: close") != null);
+    }
+}
+
+test "server: a head std.http cuts short does not reach HeaderIterator (fuzz regression)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const h: rpc.Handler = .{ .ctx = undefined, .call = TestHandler.call };
+    // HeadParser returns 19 of these 21 bytes; iterateHeaders() then panicked on `.?`.
+    const out = try serveBuffered(arena.allocator(), "POST  HTTP/1.0\r\nx\r\n\r\n", h);
+    try testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 401"));
+    try testing.expectEqualStrings("Bearer a.b.c", authorizationHeader("POST / HTTP/1.1\r\nx\r\nAuthorization:  Bearer a.b.c \r\n\r\n").?);
+    try testing.expect(authorizationHeader("POST / HTTP/1.1\r\nauthorization") == null);
+    try testing.expect(authorizationHeader("POST / HTTP/1.1\r\nhost: x") == null);
 }

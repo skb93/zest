@@ -11,6 +11,7 @@ const eth = @import("eth.zig");
 const forkid = @import("forkid.zig");
 const rlp = @import("../rlp.zig");
 const Conn = @import("conn.zig").Conn;
+const serve = @import("serve.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -199,7 +200,7 @@ pub const Peer = struct {
     }
 
     pub fn disconnect(self: *Peer, reason: proto.DisconnectReason) void {
-        self.conn.write(proto.MsgId.disconnect, &proto.encodeDisconnect(reason)) catch {};
+        self.conn.write(proto.MsgId.disconnect, proto.encodeDisconnect(reason)) catch {};
     }
 
     fn ethCode(code: u64) u64 {
@@ -247,14 +248,25 @@ pub const Peer = struct {
     /// genesis and the fork id (EIP-2124 against our genesis-only head is not meaningful, so the
     /// peer's id is validated against `head_time`, the wall clock).
     pub fn exchangeStatus(self: *Peer, net: Network, head_time: u64) !forkid.Verdict {
+        return self.exchangeStatusAt(net, head_time, null);
+    }
+
+    /// `exchangeStatus` announcing `ours` (the block range we serve and our head; null = a
+    /// genesis-only node): eth/69 `earliest..latest` + head hash, eth/68 the head hash as best
+    /// block with the genesis total difficulty (post-merge chains: difficulty 0 after genesis,
+    /// so the TD of every block is the genesis TD); the fork id is the one of our head.
+    pub fn exchangeStatusAt(self: *Peer, net: Network, head_time: u64, ours: ?serve.Head) !forkid.Verdict {
         const s = net.schedule;
-        const ours_id = forkid.forkId(s, 0, s.genesis_time);
+        const hd: serve.Head = ours orelse .{ .earliest = 0, .number = 0, .hash = s.genesis, .time = s.genesis_time };
+        const ours_id = forkid.forkId(s, hd.number, @max(hd.time, s.genesis_time));
         var st: proto.Status = .{ .version = self.eth_version, .network_id = net.network_id, .genesis = s.genesis, .fork_id = ours_id };
         if (self.eth_version >= 69) {
-            st.latest_hash = s.genesis;
+            st.earliest = hd.earliest;
+            st.latest = hd.number;
+            st.latest_hash = hd.hash;
         } else {
             st.td = net.genesis_td;
-            st.best_hash = s.genesis;
+            st.best_hash = hd.hash;
         }
         const enc = try proto.encodeStatus(self.gpa, st);
         defer self.gpa.free(enc);
@@ -306,6 +318,58 @@ pub const Peer = struct {
         }
     }
 
+    // --- primitives for a long-lived session loop (`peers.zig`) ---------------------------
+
+    /// Is a message (or EOF/error) ready within `ms`? Bytes already buffered count as ready.
+    /// Waiting happens here, never inside `Conn.read`, so a quiet peer cannot leave a frame
+    /// half-read (the frame MAC state would be lost).
+    pub fn waitReadable(self: *Peer, ms: i32) !bool {
+        if (self.tr.interface.bufferedLen() > 0) return true;
+        const linux = std.os.linux;
+        var pfd = [1]linux.pollfd{.{ .fd = self.stream.socket.handle, .events = linux.POLL.IN, .revents = 0 }};
+        const rc = linux.poll(&pfd, 1, ms);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return rc > 0,
+            .INTR => return false,
+            else => return error.PollFailed,
+        }
+    }
+
+    /// Read one message; the whole frame must arrive within `ms`.
+    pub fn readMsg(self: *Peer, ms: i64) !@import("conn.zig").Msg {
+        self.tr.setTimeout(ms);
+        return self.conn.read();
+    }
+
+    /// Send an eth message (`code` relative to the eth offset).
+    pub fn sendEth(self: *Peer, code: u64, payload: []const u8) !void {
+        try self.conn.write(ethCode(code), payload);
+    }
+
+    pub fn sendPing(self: *Peer) !void {
+        try self.conn.write(proto.MsgId.ping, &proto.empty_list);
+    }
+
+    /// Answer a request zest cannot serve (empty list, same id). Returns false if `code` is
+    /// not such a request.
+    pub fn answerUnservable(self: *Peer, code: u64, payload: []const u8) !bool {
+        switch (code) {
+            eth.Code.get_block_headers => try self.answerEmpty(eth.Code.block_headers, payload),
+            eth.Code.get_block_bodies => try self.answerEmpty(eth.Code.block_bodies, payload),
+            eth.Code.get_receipts => try self.answerEmpty(eth.Code.receipts, payload),
+            eth.Code.get_pooled_transactions => try self.answerEmpty(eth.Code.pooled_transactions, payload),
+            else => return false,
+        }
+        return true;
+    }
+
+    /// Request id for the next request.
+    pub fn nextId(self: *Peer) u64 {
+        const id = self.next_id;
+        self.next_id +%= 1;
+        return id;
+    }
+
     fn answerEmpty(self: *Peer, code: u64, req: []const u8) !void {
         const rid = eth.requestId(req) catch return;
         const e = try eth.encodeResponse(self.gpa, rid, &.{});
@@ -323,6 +387,9 @@ pub const Peer = struct {
         try self.conn.write(ethCode(eth.Code.get_block_headers), q);
         const payload = try ar.dupe(u8, try self.readUntil(eth.Code.block_headers, id));
         var r = try eth.decodeResponse(payload);
+        // Before allocating: a 16 MiB message of empty lists would otherwise allocate ~200
+        // bytes of Header per byte received.
+        if (r.count > req.limit) return error.TooMany;
         const hs = try ar.alloc(eth.Header, r.count);
         for (hs) |*h| h.* = try eth.parseHeader((r.items.next() catch return error.BadMessage).?);
         try eth.verifyHeaders(req, hs);

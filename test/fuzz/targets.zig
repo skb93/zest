@@ -24,7 +24,7 @@ pub const Mismatch = error{Mismatch};
 /// Coverage counters (printed by the driver): how often each interesting outcome occurred.
 pub var stats: [8]u64 = @splat(0);
 pub var stat_names: [8][]const u8 = @splat("");
-fn stat(i: usize, name: []const u8) void {
+pub fn stat(i: usize, name: []const u8) void {
     stats[i] += 1;
     stat_names[i] = name;
 }
@@ -42,7 +42,14 @@ pub const Target = struct {
     /// Inputs the driver generates are at most this long.
     max_len: usize,
     help: []const u8,
+    /// Allocation budget per input: `alloc_base + alloc_ratio * input.len` bytes live at
+    /// once (0 = unlimited). Exceeding it is a failure (`overalloc`): it flags buffers sized
+    /// from attacker-controlled lengths. Network decoder targets set it.
+    alloc_ratio: usize = 0,
+    alloc_base: usize = 1 << 20,
 };
+
+const net = @import("net.zig");
 
 pub const all = [_]Target{
     .{ .name = "rlp", .run = rlpTarget, .max_len = 2048, .help = "RLP decode/validate/uint vs a spec decoder; encode round trips; canonical rejection" },
@@ -53,7 +60,7 @@ pub const all = [_]Target{
     .{ .name = "secp", .run = secpTarget, .max_len = 256, .help = "libsecp256k1 recovery vs the pure-Zig oracle" },
     .{ .name = "modexp", .run = modexpTarget, .max_len = 1024, .help = "MODEXP result and gas (Prague + Osaka) vs a big-int reference" },
     .{ .name = "tx", .run = txTarget, .max_len = 4096, .help = "typed/legacy tx decoding: generated txs vs an oracle; mutations never crash, accepted txs re-encode identically" },
-};
+} ++ net.targets;
 
 pub fn find(name: []const u8) ?*const Target {
     for (&all) |*t| if (std.mem.eql(u8, t.name, name)) return t;
@@ -144,7 +151,7 @@ pub const Gen = struct {
     }
 };
 
-fn fail(ctx: *Ctx, comptime fmt: []const u8, args: anytype) Mismatch {
+pub fn fail(ctx: *Ctx, comptime fmt: []const u8, args: anytype) Mismatch {
     if (ctx.verbose) std.debug.print("MISMATCH: " ++ fmt ++ "\n", args);
     return error.Mismatch;
 }

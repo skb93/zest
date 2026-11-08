@@ -37,9 +37,20 @@ fn readVarint(src: []const u8) Error!struct { v: u32, n: usize } {
     return error.Corrupt;
 }
 
-/// The uncompressed length announced in the header.
+/// Most bytes `n` bytes of elements can decode to: no element beats a 3-byte copy-2 emitting
+/// 64 bytes (copy-1: 2 → 11, copy-4: 5 → 64, literals: ≤ 1:1), so 64/3 < 22 per byte.
+pub fn maxDecodedLen(n: usize) usize {
+    return n *| 22;
+}
+
+/// The uncompressed length announced in the header. A header announcing more than the rest of
+/// the block can possibly produce is rejected here, so callers that size a buffer from it
+/// (`decodeAlloc`, `Conn.read`) never allocate more than ~22× what the peer actually sent
+/// (fuzzing: a 4-byte message announcing 16 MiB made `Conn.read` allocate 16 MiB).
 pub fn decodedLen(src: []const u8) Error!usize {
-    return (try readVarint(src)).v;
+    const h = try readVarint(src);
+    if (h.v > maxDecodedLen(src.len - h.n)) return error.Corrupt;
+    return h.v;
 }
 
 /// Decompress into `dst` (exactly `decodedLen(src)` bytes).
@@ -299,5 +310,16 @@ test "snappy decode rejects corrupt input" {
     // over-long varint
     try testing.expectError(error.Corrupt, decodedLen(&.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 }));
     // announced length above the limit is rejected before allocating
-    try testing.expectError(error.TooLarge, decodeAlloc(testing.allocator, &.{ 0x80, 0x80, 0x80, 0x09 }, 1 << 24));
+    try testing.expectError(error.TooLarge, decodeAlloc(testing.allocator, &.{ 0x0b, 0x28, 'a' }, 10));
+    // an announced length the body cannot produce (> 22 bytes per body byte) is corrupt before
+    // any allocation (fuzz finding: 4 bytes announcing 16 MiB were allocated by Conn.read)
+    try testing.expectError(error.Corrupt, decodeAlloc(testing.allocator, &.{ 0x80, 0x80, 0x80, 0x09 }, 1 << 24));
+    try testing.expectError(error.Corrupt, decodedLen(&.{ 0x80, 0x80, 0x80, 0x08, 0xfe, 0xff, 0x00 }));
+    // the bound is tight enough for the densest element: 64 bytes from one 3-byte copy-2
+    {
+        const dense = [_]u8{ 65, 0x00, 'a', 0xfe, 0x01, 0x00 }; // literal "a", then copy-2 len 64 off 1
+        const got = try decodeAlloc(testing.allocator, &dense, 1 << 20);
+        defer testing.allocator.free(got);
+        try testing.expectEqual(@as(usize, 65), got.len);
+    }
 }

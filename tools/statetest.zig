@@ -1,6 +1,6 @@
 //! zest-statetest: run EEST/ethereum-tests GeneralStateTest fixtures.
 //!
-//!   zest-statetest [--fork Prague|Osaka|Cancun] [--verbose] <dir-or-file>...
+//!   zest-statetest [--fork Prague|Osaka|Cancun|Shanghai] [--verbose] <dir-or-file>...
 //!
 //! Files are processed in parallel; prints per-directory and total
 //! pass / fail / unsupported counts. "Unsupported" means a precompile that
@@ -121,7 +121,8 @@ fn collect(io: std.Io, arena: Allocator, path: []const u8, out: *std.ArrayList([
     defer dir.close(io);
     var walker = try dir.walk(arena);
     while (try walker.next(io)) |e| {
-        if (e.kind == .file and std.mem.endsWith(u8, e.path, ".json")) {
+        // Skip dot-directories (release tarballs carry `.meta/index.json`, not a fixture).
+        if (e.kind == .file and std.mem.endsWith(u8, e.path, ".json") and std.mem.indexOf(u8, e.path, "/.") == null and e.path[0] != '.') {
             try out.append(arena, try std.fs.path.join(arena, &.{ path, e.path }));
         }
     }
@@ -191,7 +192,7 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     const src = try std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ar, .limited(512 << 20));
     const root = try json.parseFromSliceLeaky(json.Value, ar, src, .{});
 
-    const fork_id: interp.Fork = if (std.mem.eql(u8, ctx.fork, "Amsterdam")) .glamsterdam_sim else if (std.mem.eql(u8, ctx.fork, "Osaka")) .osaka else if (std.mem.eql(u8, ctx.fork, "Prague")) .prague else if (std.mem.eql(u8, ctx.fork, "Cancun")) .cancun else return error.UnsupportedFork;
+    const fork_id: interp.Fork = if (std.mem.eql(u8, ctx.fork, "Amsterdam")) .glamsterdam_sim else if (std.mem.eql(u8, ctx.fork, "Osaka")) .osaka else if (std.mem.eql(u8, ctx.fork, "Prague")) .prague else if (std.mem.eql(u8, ctx.fork, "Cancun")) .cancun else if (std.mem.eql(u8, ctx.fork, "Shanghai")) .shanghai else return error.UnsupportedFork;
     var stats: Stats = .{};
     var it = root.object.iterator();
     while (it.next()) |kv| {
@@ -219,7 +220,7 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
             .gas_limit = try hexU64(env.get("currentGasLimit").?.string),
             .prevrandao = if (env.get("currentRandom")) |v| try hexHash(v.string) else P.zero_hash,
             .base_fee = if (env.get("currentBaseFee")) |v| try hexU256(v.string) else 0,
-            .blob_base_fee = tx_mod.blobBaseFee(excess, fraction),
+            .blob_base_fee = if (fork_id.atLeast(.cancun)) tx_mod.blobBaseFee(excess, fraction) else 0, // no blobs in Shanghai
             .chain_id = if (t.get("config")) |c| (if (c.object.get("chainid")) |v| try hexU256(v.string) else 1) else 1,
             .slot_number = if (env.get("slotNumber")) |v| try hexU64(v.string) else 0,
         };
@@ -336,7 +337,19 @@ fn runCase(ar: Allocator, t: json.ObjectMap, txj: json.ObjectMap, block: interp.
     const expected_root = try hexHash(post.get("hash").?.string);
     const expected_logs = try hexHash(post.get("logs").?.string);
 
-    const outcome = try tx_mod.apply(gpa, &st, block, &tx);
+    // The signed encoding (`txbytes`): the JSON fields above carry no signature or
+    // chain id, so a bad v/r/s, an unrecoverable signature or a wrong chain id is
+    // only visible here. Decoded as a block body would (strict RLP, sender
+    // recovery, chain id); a decodable tx must have the JSON's sender.
+    const outcome: tx_mod.Outcome = if (post.get("txbytes")) |tb| blk: {
+        if (decodeTxBytes(ar, try hexBytes(ar, tb.string), block.chain_id)) |d| {
+            if (!std.mem.eql(u8, &d.tx.sender, &tx.sender)) return "txbytes sender != transaction.sender";
+            break :blk try tx_mod.apply(gpa, &st, block, &tx);
+        } else |e| {
+            if (!expect_invalid) return try std.fmt.allocPrint(ar, "txbytes rejected: {t}", .{e});
+            break :blk .{ .invalid = .type_not_supported }; // any verdict: an undecodable tx is invalid
+        }
+    } else try tx_mod.apply(gpa, &st, block, &tx);
     switch (outcome) {
         .invalid => |why| {
             if (!expect_invalid) return try std.fmt.allocPrint(ar, "rejected valid tx: {t}", .{why});
@@ -388,4 +401,15 @@ fn printDiff(ar: Allocator, st: *State, expected: json.ObjectMap) !void {
         _ = std.fmt.bufPrint(&hex, "0x{x}", .{kv.key_ptr}) catch unreachable;
         if (!expected.contains(&hex)) std.debug.print("  {s}: present but not expected\n", .{&hex});
     }
+}
+
+/// A transaction in its network encoding (legacy RLP list or `type ‖ rlp(fields)`),
+/// decoded as the block-body item it would be.
+fn decodeTxBytes(ar: Allocator, raw: []const u8, chain_id: u256) !zest.chain.tx.Decoded {
+    if (raw.len == 0) return error.EmptyTransaction;
+    const item: zest.rlp.Item = if (raw[0] >= 0xc0) try zest.rlp.validate(raw) else blk: {
+        if (raw[0] < 0x7f) _ = try zest.rlp.validate(raw[1..]);
+        break :blk .{ .kind = .bytes, .payload = raw, .raw = raw };
+    };
+    return zest.chain.tx.decode(ar, item, chain_id);
 }

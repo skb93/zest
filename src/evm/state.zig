@@ -176,6 +176,9 @@ pub const State = struct {
     witness_reads: struct { accounts: usize = 0, slots: usize = 0 } = .{},
     /// `syncTries` ran since the last `clearUndo`: the tries may hold this block's values.
     tries_synced: bool = false,
+    /// Receipts (consensus encoding) of the last block `chain.block.execute`
+    /// accepted on this state, in its execution arena (for the chain store).
+    last_receipts: []const []const u8 = &.{},
 
     // Disk mode.
     backend: ?*statedb.Db = null,

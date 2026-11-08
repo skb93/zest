@@ -36,6 +36,17 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(statetest);
 
+    const txtest = b.addExecutable(.{
+        .name = "zest-txtest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/txtest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(txtest);
+
     const bench = b.addExecutable(.{
         .name = "zest-bench",
         .root_module = b.createModule(.{
@@ -57,6 +68,20 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(blocktest);
+
+    const crashtest = b.addExecutable(.{
+        .name = "zest-crashtest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/crashtest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(crashtest);
+    // Single-tool steps (each tool compiles the whole library: ~3 min in ReleaseFast on 2 cores).
+    b.step("crashtest", "Build only zig-out/bin/zest-crashtest").dependOn(&b.addInstallArtifact(crashtest, .{}).step);
+    b.step("blocktest", "Build only zig-out/bin/zest-blocktest").dependOn(&b.addInstallArtifact(blocktest, .{}).step);
 
     const enginetest = b.addExecutable(.{
         .name = "zest-enginetest",
@@ -112,9 +137,20 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(p2p_crawl);
-    const p2p_step = b.step("p2p", "Build only zest-p2p-probe and zest-p2p-crawl");
+    const p2p_sync = b.addExecutable(.{
+        .name = "zest-p2p-sync",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/p2p_sync.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(p2p_sync);
+    const p2p_step = b.step("p2p", "Build only zest-p2p-probe, zest-p2p-crawl and zest-p2p-sync");
     p2p_step.dependOn(&b.addInstallArtifact(p2p_probe, .{}).step);
     p2p_step.dependOn(&b.addInstallArtifact(p2p_crawl, .{}).step);
+    p2p_step.dependOn(&b.addInstallArtifact(p2p_sync, .{}).step);
 
     // Engine API server + its HTTP replay driver.
     const commit = b.option([]const u8, "commit", "8 hex digits reported by engine_getClientVersionV1") orelse "00000000";
@@ -157,6 +193,17 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(sync_rpc);
+
+    const rpctest = b.addExecutable(.{
+        .name = "zest-rpctest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/rpctest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(rpctest);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

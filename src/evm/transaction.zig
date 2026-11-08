@@ -1,4 +1,4 @@
-//! Transaction execution (Prague): validation, gas purchase, EIP-7702
+//! Transaction execution (Shanghai … Osaka): validation, gas purchase, EIP-7702
 //! authorizations, message execution, refunds and the EIP-7623 floor.
 
 const std = @import("std");
@@ -107,6 +107,47 @@ pub fn intrinsicGas(tx: *const Tx) struct { gas: u64, floor: u64 } {
     return .{ .gas = gas, .floor = 21000 + 10 * tokens };
 }
 
+pub const Static = union(enum) {
+    /// Intrinsic gas (`gas`) and the EIP-7623 floor (Prague+; 0 before).
+    ok: struct { gas: u64, floor: u64 },
+    invalid: Invalid,
+};
+
+/// The validity checks that need neither state nor a block: execution-specs
+/// `validate_transaction` (intrinsic gas, EIP-7623 floor, EIP-3860 initcode
+/// size, EIP-2681 nonce, priority ≤ max fee) plus the stateless parts of
+/// `check_transaction` (transaction type exists in the fork, blob / set-code
+/// structure, EIP-7594 per-tx blob cap, EIP-7825 gas cap). `apply` runs these
+/// first; `zest-txtest` runs only these.
+pub fn staticCheck(fork: interp.Fork, tx: *const Tx) Static {
+    if (tx.blob_hashes) |hs| {
+        if (!fork.atLeast(.cancun)) return .{ .invalid = .type_not_supported }; // EIP-4844 is Cancun
+        if (tx.to == null) return .{ .invalid = .blob_contract_creation };
+        if (hs.len == 0) return .{ .invalid = .blob_zero_blobs };
+        for (hs) |h| if (h[0] != 0x01) return .{ .invalid = .blob_invalid_versioned_hash };
+        if (fork.atLeast(.osaka) and hs.len > max_blobs_per_tx_osaka) return .{ .invalid = .blob_count_exceeded };
+    }
+    const prague = fork.atLeast(.prague);
+    if (tx.authorizations) |a| {
+        if (!prague) return .{ .invalid = .type_not_supported };
+        if (tx.to == null) return .{ .invalid = .setcode_contract_creation };
+        if (a.len == 0) return .{ .invalid = .setcode_empty_authorizations };
+    }
+    if (tx.nonce == std.math.maxInt(u64)) return .{ .invalid = .nonce_is_max };
+    if (fork.atLeast(.osaka) and tx.gas_limit > max_tx_gas_osaka) return .{ .invalid = .gas_limit_exceeds_maximum };
+    if (tx.gas_price == null and tx.max_priority_fee > tx.max_fee) return .{ .invalid = .priority_greater_than_max_fee };
+    // gas × fee cap ≥ 2^256 can never be covered by a balance (`check_transaction`'s
+    // balance test; geth: ErrInsufficientFunds / GASLIMIT_PRICE_PRODUCT_OVERFLOW).
+    if (@as(u512, tx.gas_limit) * (tx.gas_price orelse tx.max_fee) > std.math.maxInt(u256)) return .{ .invalid = .insufficient_funds };
+    const ig = intrinsicGas(tx);
+    if (tx.gas_limit < ig.gas) return .{ .invalid = .intrinsic_gas_too_low };
+    // EIP-7623 calldata floor (Prague).
+    if (prague and tx.gas_limit < ig.floor) return .{ .invalid = .intrinsic_gas_below_floor };
+    // EIP-3860 (Shanghai).
+    if (tx.to == null and tx.data.len > interp.max_initcode_size) return .{ .invalid = .initcode_size_exceeded };
+    return .{ .ok = .{ .gas = ig.gas, .floor = if (prague) ig.floor else 0 } };
+}
+
 pub fn apply(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx) interp.Internal!Outcome {
     return applyWithLogs(gpa, st, block, tx, null, gpa);
 }
@@ -163,20 +204,15 @@ pub fn intrinsicGasGlam(tx: *const Tx) struct { gas: u64, floor: u64 } {
 pub fn applyOpts(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const Tx, logs_out: ?*std.ArrayList(state_mod.Log), out_alloc: Allocator, opts: Opts) interp.Internal!Outcome {
     if (block.fork == .glamsterdam_sim) return applyGlam(gpa, st, block, tx, logs_out, out_alloc, opts);
     // ---------------- validation (no state changes) ----------------
+    const ig = switch (staticCheck(block.fork, tx)) {
+        .ok => |x| x,
+        .invalid => |why| return .{ .invalid = why },
+    };
     if (tx.blob_hashes) |hs| {
-        if (tx.to == null) return .{ .invalid = .blob_contract_creation };
-        if (hs.len == 0) return .{ .invalid = .blob_zero_blobs };
-        for (hs) |h| if (h[0] != 0x01) return .{ .invalid = .blob_invalid_versioned_hash };
-        const per_tx: u64 = if (block.fork.atLeast(.osaka)) @min(max_blobs_per_tx_osaka, block.max_blobs_per_block) else block.max_blobs_per_block;
-        if (hs.len > per_tx) return .{ .invalid = .blob_count_exceeded };
+        if (hs.len > block.max_blobs_per_block) return .{ .invalid = .blob_count_exceeded };
         if (tx.max_fee_per_blob_gas < block.blob_base_fee) return .{ .invalid = .insufficient_max_fee_per_blob_gas };
     }
     const prague = block.fork.atLeast(.prague);
-    if (tx.authorizations) |a| {
-        if (!prague) return .{ .invalid = .type_not_supported };
-        if (tx.to == null) return .{ .invalid = .setcode_contract_creation };
-        if (a.len == 0) return .{ .invalid = .setcode_empty_authorizations };
-    }
 
     const sender_nonce = st.nonce(tx.sender);
     if (sender_nonce == std.math.maxInt(u64)) return .{ .invalid = .nonce_is_max };
@@ -184,19 +220,11 @@ pub fn applyOpts(gpa: Allocator, st: *State, block: interp.BlockEnv, tx: *const 
     const sender_code = st.code(tx.sender);
     // EIP-3607; since Prague a delegation designator (EIP-7702) is still an EOA.
     if (sender_code.len != 0 and (!prague or state_mod.delegationTarget(sender_code) == null)) return .{ .invalid = .sender_not_eoa };
-    if (block.fork.atLeast(.osaka) and tx.gas_limit > max_tx_gas_osaka) return .{ .invalid = .gas_limit_exceeds_maximum };
     if (tx.gas_limit > block.gas_limit) return .{ .invalid = .gas_allowance_exceeded };
 
     const fee_cap: u256 = tx.gas_price orelse tx.max_fee;
     if (fee_cap < block.base_fee) return .{ .invalid = .insufficient_max_fee_per_gas };
-    if (tx.gas_price == null and tx.max_priority_fee > tx.max_fee) return .{ .invalid = .priority_greater_than_max_fee };
     const price: u256 = tx.gas_price orelse @min(tx.max_fee, block.base_fee + tx.max_priority_fee);
-
-    const ig = intrinsicGas(tx);
-    if (tx.gas_limit < ig.gas) return .{ .invalid = .intrinsic_gas_too_low };
-    // EIP-7623 calldata floor (Prague).
-    if (prague and tx.gas_limit < ig.floor) return .{ .invalid = .intrinsic_gas_below_floor };
-    if (tx.to == null and tx.data.len > interp.max_initcode_size) return .{ .invalid = .initcode_size_exceeded };
 
     const blob_gas: u64 = if (tx.blob_hashes) |hs| blob_gas_per_blob * hs.len else 0;
     {
@@ -516,7 +544,7 @@ fn applyAuthorizationGlam(st: *State, chain_id: u256, a: *const Authorization) !
     return .{ .authority = authority, .existed = existed, .had_deleg = had_deleg, .sets = sets };
 }
 
-fn applyAuthorization(st: *State, chain_id: u256, a: *const Authorization) !void {
+pub fn applyAuthorization(st: *State, chain_id: u256, a: *const Authorization) !void {
     if (a.chain_id != 0 and a.chain_id != chain_id) return;
     if (a.nonce >= std.math.maxInt(u64)) return;
     if (a.y_parity > 1 or a.s > secp.half_n) return;

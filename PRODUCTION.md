@@ -11,35 +11,56 @@ mainnet last, and mainnet only as a non-validating follower.
 ## P1 — Consensus correctness
 - [x] Prague + Osaka (+ BPO1–4) — all EEST state/blockchain/engine suites
 - [x] Fork schedule in `src/chain/spec.zig` (mainnet ForkID verified vs reth)
-- [ ] Cancun rules (Hoodi genesis fork; the 98 CancunToPrague fixtures) — agent 17
+- [x] Cancun rules (11-08: state 16,847, blockchain + engine 17,685; the 98 CancunToPrague fixtures pass;
+      17,745 with the 60 ShanghaiToCancun since Shanghai)
+- [x] Shanghai rules (EIP-3651/3855/3860/4895; 17-field header, pre-6780 SELFDESTRUCT, `engine_newPayloadV2`):
+      EEST Shanghai state/blockchain/engine + the 60 ShanghaiToCancun cases (11-08, HANDOFF 9). Paris and earlier:
+      out of scope (mainnet sync = snap from a post-Cancun pivot)
 - [x] Differential fuzzing harness (`zest-fuzz`) — keep extending (EVM programs vs a reference, RLP of blocks)
-- [ ] ethereum/tests legacy suites that still apply (GeneralStateTests ≥ Cancun), EEST develop refresh
+- [x] ethereum/tests legacy suites that still apply: v17.2 filled GeneralStateTests (Cancun, Prague),
+      BlockchainTests (Shanghai, Cancun, Prague), TransactionTests (`zest-txtest`) — 0 failures after the fixes in HANDOFF 9 (11-08)
+- [x] EEST refresh: `tests@v21.0.2` (execution-specs, 2026-10-26), Shanghai … Osaka — HANDOFF 9
+- [ ] Amsterdam (Glamsterdam) EIPs — in EEST v21 stable; list in HANDOFF 9 (not started)
+- [ ] RPC server routes for `engine_newPayloadV2/V3` (`src/rpc`, other owner); fork-correct header JSON
 
 ## P2 — Persistence
 - [x] Disk state store (LMDB, flat state + branch records), per-block changesets + `unwind`
 - [x] Reorgs on disk (tree ↔ `State.unwind`), real block numbers/hashes in commits (11-08; 9,250 forked EEST pairs pass on disk)
-- [ ] Chain DB: headers, bodies, receipts, canonical index, tx-hash lookup, block tree persisted
-- [ ] Restart recovery: reopen at the last committed block, fork choice restored, crash test (SIGKILL loop)
-- [ ] Pruning: changesets below finalized, receipts/history policy (EIP-4444 style)
+- [x] Chain DB: headers, bodies, receipts, canonical index, tx-hash lookup, block tree persisted — agent 20
+      (`src/db/chaindb.zig`, same LMDB env + txn as the state; format v4 since agent 28)
+- [x] Restart recovery: reopen at the last committed block, fork choice restored, crash test (SIGKILL loop) — agent 20
+      (`Tree.open`, `zest-crashtest`; incl. `overlap_sync`)
+- [x] Pruning: changesets ≤ finalized + side blocks that can no longer be canonical (agent 20; incremental
+      since agent 28: O(new blocks) per finalization); history expiry (EIP-4444 style, agent 28):
+      `chaindb.Options.history = .full | .since_block(N) | .keep_last(N)`, mainnet/Sepolia pre-merge presets
+      (geth's prune points), bounded batches at finalization + `Tree.expireHistory` catch-up, `HistoryExpired`
+      reads; receipts stored without blooms (format v4, eth/69 form). Open: the RPC/p2p mapping (HANDOFF 2b hooks)
+- [ ] `zest-engine --db` (`src/rpc/engine.zig` `Node` on the persisted tree: see HANDOFF item 2b)
 
 ## P3 — Sync
 - [x] RLPx, Hello, eth/68+69 Status, ForkID
-- [~] discv4 + eth header/body download (11-08: built + vectors; Hoodi ForkID matches peers; no live download yet — all peers too_many_peers; peer manager = agent 21)
-- [ ] Genesis loader + execute Hoodi from genesis (RPC-fed first) — agent 17
-- [ ] Full sync pipeline over p2p: headers → bodies → execute → commit, peer scoring, timeouts, retries
+- [x] discv4 + eth header/body download + peer manager (11-08: Hoodi blocks 0..20,000 downloaded live from Geth peers and verified from genesis, two-peer confirmation; HANDOFF 7c)
+- [x] Genesis loader + execute Hoodi from genesis (11-08: blocks 1–20,000 from a public RPC, every root exact)
+- [x] Full sync pipeline over p2p: headers → bodies → execute → commit, peer scoring, timeouts, retries (11-08, agent 26: `sync/pipeline.zig` — one process, chain DB as the downloader's store, bounded queue + backpressure, resumable from the stored head; live Hoodi from genesis, see HANDOFF 7d; header skeleton still open)
 - [ ] snap/1 state sync (account/storage ranges + proofs, healing) — required for mainnet
-- [ ] Serving peers: answer GetBlockHeaders/Bodies/Receipts, tx gossip (eth/68 announcements)
+- [~] Serving peers: ✅ GetBlockHeaders/Bodies/Receipts from the chain DB (eth/69 receipts, 1024 items / 2 MiB), Status = our head, eth/69 BlockRangeUpdate (agent 26, `p2p/serve.zig`); open: tx gossip (eth/68 announcements), inbound listener
 
 ## P4 — Engine API
 - [x] HTTP + JWT, newPayloadV4, forkchoiceUpdatedV3, getBlobs (no pool), capabilities, client version
 - [x] Block building + tx pool + getPayloadV4/V5 (11-08; 22,889/22,889 built blocks VALID, 22,586 byte-identical to fixtures; blob txs rejected until sidecars)
-- [ ] `zest-engine --db` (persistent node), SYNCING with backfill from p2p, newPayloadV3 (Cancun)
+- [ ] `zest-engine --db` (persistent node), SYNCING with backfill from p2p (✅ newPayloadV2/V3 routes for Shanghai/Cancun, agent 22)
 - [ ] Blob pool (EIP-4844 sidecars, Osaka cell proofs) → real getBlobsV1/V2
 
 ## P5 — User JSON-RPC
-- [ ] eth_getBalance/Code/StorageAt/TransactionCount, eth_call, eth_estimateGas, eth_getLogs (+ bloom
-      index), receipts, eth_feeHistory, eth_gasPrice/maxPriorityFeePerGas, debug_traceTransaction (later)
-- [ ] Hive `rpc-compat` conformance
+- [x] eth_getBalance/Code/StorageAt/TransactionCount, eth_call, eth_estimateGas, eth_createAccessList, eth_getLogs,
+      receipts, blocks/txs by hash/number/index, eth_feeHistory, eth_gasPrice/maxPriorityFeePerGas/blobBaseFee,
+      net_/web3_ — agent 22 (11-08; separate no-JWT port, `zest-engine --http`; `zest-rpctest` over every EEST engine
+      chain: 21,686 / 21,686; HANDOFF 5d)
+- [ ] Still open: eth_getProof, debug_traceTransaction & friends, eth_simulateV1, filters/subscriptions (WebSocket),
+      txpool_*, a log bloom index beyond the per-block header bloom, concurrent (lock-free) reads, `--db` node wiring
+      of `chaindata.ChainDb`
+- [ ] Hive `rpc-compat` conformance — its test chain starts at Frontier (PoW blocks 1–35) and ends in Amsterdam: zest
+      cannot import it (Cancun–Osaka only); 27 / 30 chain-independent golden cases match (the 3 others expect Amsterdam gas; HANDOFF 5d)
 
 ## P6 — Operations
 - [ ] One `zest` binary with a real CLI/config (network, datadir, ports, JWT, peers)
@@ -52,5 +73,9 @@ mainnet last, and mainnet only as a non-validating follower.
 - [ ] Mainnet non-validating follower (after snap sync), side by side with reth
 
 ## P8 — Hardening
-- [ ] External-style security review of p2p/RPC/engine attack surface; fuzz p2p message decoders
+- [x] Fuzz every network-facing decoder (11-08: 12 `zest-fuzz` targets — Snappy, RLPx handshake + frames,
+      discv4, ENR, p2p/eth messages, ForkID, JSON-RPC, JWT, HTTP, newPayload, block RLP; 2 pre-auth HTTP crashes,
+      Snappy over-allocation, BlockBodies padding, ForkID rule 1a fixed; HANDOFF "Network-facing decoders")
+- [ ] External-style security review of p2p/RPC/engine attack surface; JSON-RPC batch-size / nesting caps;
+      re-fuzz decoders the peer manager / downloader / user RPC add (snap/1, receipts, tx gossip)
 - [ ] Release build, reproducible version string, upgrade notes

@@ -1,4 +1,4 @@
-//! EVM interpreter (Prague rules).
+//! EVM interpreter (Shanghai, Cancun, Prague and Osaka rules).
 //!
 //! Frames are executed recursively; per-depth buffers (stack, memory,
 //! return data, jumpdest bitmap) are pooled on the `Evm` so a call costs no
@@ -12,6 +12,7 @@ const rlp = @import("../rlp.zig");
 const state_mod = @import("state.zig");
 const precompiles = @import("precompiles.zig");
 const bigint = @import("bigint.zig");
+const mpt = @import("../mpt.zig");
 const State = state_mod.State;
 const Address = P.Address;
 const Hash = P.Hash;
@@ -22,6 +23,12 @@ pub const max_initcode_size = 2 * max_code_size;
 const max_mem: u64 = 1 << 32;
 
 pub const Fork = enum(u8) {
+    /// Shanghai: Cancun without EIP-1153 (TLOAD/TSTORE), EIP-5656 (MCOPY),
+    /// EIP-4844 (BLOBHASH, blob txs, point evaluation 0x0a), EIP-7516
+    /// (BLOBBASEFEE) and EIP-6780 (SELFDESTRUCT always deletes the account);
+    /// outside the interpreter also without EIP-4788 (beacon root call) and the
+    /// blob header fields (17-field header).
+    shanghai,
     /// Cancun: Prague's opcode set, without EIP-7702 delegations (and, outside
     /// the interpreter, without EIP-2537/2935/6110/7002/7251/7623/7685).
     cancun,
@@ -646,6 +653,7 @@ const OpInfo = struct {
 
 fn opTable(fork: Fork) *const [256]OpInfo {
     return switch (fork) {
+        .shanghai => &op_table_shanghai,
         .cancun, .prague => &op_table_prague,
         .osaka => &op_table_osaka,
         .glamsterdam_sim => &op_table_glam,
@@ -660,6 +668,13 @@ const op_table_glam: [256]OpInfo = blk: {
     t[0xe8] = .of(3, 0, 0); // EXCHANGE
     t[0xf0].gas = glam.create_access; // CREATE: CREATE_ACCESS (EIP-8038) + state gas
     t[0xf5].gas = glam.create_access; // CREATE2
+    break :blk t;
+};
+
+/// Cancun added BLOBHASH + BLOBBASEFEE (EIP-4844/7516), TLOAD + TSTORE (EIP-1153), MCOPY (EIP-5656).
+const op_table_shanghai: [256]OpInfo = blk: {
+    var t = op_table_prague;
+    for ([_]u8{ 0x49, 0x4a, 0x5c, 0x5d, 0x5e }) |op| t[op] = .{};
     break :blk t;
 };
 
@@ -1359,8 +1374,9 @@ const Frame = struct {
                     if (comptime fork == .glamsterdam_sim) {
                         if (bal != 0 and !std.mem.eql(u8, &ben, &self)) try transferLog(st, self, ben, bal);
                     }
-                    // EIP-6780: only accounts created in this tx are destroyed.
-                    if (st.createdInTx(self)) {
+                    // EIP-6780 (Cancun): only accounts created in this tx are destroyed;
+                    // before it every SELFDESTRUCT deletes the account at the end of the tx.
+                    if (fork == .shanghai or st.createdInTx(self)) {
                         try st.markDestructed(self);
                         // Balance sent to self is burned (not since EIP-8246; its
                         // end-of-tx "clear but keep the balance" is not modelled).
@@ -1526,23 +1542,30 @@ const Frame = struct {
         const i = try f.expand(in_off, in_len);
         const o = try f.expand(out_off, out_len);
 
+        // Pay the access (and value-transfer) cost before the target is read,
+        // and the delegate's access cost before the delegate is read, as revm
+        // does (transfer cost, then `skip_cold_load` when the gas left cannot
+        // cover the cold surcharge; geth charges the cold cost before any read
+        // but checks emptiness before the 9000): a CALL that runs out of gas
+        // there never reads the account, so reth's stateless witness holds no
+        // proof for it (mainnet 26367202 tx 120, 26367222 tx 96). Charging in
+        // parts is unobservable: out of gas consumes the whole frame anyway.
+        // Simulated Glamsterdam: CALL_VALUE = ACCOUNT_WRITE + CALL_STIPEND, and a
+        // new account costs state gas (charged below) instead of 25000.
         const sim = evm.block.fork == .glamsterdam_sim;
-        var cost = try f.accessCost(addr);
+        const value_cost: u64 = if (value == 0) 0 else if (sim) glam.account_write + 2300 else 9000;
+        const pay = try f.accessCost(addr) + value_cost;
+        try f.useGas(pay);
+        var cost: u64 = 0;
         var new_acct = false;
-        if (value != 0) {
-            if (sim) {
-                cost += glam.account_write + 2300; // CALL_VALUE = ACCOUNT_WRITE + CALL_STIPEND
-                new_acct = kind == .call and st.isDead(addr);
-            } else {
-                cost += 9000;
-                if (kind == .call and st.isDead(addr)) cost += 25000;
-            }
+        if (value != 0 and kind == .call and st.isDead(addr)) {
+            if (sim) new_acct = true else cost += 25000;
         }
         const pre = precompiles.index(evm.block.fork, addr);
         var code = accountCode(st, addr);
         const deleg = if (evm.block.fork.atLeast(.prague)) state_mod.delegationTarget(code.code) else null; // EIP-7702
         if (deleg) |d| {
-            cost += try f.accessCost(d);
+            try f.useGas(try f.accessCost(d));
             code = accountCode(st, d);
         }
         try f.useGas(cost);
@@ -1723,5 +1746,116 @@ test "run: end of code, truncated PUSH, jumps and PC on padded code" {
         try std.testing.expectEqual(c.status, r.status);
         try std.testing.expectEqual(c.gas, r.gas_used);
         if (c.out) |v| try std.testing.expectEqual(v, P.u256FromBytes(r.output[0..32]));
+    };
+}
+
+/// Witness-mode state for the CALL read tests: `caller` (a contract), `deleg`
+/// (an EIP-7702 EOA delegating to `target`), and `target` (an EOA with a
+/// balance) whose account leaf is left out of the witness, so any read of
+/// `target` is an unprovable read (`State.read_error`).
+const CallWitness = struct {
+    const caller: Address = @splat(0xc1);
+    const deleg: Address = @splat(0xd1);
+    const target: Address = @splat(0xe1);
+    const other: Address = @splat(0xf1);
+    full: State,
+    w: State,
+    nodes: mpt.NodeMap = .empty,
+    codes: state_mod.CodeMap = .empty,
+
+    fn init(cw: *CallWitness, gpa: Allocator, ar: Allocator) !void {
+        cw.* = .{ .full = State.init(gpa), .w = State.init(gpa) };
+        const designator = state_mod.delegation_prefix ++ target;
+        try cw.full.addBalance(caller, 1_000_000);
+        try cw.full.setCode(caller, "\x00");
+        try cw.full.setNonce(deleg, 1);
+        try cw.full.setCode(deleg, &designator);
+        try cw.full.addBalance(target, 5);
+        for (0..16) |i| { // a fuller trie
+            var a = other;
+            a[0] = @as(u8, @intCast(i)) << 4;
+            try cw.full.addBalance(a, 1);
+        }
+        cw.full.endTx();
+        try cw.full.enableTracking();
+        try cw.full.account_trie.?.exportNodes(&cw.nodes, ar);
+        const root = try cw.full.commitRoot();
+        // Drop a node only the target's proof needs (its leaf).
+        const key = P.keccak(&target);
+        var hs: std.ArrayList(Hash) = .empty;
+        var it = cw.nodes.keyIterator();
+        while (it.next()) |h| try hs.append(ar, h.*);
+        var dropped = false;
+        for (hs.items) |h| {
+            if (std.mem.eql(u8, &h, &root)) continue;
+            const v = cw.nodes.get(h).?;
+            _ = cw.nodes.remove(h);
+            const others_ok = for ([_]Address{ caller, deleg }) |a| {
+                _ = mpt.lookup(&cw.nodes, root, &P.keccak(&a)) catch break false;
+            } else true;
+            if (others_ok) if (mpt.lookup(&cw.nodes, root, &key)) |_| {} else |er| if (er == error.MissingTrieNode) {
+                dropped = true;
+                break;
+            };
+            try cw.nodes.put(ar, h, v);
+        }
+        if (!dropped) return error.NoSuchNode;
+        try cw.codes.put(ar, P.keccak(&designator), try ar.dupe(u8, &designator));
+        try cw.w.enableWitnessTracking(root, &cw.nodes, &cw.codes);
+    }
+
+    fn deinit(cw: *CallWitness) void {
+        cw.w.deinit();
+        cw.full.deinit();
+    }
+
+    /// Run `code` as `caller` with `gas`; the frame's status and whether it read `target`.
+    fn run(cw: *CallWitness, gpa: Allocator, code: []const u8, gas: u64) !struct { status: Status, read_target: bool } {
+        var evm = Evm.init(gpa, &cw.w, .{
+            .coinbase = @splat(0),
+            .number = 1,
+            .timestamp = 1,
+            .gas_limit = 30_000_000,
+            .prevrandao = @splat(0),
+            .base_fee = 0,
+            .blob_base_fee = 1,
+            .chain_id = 1,
+        }, .{ .origin = @splat(0xaa), .gas_price = 0 });
+        defer evm.deinit();
+        const r = try evm.call(.{ .kind = .call, .caller = @splat(0xaa), .target = caller, .code = code, .value = 0, .input = "", .gas = gas, .depth = 0, .is_static = false });
+        const re = cw.w.read_error;
+        if (re) |e| try std.testing.expectEqual(target, e.addr);
+        return .{ .status = r.status, .read_target = re != null };
+    }
+};
+
+/// PUSH1 0 ×4 (ret/args), PUSH1 value, PUSH20 to, PUSH1 0 (gas), CALL, STOP: 21 gas before CALL.
+fn callCode(to: Address, value: u8) [35]u8 {
+    return .{ 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, value, 0x73 } ++ to ++ .{ 0x60, 0, 0xf1, 0x00 };
+}
+
+test "CALL reads its target only after the access (and value) cost is paid (revm/geth parity, stateless witnesses)" {
+    // reth's `debug_executionWitness` holds no proof for the target of a CALL
+    // that runs out of gas on the access (+ transfer) cost: revm skips that
+    // cold load (`skip_cold_load`). Mainnet 26367202 (cold target, 1,782 gas
+    // left) and 26367222 (value call, 4,504 gas left) depend on it. Each
+    // case: one gas short → out of gas, no read; exact → the target is read.
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const Case = struct { to: Address, value: u8, need: u64 };
+    const cases = [_]Case{
+        .{ .to = CallWitness.target, .value = 0, .need = 21 + 2600 }, // cold target
+        .{ .to = CallWitness.target, .value = 1, .need = 21 + 2600 + 9000 }, // + value transfer
+        .{ .to = CallWitness.deleg, .value = 0, .need = 21 + 2600 + 2600 }, // EIP-7702: cold delegate
+    };
+    for (cases) |c| for ([_]bool{ false, true }) |enough| {
+        var cw: CallWitness = undefined;
+        try cw.init(gpa, arena.allocator());
+        defer cw.deinit();
+        const code = callCode(c.to, c.value);
+        const r = try cw.run(gpa, &code, if (enough) c.need else c.need - 1);
+        try std.testing.expectEqual(enough, r.read_target);
+        if (!enough) try std.testing.expectEqual(Status.failure, r.status);
     };
 }

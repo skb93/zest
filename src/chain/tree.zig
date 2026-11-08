@@ -3,11 +3,12 @@
 //! of any of them (reorg).
 //!
 //! The tree drives one working `State` (`st`), which always holds the
-//! post-state of block `at`. Importing a block is the caller's job and is
-//! unchanged (`checkout(parent)`, then `blk.validateHeader` + `blk.execute`
-//! + `st.finalizeBlockAs(number, hash)` (in memory the same as
-//! `st.finalizeBlock()`), then `add`). Choosing the head is the
-//! caller's too (post-merge the consensus layer decides; `setHead`).
+//! post-state of block `at`. Importing a block: `checkout(parent)`, then
+//! `blk.validateHeader` + `blk.execute` (the caller's), then
+//! `commitBlock(block, raw_len, st.last_receipts, .{})`, which commits the
+//! state (`st.finalizeBlockAs(number, hash)`) and records the block. Choosing
+//! the head is the caller's too (post-merge the consensus layer decides:
+//! `setForkChoice` / `setHead`, or `.make_head` on `commitBlock`).
 //!
 //! How a state is reached (`checkout`):
 //!  * in memory: from the nearest ancestor that has a post-state snapshot
@@ -18,16 +19,34 @@
 //!    not, that is `error.ReplayFailed` (a determinism bug, not a block fault).
 //!  * disk mode (`st.backend != null`): the store holds exactly the chain
 //!    from the base to `at` (every block committed with its real number and
-//!    hash: `State.finalizeBase` for the base, `State.finalizeBlockAs` for
-//!    each block; `add` checks the store head). `checkout` finds the fork
-//!    point (the newest common ancestor of `at` and the target), undoes the
-//!    blocks above it from their changesets (`State.unwind`), then
-//!    re-executes the target branch's blocks (kept in the tree), committing
-//!    each. Changesets cover the last `statedb.Options.history` blocks: a
-//!    fork point further below the store head is `error.ReorgTooDeep`,
-//!    returned before anything changes. No snapshots are taken.
+//!    hash). `checkout` finds the fork point (the newest common ancestor of
+//!    `at` and the target), undoes the blocks above it from their changesets
+//!    (`State.unwind`), then re-executes the target branch's blocks (kept in
+//!    the tree), committing each. Changesets cover the last
+//!    `statedb.Options.history` blocks: a fork point further below the store
+//!    head is `error.ReorgTooDeep`, returned before anything changes. No
+//!    snapshots are taken.
 //!
-//! Block data (`blk.Block` slices) is not copied: it must outlive the tree.
+//! Disk mode persists the tree (`db/chaindb.zig`, same LMDB environment):
+//!  * `commitBase` stores the base header with the base state commit;
+//!  * `commitBlock` stores the block (header, body, receipts; side-chain
+//!    blocks too) in the SAME transaction as its state commit, so the state
+//!    head is always a stored block, whatever the crash point;
+//!  * `setForkChoice` / `setHead` (and `.make_head`) rewrite the canonical
+//!    index (number → hash, tx-hash index) from the fork point up, store the
+//!    head / safe / finalized pointers and, when the finalized block moves,
+//!    prune (`chaindb.prune`: side blocks that can no longer become
+//!    canonical, changesets ≤ finalized, one bounded history-expiry batch
+//!    per `chain_opts.history`), in one transaction; `expireHistory` runs
+//!    further expiry batches in their own transactions (catching up);
+//!  * `open` rebuilds the tree from the store after a restart or crash:
+//!    the blocks above the finalized block (or the last `keep`), the fork
+//!    choice, and `at` = the state head; if the state is not at the head it
+//!    is moved there (`checkout`: unwind and/or re-execute).
+//!
+//! Block data (`blk.Block` slices) given to `add` / `commitBlock` is not
+//! copied: it must outlive the tree. Blocks restored by `open` live in the
+//! tree's own arena.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -35,7 +54,9 @@ const P = @import("../primitives.zig");
 const blk = @import("block.zig");
 const spec_mod = @import("spec.zig");
 const State = @import("../evm/state.zig").State;
+const chaindb = @import("../db/chaindb.zig");
 const Hash = P.Hash;
+const zero_hash: Hash = @splat(0);
 
 pub const Error = error{
     UnknownBlock,
@@ -48,6 +69,18 @@ pub const Error = error{
     /// (`base` at `init`, the added block at `add`, `at` at `checkout`), e.g.
     /// a block was committed with `State.finalizeBlock` (zero hash).
     StoreHeadMismatch,
+    /// Disk mode `add`: the block is not in the chain store (use `commitBlock`).
+    NotStored,
+    /// Disk mode: the store has no chain data for this (`init`: the base was
+    /// not committed with `commitBase`; `open`: no base / fork choice).
+    NoChainData,
+    /// `open`: the store holds no state at all (nothing was committed).
+    NoState,
+    /// `open`: the state head is not a stored block with the store's root
+    /// (chain data and state were not committed together: never expected).
+    ChainStateMismatch,
+    /// `setForkChoice`: safe / finalized is not the head or an ancestor of it.
+    InvalidForkChoice,
     ReplayFailed,
     UnsupportedFork,
     StateStore,
@@ -63,6 +96,21 @@ pub const Node = struct {
     snapshot: ?*State = null,
 };
 
+pub const CommitOptions = struct {
+    /// Make the block the head in the same transaction (canonical index +
+    /// fork-choice pointer; safe/finalized unchanged).
+    make_head: bool = false,
+};
+
+pub const OpenOptions = struct {
+    /// Without a finalized block, restore the blocks from this many below
+    /// min(head, state head) (default: the changeset history, the reorg
+    /// reach of the store).
+    keep: ?u64 = null,
+    snapshot_interval: u64 = 0,
+    chain: chaindb.Options = .{},
+};
+
 pub const Tree = struct {
     gpa: Allocator,
     spec: *const spec_mod.ChainSpec,
@@ -73,8 +121,13 @@ pub const Tree = struct {
     at: Hash,
     /// Canonical head (set by the caller's fork choice).
     head: Hash,
+    /// Fork-choice safe / finalized blocks (zero: unset).
+    safe: Hash = zero_hash,
+    finalized: Hash = zero_hash,
     /// In memory: snapshot every block whose number is a multiple of this (0: base only).
     snapshot_interval: u64,
+    /// Disk mode: chain-store policy (tx index, receipts).
+    chain_opts: chaindb.Options = .{},
     /// Some block has more than one child: there is a side chain.
     forked: bool = false,
     /// Diagnostics: blocks re-executed and snapshots restored by `checkout`;
@@ -82,14 +135,122 @@ pub const Tree = struct {
     replays: usize = 0,
     restores: usize = 0,
     unwinds: usize = 0,
+    /// `open`: blocks restored from the store; the state had to be moved
+    /// to the head (`checkout`).
+    restored: usize = 0,
+    repaired: bool = false,
+    /// Disk mode: blocks dropped by pruning (store + tree).
+    pruned: usize = 0,
+    /// Disk mode: canonical blocks whose history (body, receipts, tx index) expired.
+    expired: u64 = 0,
+    /// Blocks restored by `open` (their bytes).
+    store_arena: ?*std.heap.ArenaAllocator = null,
+
+    /// Disk mode: commit the working state (the post-state of `base`, e.g.
+    /// genesis, already `commitRoot`-ed) as the store's base, together with
+    /// the base header as the whole chain (canonical, fork-choice head).
+    /// Then `init` the tree on it.
+    pub fn commitBase(st: *State, base: *const blk.Header) Error!void {
+        const db = st.backend.?;
+        var arena = std.heap.ArenaAllocator.init(st.gpa);
+        defer arena.deinit();
+        chaindb.putBase(db, arena.allocator(), base) catch |e| return storeErr(e);
+        st.finalizeBase(base.number, base.hash) catch |e| return storeErr(e);
+    }
 
     /// `st` must hold the post-state of `base` (e.g. genesis); in disk mode
-    /// committed as the store's base (`State.finalizeBase(base.number, base.hash)`).
+    /// committed as the store's base with `commitBase`.
     pub fn init(gpa: Allocator, spec: *const spec_mod.ChainSpec, st: *State, base: blk.Header, snapshot_interval: u64) Error!Tree {
-        if (st.backend != null) try checkStoreHead(st, base.number, base.hash);
+        if (st.backend) |db| {
+            try checkStoreHead(st, base.number, base.hash);
+            const r = chaindb.Reader.of(db) catch return error.StateStore;
+            const b = (r.base() catch return error.StateStore) orelse return error.NoChainData;
+            if (b.number != base.number or !std.mem.eql(u8, &b.hash, &base.hash)) return error.NoChainData;
+        }
         var t: Tree = .{ .gpa = gpa, .spec = spec, .st = st, .base = base.hash, .at = base.hash, .head = base.hash, .snapshot_interval = snapshot_interval };
         try t.nodes.put(gpa, base.hash, .{ .header = base, .block = null, .raw_len = 0 });
         if (st.backend == null) t.nodes.getPtr(base.hash).?.snapshot = try t.snapshot();
+        return t;
+    }
+
+    /// Disk mode: rebuild the tree from the store (after a restart or a
+    /// crash). The tree's root is the finalized block, or `keep` blocks below
+    /// min(head, state head) (never below the store's base, and low enough
+    /// that the state head's branch meets the canonical chain above it);
+    /// every stored block descending from the root is restored. `at` = the
+    /// state head (which must be a stored block with the store's root, else
+    /// `error.ChainStateMismatch`); if it is not the fork-choice head, the
+    /// state is moved there (`repaired`). `st` must be attached, tracking.
+    pub fn open(gpa: Allocator, spec: *const spec_mod.ChainSpec, st: *State, opts: OpenOptions) Error!Tree {
+        const db = st.backend.?;
+        if (db.txn != null) db.abort();
+        const store = try gpa.create(std.heap.ArenaAllocator);
+        store.* = .init(gpa);
+        var t: Tree = .{ .gpa = gpa, .spec = spec, .st = st, .base = undefined, .at = undefined, .head = undefined, .snapshot_interval = opts.snapshot_interval, .chain_opts = opts.chain, .store_arena = store };
+        errdefer t.deinit();
+        const ar = store.allocator();
+        var tmp_state = std.heap.ArenaAllocator.init(gpa);
+        defer tmp_state.deinit();
+        const tmp = tmp_state.allocator();
+
+        const r = chaindb.Reader.of(db) catch |e| return storeErr(e);
+        const sh = (db.getHead() catch |e| return storeErr(e)) orelse return error.NoState;
+        const cbase = (r.base() catch |e| return storeErr(e)) orelse return error.NoChainData;
+        const fc = (r.forkChoice() catch |e| return storeErr(e)) orelse return error.NoChainData;
+        const shh = (r.header(tmp, &sh.hash) catch |e| return storeErr(e)) orelse return error.ChainStateMismatch;
+        if (shh.number != sh.number or !std.mem.eql(u8, &shh.state_root, &sh.state_root)) return error.ChainStateMismatch;
+        const hh = (r.header(tmp, &fc.head) catch |e| return storeErr(e)) orelse return error.StateStore;
+
+        // The root.
+        const lo = @min(hh.number, shh.number);
+        var root_n = @max(cbase.number, lo -| (opts.keep orelse db.opts.history));
+        if (!std.mem.eql(u8, &fc.finalized, &zero_hash)) {
+            if (r.header(tmp, &fc.finalized) catch |e| return storeErr(e)) |fh| {
+                if (fh.number > root_n and fh.number <= lo) root_n = fh.number;
+            }
+        }
+        // The state head's branch must meet the canonical chain at or above the root.
+        var cur = shh;
+        while (true) {
+            const c = (r.canonicalHash(cur.number) catch |e| return storeErr(e)) orelse zero_hash;
+            if (std.mem.eql(u8, &c, &cur.hash)) break;
+            if (cur.number <= cbase.number) return error.ChainStateMismatch;
+            cur = (r.header(tmp, &cur.parent_hash) catch |e| return storeErr(e)) orelse return error.ChainStateMismatch;
+        }
+        root_n = @min(root_n, cur.number);
+        const root_hash = (r.canonicalHash(root_n) catch |e| return storeErr(e)) orelse return error.StateStore;
+        const root_h = (r.header(ar, &root_hash) catch |e| return storeErr(e)) orelse return error.StateStore;
+        t.base = root_hash;
+        try t.nodes.put(gpa, root_hash, .{ .header = root_h, .block = null, .raw_len = 0 });
+
+        // Every stored block above the root that descends from it, in number order.
+        {
+            const c = r.t.cursor(db.chain.blocks) catch |e| return storeErr(e);
+            defer c.close();
+            var key: [8]u8 = undefined;
+            std.mem.writeInt(u64, &key, root_n + 1, .big);
+            var it = c.get(.set_range, &key, null) catch |e| return storeErr(e);
+            while (it) |kv| : (it = c.get(.next, null, null) catch |e| return storeErr(e)) {
+                const hash: Hash = kv.key[8..40].*;
+                const raw_len = std.mem.readInt(u64, kv.val[0..8], .big);
+                const h = (r.header(tmp, &hash) catch |e| return storeErr(e)) orelse return error.StateStore;
+                const parent = t.nodes.getPtr(h.parent_hash) orelse continue;
+                parent.children += 1;
+                if (parent.children > 1) t.forked = true;
+                const sb = (r.block(ar, &hash, spec.chain_id) catch |e| return storeErr(e)) orelse return error.StateStore;
+                try t.nodes.put(gpa, hash, .{ .header = sb.block.header, .block = sb.block, .raw_len = @intCast(raw_len) });
+                t.restored += 1;
+            }
+        }
+        if (!t.nodes.contains(sh.hash) or !t.nodes.contains(fc.head)) return error.StateStore;
+        t.at = sh.hash;
+        t.head = fc.head;
+        t.safe = if (t.nodes.contains(fc.safe)) fc.safe else zero_hash;
+        t.finalized = if (t.nodes.contains(fc.finalized)) fc.finalized else zero_hash;
+        if (!std.mem.eql(u8, &t.at, &t.head)) {
+            try t.checkout(t.head);
+            t.repaired = true;
+        }
         return t;
     }
 
@@ -100,26 +261,145 @@ pub const Tree = struct {
             t.gpa.destroy(s);
         };
         t.nodes.deinit(t.gpa);
+        if (t.store_arena) |a| {
+            a.deinit();
+            t.gpa.destroy(a);
+        }
     }
 
     pub fn get(t: *const Tree, hash: Hash) ?*const Node {
         return t.nodes.getPtr(hash);
     }
 
+    /// In the tree, or (disk mode) in the chain store: e.g. a canonical block
+    /// below the tree's root (finalized, or not restored by `open`).
+    pub fn isKnown(t: *const Tree, hash: Hash) Error!bool {
+        if (t.nodes.contains(hash)) return true;
+        const db = t.st.backend orelse return false;
+        const r = chaindb.Reader.of(db) catch return error.StateStore;
+        return r.hasBlock(&hash) catch error.StateStore;
+    }
+
     pub fn header(t: *const Tree, hash: Hash) ?*const blk.Header {
         return if (t.nodes.getPtr(hash)) |n| &n.header else null;
     }
 
+    /// Make `hash` the head (safe / finalized unchanged).
     pub fn setHead(t: *Tree, hash: Hash) Error!void {
-        if (!t.nodes.contains(hash)) return error.UnknownBlock;
-        t.head = hash;
+        return t.setForkChoice(hash, t.safe, t.finalized);
+    }
+
+    /// Fork choice: head, safe and finalized (zero: unset). Safe and
+    /// finalized must be the head or its ancestors. Disk mode: persisted in
+    /// one transaction with the canonical-index rewrite and, when the
+    /// finalized block moved, pruning (see the file comment).
+    pub fn setForkChoice(t: *Tree, head: Hash, safe: Hash, finalized: Hash) Error!void {
+        if (!t.nodes.contains(head)) return error.UnknownBlock;
+        for ([_]Hash{ safe, finalized }) |h| {
+            if (std.mem.eql(u8, &h, &zero_hash)) continue;
+            if (!t.isAncestor(h, head)) return error.InvalidForkChoice;
+        }
+        var prune_fin = false;
+        if (t.st.backend) |db| {
+            // Between blocks an open transaction holds at most an empty
+            // re-apply (after a rejected block): discard it.
+            if (db.txn != null and db.dirty) t.st.rollbackBlock() catch return error.StateStore;
+            var arena = std.heap.ArenaAllocator.init(t.gpa);
+            defer arena.deinit();
+            const fin_moved = !std.mem.eql(u8, &finalized, &zero_hash) and !std.mem.eql(u8, &finalized, &t.finalized);
+            const ps = persistForkChoice(db, arena.allocator(), t.chain_opts, .{ .head = head, .safe = safe, .finalized = finalized }, fin_moved) catch |e| {
+                db.abort();
+                return storeErr(e);
+            };
+            prune_fin = fin_moved and !ps.deferred;
+            t.pruned += ps.blocks;
+            t.expired += ps.expired.blocks;
+        }
+        t.head = head;
+        t.safe = safe;
+        t.finalized = finalized;
+        if (prune_fin) try t.pruneMemory(finalized);
+    }
+
+    fn persistForkChoice(db: *chaindb.Db, ar: Allocator, opts: chaindb.Options, fc: chaindb.ForkChoice, prune: bool) !chaindb.PruneStats {
+        _ = try chaindb.setCanonical(db, ar, opts, &fc.head);
+        try chaindb.putForkChoice(db, fc);
+        const ps: chaindb.PruneStats = if (prune) try chaindb.prune(db, ar, opts, &fc.finalized) else .{};
+        try db.commitWrites();
+        return ps;
+    }
+
+    /// Disk mode: one history-expiry batch (`chaindb.expire`, at most
+    /// `max_blocks` blocks / about `max_txs` tx-index entries) in its own
+    /// transaction, committed only if it expired something. For catching up
+    /// (a policy switched on, a long finalization jump): call while
+    /// `!stats.done()` between blocks. Nothing in the tree changes (expiry
+    /// stays below its root).
+    pub fn expireHistory(t: *Tree, max_blocks: u64, max_txs: u64) Error!chaindb.ExpireStats {
+        const db = t.st.backend orelse return .{};
+        if (db.txn != null and db.dirty) t.st.rollbackBlock() catch return error.StateStore;
+        var arena = std.heap.ArenaAllocator.init(t.gpa);
+        defer arena.deinit();
+        const s = chaindb.expire(db, arena.allocator(), t.chain_opts, max_blocks, max_txs) catch |e| {
+            db.abort();
+            return storeErr(e);
+        };
+        if (s.blocks > 0) db.commitWrites() catch |e| {
+            db.abort();
+            return storeErr(e);
+        };
+        t.expired += s.blocks;
+        return s;
+    }
+
+    /// Is `anc` the block `desc` or one of its ancestors (both known)?
+    fn isAncestor(t: *const Tree, anc: Hash, desc: Hash) bool {
+        const a = t.nodes.getPtr(anc) orelse return false;
+        var cur = desc;
+        while (true) {
+            if (std.mem.eql(u8, &cur, &anc)) return true;
+            const node = t.nodes.getPtr(cur) orelse return false;
+            if (node.block == null or node.header.number <= a.header.number) return false;
+            cur = node.header.parent_hash;
+        }
+    }
+
+    /// Disk mode, after `chaindb.prune`: the finalized block becomes the
+    /// tree's root; blocks that do not descend from it are dropped (their
+    /// memory, if restored by `open`, stays in the arena until `deinit`).
+    fn pruneMemory(t: *Tree, fin: Hash) Error!void {
+        const fnode = t.nodes.getPtr(fin).?;
+        const at_n = t.nodes.getPtr(t.at).?.header.number;
+        if (at_n < fnode.header.number) return; // the state lags below: keep its ancestry
+        var dead: std.ArrayList(Hash) = .empty;
+        defer dead.deinit(t.gpa);
+        var it = t.nodes.iterator();
+        while (it.next()) |kv| {
+            if (t.isAncestor(fin, kv.key_ptr.*)) continue;
+            try dead.append(t.gpa, kv.key_ptr.*);
+        }
+        for (dead.items) |h| {
+            if (std.mem.eql(u8, &h, &t.at)) return; // never expected (chaindb.prune deferred)
+        }
+        for (dead.items) |h| {
+            const kv = t.nodes.fetchRemove(h).?;
+            if (kv.value.snapshot) |s| {
+                s.deinit();
+                t.gpa.destroy(s);
+            }
+            if (t.nodes.getPtr(kv.value.header.parent_hash)) |p| p.children -|= 1;
+        }
+        const f = t.nodes.getPtr(fin).?;
+        f.block = null; // the new root
+        t.base = fin;
     }
 
     pub const Ancestry = struct { hashes: []const Hash, base: u64 };
 
     /// BLOCKHASH window for a child of `parent`: the hashes of the (at most
     /// 256) blocks ending at `parent` along its own branch, oldest first, and
-    /// the number of the first. Memory from `ar`.
+    /// the number of the first. Below the tree's root (disk mode) the
+    /// canonical index supplies the older hashes. Memory from `ar`.
     pub fn ancestry(t: *const Tree, ar: Allocator, parent: Hash) Error!Ancestry {
         const p = t.nodes.getPtr(parent) orelse return error.UnknownBlock;
         const n: usize = @intCast(@min(256, p.header.number + 1));
@@ -127,30 +407,72 @@ pub const Tree = struct {
         var cur = parent;
         var i = n;
         var got: usize = 0;
+        var last: u64 = p.header.number;
         while (i > 0) {
             const node = t.nodes.getPtr(cur) orelse break;
             i -= 1;
             out[i] = cur;
             got += 1;
-            if (node.block == null) break; // the base: nothing older is known
+            last = node.header.number;
+            if (node.block == null) break; // the root: nothing older in the tree
             cur = node.header.parent_hash;
         }
+        if (i > 0 and last > 0) if (t.st.backend) |db| {
+            const r = chaindb.Reader.of(db) catch return error.StateStore;
+            while (i > 0 and last > 0) {
+                last -= 1;
+                const h = (r.canonicalHash(last) catch return error.StateStore) orelse break;
+                i -= 1;
+                out[i] = h;
+                got += 1;
+            }
+        };
         return .{ .hashes = out[i..], .base = p.header.number + 1 - got };
     }
 
     /// Record `block`, which the caller has just executed on the post-state of
-    /// its parent (`at`) and finalized (disk mode: with
-    /// `State.finalizeBlockAs(number, hash)`): `st` now holds `block`'s post-state.
+    /// its parent (`at`) and finalized (in memory: `st.finalizeBlock*`). Disk
+    /// mode: the block must already be stored (`commitBlock` does both).
     pub fn add(t: *Tree, block: *const blk.Block, raw_len: usize) Error!void {
         const parent = t.nodes.getPtr(block.header.parent_hash) orelse return error.UnknownBlock;
         if (!std.mem.eql(u8, &block.header.parent_hash, &t.at)) return error.NotOnWorkingState;
         if (t.nodes.contains(block.header.hash)) return error.AlreadyKnown;
-        if (t.st.backend != null) try checkStoreHead(t.st, block.header.number, block.header.hash);
+        if (t.st.backend) |db| {
+            try checkStoreHead(t.st, block.header.number, block.header.hash);
+            const r = chaindb.Reader.of(db) catch return error.StateStore;
+            if (!(r.hasBlock(&block.header.hash) catch return error.StateStore)) return error.NotStored;
+        }
         parent.children += 1;
         if (parent.children > 1) t.forked = true;
         try t.nodes.put(t.gpa, block.header.hash, .{ .header = block.header, .block = block.*, .raw_len = raw_len });
         t.at = block.header.hash;
         try t.maybeSnapshot(t.nodes.getPtr(block.header.hash).?);
+    }
+
+    /// Commit `block`, just executed on the post-state of its parent (`at`,
+    /// state root already computed by `blk.execute`), and record it. Disk
+    /// mode: the block's header, body and `receipts` (consensus encodings,
+    /// e.g. `st.last_receipts`) go into the same LMDB transaction as its
+    /// state (`st.finalizeBlockAs`), plus, with `make_head`, the canonical
+    /// index and the fork-choice head. In memory: `finalizeBlockAs` + `add`.
+    pub fn commitBlock(t: *Tree, block: *const blk.Block, raw_len: usize, receipts: []const []const u8, opts: CommitOptions) Error!void {
+        const hash = block.header.hash;
+        if (t.nodes.contains(hash)) return error.AlreadyKnown;
+        if (!t.nodes.contains(block.header.parent_hash)) return error.UnknownBlock;
+        if (!std.mem.eql(u8, &block.header.parent_hash, &t.at)) return error.NotOnWorkingState;
+        if (t.st.backend) |db| {
+            var arena = std.heap.ArenaAllocator.init(t.gpa);
+            defer arena.deinit();
+            const ar = arena.allocator();
+            chaindb.putBlock(db, ar, block, raw_len, receipts) catch |e| return storeErr(e);
+            if (opts.make_head) {
+                _ = chaindb.setCanonical(db, ar, t.chain_opts, &hash) catch |e| return storeErr(e);
+                chaindb.putForkChoice(db, .{ .head = hash, .safe = t.safe, .finalized = t.finalized }) catch |e| return storeErr(e);
+            }
+        }
+        t.st.finalizeBlockAs(block.header.number, hash) catch |e| return storeErr(e);
+        try t.add(block, raw_len);
+        if (opts.make_head) t.head = hash;
     }
 
     /// Move `st` to the post-state of the known block `hash`.
@@ -241,6 +563,12 @@ pub const Tree = struct {
             try t.replay(path.items[i]);
         }
         std.debug.assert(std.mem.eql(u8, &t.at, &hash));
+    }
+
+    fn storeErr(e: anyerror) Error {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        std.log.err("chain store: {t}", .{e});
+        return error.StateStore;
     }
 
     fn checkStoreHead(st: *State, number: u64, hash: Hash) Error!void {
@@ -375,10 +703,10 @@ fn importBlock(ar: Allocator, t: *Tree, b: *const blk.Block) !void {
     const cfg = t.spec.configAt(b.header.timestamp).?;
     try blk.validateHeader(&cfg, &b.header, parent);
     const anc = try t.ancestry(ar, b.header.parent_hash);
-    try blk.execute(testing.allocator, ar, &cfg, t.st, b, anc.hashes, anc.base, 1000);
+    const len: usize = @intCast(try chaindb.blockRlpLen(ar, b));
+    try blk.execute(testing.allocator, ar, &cfg, t.st, b, anc.hashes, anc.base, len);
     try testing.expectEqualSlices(u8, &b.header.state_root, &(try t.st.commitRoot()));
-    try t.st.finalizeBlockAs(b.header.number, b.header.hash);
-    try t.add(b, 1000);
+    try t.commitBlock(b, len, t.st.last_receipts, .{});
 }
 
 fn expectState(t: *Tree, b: *const blk.Block, x: P.Address, x_gwei: u64, y: P.Address, y_gwei: u64) !void {
@@ -523,7 +851,7 @@ const DiskState = struct {
         }
         d.st.endTx();
         try testing.expectEqualSlices(u8, &g.state_root, &(try d.st.commitRoot()));
-        try d.st.finalizeBase(g.number, g.hash);
+        try Tree.commitBase(&d.st, g);
     }
 
     fn close(d: *DiskState) void {
@@ -531,7 +859,29 @@ const DiskState = struct {
         d.db.close();
         d.tmp.cleanup();
     }
+
+    /// Close and reopen the store (a restart): a fresh `State` on it.
+    fn reopen(d: *DiskState) !void {
+        const gpa = testing.allocator;
+        const history = d.db.opts.history;
+        d.st.deinit();
+        d.db.close();
+        const path = std.mem.sliceTo(&d.path_buf, 0);
+        d.db = try statedb.Db.open(gpa, d.path_buf[0..path.len :0], .{ .record_min = 2, .ref_min = 2, .threads = 1, .history = history, .lmdb = .{ .no_sync = true, .map_size = 1 << 30 } });
+        d.st = State.init(gpa);
+        d.st.attach(&d.db);
+        d.st.cache_limit = 0;
+        try d.st.enableTracking();
+    }
 };
+
+fn verifyStore(db: *statedb.Db) !chaindb.Verified {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const v = try chaindb.verify(db, arena.allocator(), .{});
+    _ = try db.checkRecords(testing.allocator);
+    return v;
+}
 
 /// Move both trees to `b`; the disk tree must reach the in-memory tree's state.
 fn expectBoth(td: *Tree, tm: *Tree, b: *const blk.Block, x: P.Address, x_gwei: u64, y: P.Address, y_gwei: u64) !void {
@@ -678,4 +1028,221 @@ test "side chain on disk: reorg past the changeset history fails cleanly" {
     try expectBoth(&td, &tm, &b[2], x, 1 + 2, y, 8 + 16 + 32);
     try importBlock(ar, &tm, &c[0]);
     try expectState(&tm, &c[0], x, 1, z, 64);
+}
+
+// --- disk mode: the persisted tree -------------------------------------------
+
+fn expectCanonical(db: *statedb.Db, chain: []const *const blk.Block, g: *const blk.Header) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const r = try chaindb.Reader.of(db);
+    try testing.expectEqualSlices(u8, &g.hash, &(try r.canonicalHash(g.number)).?);
+    for (chain) |b| {
+        try testing.expectEqualSlices(u8, &b.header.hash, &(try r.canonicalHash(b.header.number)).?);
+        const sb = (try r.blockByNumber(ar, b.header.number, test_spec.chain_id)).?;
+        try testing.expectEqualSlices(u8, &b.header.hash, &sb.block.header.hash);
+        try testing.expectEqual(b.withdrawals.len, sb.block.withdrawals.len);
+        try testing.expectEqual(try chaindb.blockRlpLen(ar, b), sb.raw_len);
+        try testing.expectEqual(@as(usize, 0), (try r.receipts(ar, &b.header.hash)).?.len);
+    }
+    try testing.expectEqual(@as(?Hash, null), try r.canonicalHash(chain[chain.len - 1].header.number + 1));
+    try testing.expectEqual(chain[chain.len - 1].header.number, (try r.canonicalTop()).?);
+}
+
+test "chain store: blocks + fork choice persisted, canonical index rewritten on reorg, tree restored on open" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const x: P.Address = @splat(0xaa);
+    const y: P.Address = @splat(0xbb);
+
+    // A = G-A1-A2-A3, B = G-A1-B2-B3-B4.
+    var ref_a = try genesisState(gpa);
+    defer ref_a.deinit();
+    const g = try genesisHeader(ar, &ref_a);
+    var ref_b = try ref_a.clone();
+    defer ref_b.deinit();
+    const a = try sealChain(ar, &ref_a, &g, &.{g.hash}, 3, 0, x, 1);
+    try replayOn(ar, &ref_b, a[0..1], &.{g.hash});
+    const b = try sealChain(ar, &ref_b, &a[0].header, &.{ g.hash, a[0].header.hash }, 3, 1, y, 8);
+
+    var disk: DiskState = .{ .tmp = undefined };
+    try disk.open(128, &g);
+    defer disk.close();
+    // A store without chain data is refused (e.g. a version-2 store).
+    {
+        var td = try Tree.init(gpa, &test_spec, &disk.st, g, 0);
+        defer td.deinit();
+        for (a) |*blk_| {
+            try importBlock(ar, &td, blk_);
+            try td.setHead(blk_.header.hash);
+        }
+        try expectCanonical(&disk.db, &.{ &a[0], &a[1], &a[2] }, &g);
+        _ = try verifyStore(&disk.db);
+        // B: side blocks (the state follows them; the head stays A3) ...
+        for (b) |*blk_| try importBlock(ar, &td, blk_);
+        try expectCanonical(&disk.db, &.{ &a[0], &a[1], &a[2] }, &g);
+        try testing.expectEqualSlices(u8, &b[2].header.hash, &(try disk.db.getHead()).?.hash);
+        _ = try verifyStore(&disk.db);
+        // ... until the fork choice moves: the index is rewritten from the fork point (block 1).
+        try td.setHead(b[2].header.hash);
+        try expectCanonical(&disk.db, &.{ &a[0], &b[0], &b[1], &b[2] }, &g);
+        const v = try verifyStore(&disk.db);
+        try testing.expectEqual(@as(u64, 5), v.canonical);
+        try testing.expectEqual(@as(u64, 7), v.stored);
+        // A side block is still readable by hash.
+        const r = try chaindb.Reader.of(&disk.db);
+        try testing.expectEqual(a[2].header.number, (try r.block(ar, &a[2].header.hash, 1)).?.block.header.number);
+        // Back to A with the head moving down first (a shorter canonical chain), then up.
+        try td.setHead(a[1].header.hash);
+        try expectCanonical(&disk.db, &.{ &a[0], &a[1] }, &g);
+        try td.setHead(a[2].header.hash);
+        try expectCanonical(&disk.db, &.{ &a[0], &a[1], &a[2] }, &g);
+        // Leave the state on B4 while the head is A3: `open` must repair that.
+        try testing.expectEqualSlices(u8, &b[2].header.hash, &td.at);
+    }
+    try disk.reopen();
+    {
+        var td = try Tree.open(gpa, &test_spec, &disk.st, .{});
+        defer td.deinit();
+        try testing.expect(td.repaired);
+        try testing.expectEqual(@as(usize, 6), td.restored);
+        try testing.expectEqualSlices(u8, &a[2].header.hash, &td.at);
+        try testing.expectEqualSlices(u8, &a[2].header.hash, &td.head);
+        try testing.expect(td.forked);
+        _ = try verifyStore(&disk.db);
+        // Restored blocks replay: both branches reachable.
+        try expectState(&td, &b[2], x, 1, y, 8 + 16 + 32);
+        try expectState(&td, &a[1], x, 1 + 2, y, 0);
+        try td.setHead(b[2].header.hash);
+        try expectState(&td, &b[2], x, 1, y, 8 + 16 + 32);
+        try testing.expectEqual(@as(Hash, b[1].header.hash), (try td.ancestry(ar, b[1].header.hash)).hashes[3]);
+    }
+    try disk.reopen();
+    {
+        var td = try Tree.open(gpa, &test_spec, &disk.st, .{});
+        defer td.deinit();
+        try testing.expect(!td.repaired);
+        try expectCanonical(&disk.db, &.{ &a[0], &b[0], &b[1], &b[2] }, &g);
+        // A known block is not imported twice; an unstored one can't be `add`ed in disk mode.
+        try testing.expectError(error.AlreadyKnown, td.commitBlock(&b[2], 0, &.{}, .{}));
+    }
+}
+
+test "chain store: finalized block prunes side blocks + changesets; open restores above it" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const x: P.Address = @splat(0xaa);
+    const y: P.Address = @splat(0xbb);
+
+    // A = G-A1-A2-A3, B = G-A1-B2-B3-B4.
+    var ref_a = try genesisState(gpa);
+    defer ref_a.deinit();
+    const g = try genesisHeader(ar, &ref_a);
+    var ref_b = try ref_a.clone();
+    defer ref_b.deinit();
+    const a = try sealChain(ar, &ref_a, &g, &.{g.hash}, 3, 0, x, 1);
+    try replayOn(ar, &ref_b, a[0..1], &.{g.hash});
+    const b = try sealChain(ar, &ref_b, &a[0].header, &.{ g.hash, a[0].header.hash }, 3, 1, y, 8);
+
+    var disk: DiskState = .{ .tmp = undefined };
+    try disk.open(128, &g);
+    defer disk.close();
+    {
+        var td = try Tree.init(gpa, &test_spec, &disk.st, g, 0);
+        defer td.deinit();
+        for (a) |*blk_| try importBlock(ar, &td, blk_);
+        for (b) |*blk_| try importBlock(ar, &td, blk_);
+        // Safe / finalized must be ancestors of the head.
+        try testing.expectError(error.InvalidForkChoice, td.setForkChoice(b[2].header.hash, a[1].header.hash, zero_hash));
+        try td.setForkChoice(b[2].header.hash, b[1].header.hash, a[0].header.hash);
+        try testing.expectEqual(@as(usize, 0), td.pruned); // A2, A3 still descend from A1
+        // Finalize B2: A2 and A3 can never be canonical.
+        try td.setForkChoice(b[2].header.hash, b[1].header.hash, b[0].header.hash);
+        try testing.expectEqual(@as(usize, 2), td.pruned);
+        const r = try chaindb.Reader.of(&disk.db);
+        try testing.expect(!try r.hasBlock(&a[1].header.hash) and !try r.hasBlock(&a[2].header.hash));
+        try testing.expect(try r.hasBlock(&a[0].header.hash)); // canonical below finalized: kept
+        try testing.expectEqual(@as(?statedb.Changeset, null), try disk.db.changeset(ar, 2));
+        try testing.expect((try disk.db.changeset(ar, 3)) != null);
+        try testing.expect(td.get(a[1].header.hash) == null and td.get(g.hash) == null);
+        try testing.expectEqualSlices(u8, &b[0].header.hash, &td.base);
+        const v = try verifyStore(&disk.db);
+        try testing.expectEqual(@as(u64, 5), v.stored);
+        // The BLOCKHASH window reaches below the new root through the canonical index.
+        const anc = try td.ancestry(ar, b[2].header.hash);
+        try testing.expectEqual(@as(u64, 0), anc.base);
+        try testing.expectEqualSlices(Hash, &.{ g.hash, a[0].header.hash, b[0].header.hash, b[1].header.hash, b[2].header.hash }, anc.hashes);
+        try expectState(&td, &b[1], x, 1, y, 8 + 16);
+        try expectState(&td, &b[2], x, 1, y, 8 + 16 + 32);
+    }
+    try disk.reopen();
+    {
+        var td = try Tree.open(gpa, &test_spec, &disk.st, .{});
+        defer td.deinit();
+        try testing.expectEqualSlices(u8, &b[0].header.hash, &td.base);
+        try testing.expectEqualSlices(u8, &b[0].header.hash, &td.finalized);
+        try testing.expectEqualSlices(u8, &b[1].header.hash, &td.safe);
+        try testing.expectEqual(@as(usize, 2), td.restored);
+        const anc = try td.ancestry(ar, b[2].header.hash);
+        try testing.expectEqualSlices(Hash, &.{ g.hash, a[0].header.hash, b[0].header.hash, b[1].header.hash, b[2].header.hash }, anc.hashes);
+        try expectState(&td, &b[0], x, 1, y, 8);
+        // Unwinding to the finalized block itself still works (changesets 3, 4 kept).
+        try expectState(&td, &b[2], x, 1, y, 8 + 16 + 32);
+    }
+    // `keep`: without finalized-based limits the root is `keep` below the head.
+    try disk.reopen();
+    {
+        var td = try Tree.open(gpa, &test_spec, &disk.st, .{ .keep = 1 });
+        defer td.deinit();
+        try testing.expectEqualSlices(u8, &b[1].header.hash, &td.base);
+    }
+}
+
+test "chain store: a store without chain data is refused" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var ref = try genesisState(gpa);
+    defer ref.deinit();
+    const g = try genesisHeader(ar, &ref);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    var db = try statedb.Db.open(gpa, path, .{ .threads = 1, .lmdb = .{ .no_sync = true, .map_size = 1 << 26 } });
+    defer db.close();
+    var st = State.init(gpa);
+    defer st.deinit();
+    // An empty store: no state.
+    st.attach(&db);
+    try expectOpenError(error.NoState, &st);
+    // State committed without the chain half (as by a version-2 store).
+    var st2 = State.init(gpa);
+    defer st2.deinit();
+    st2.attach(&db);
+    try st2.enableTracking();
+    for ([_]P.Address{ blk.withdrawal_request_address, blk.consolidation_request_address }) |addr| {
+        const acc = try st2.getOrCreate(addr);
+        acc.code = &.{0x00};
+        acc.code_hash = P.keccak(acc.code);
+    }
+    st2.endTx();
+    _ = try st2.commitRoot();
+    try st2.finalizeBase(g.number, g.hash);
+    try testing.expectError(error.NoChainData, Tree.init(gpa, &test_spec, &st2, g, 0));
+    try expectOpenError(error.NoChainData, &st2);
+}
+
+fn expectOpenError(want: anyerror, st: *State) !void {
+    if (Tree.open(testing.allocator, &test_spec, st, .{})) |t_| {
+        var t = t_;
+        t.deinit();
+        return error.TestUnexpectedResult;
+    } else |e| try testing.expectEqual(want, e);
 }
