@@ -124,6 +124,8 @@ const StTask = struct {
     lo: Hash = zero,
     hi: Hash = ones,
     whole: bool = true,
+    /// From an older root and ambiguous in a batch answer: ask for it alone.
+    solo: bool = false,
 };
 
 const Inflight = struct {
@@ -554,10 +556,9 @@ pub const Syncer = struct {
                     s.storage.items.len -= 1;
                 } else {
                     var n: usize = 0;
-                    const cur = std.mem.eql(u8, &last.from, &p.root);
-                    while (n < @min(s.storage.items.len, if (cur) s.opts.storage_batch else 1)) : (n += 1) {
+                    while (n < @min(s.storage.items.len, if (last.solo) 1 else s.opts.storage_batch)) : (n += 1) {
                         const y = s.storage.items[s.storage.items.len - 1 - n];
-                        if (!y.whole or !std.mem.eql(u8, &y.from, &p.root)) break;
+                        if (!y.whole or (n > 0 and y.solo)) break;
                     }
                     if (n == 0) n = 1;
                     batch = try s.gpa.dupe(StTask, s.storage.items[s.storage.items.len - n ..]);
@@ -729,14 +730,23 @@ pub const Syncer = struct {
                 if (std.mem.eql(u8, &x.from, &f.root)) {
                     try s.storage.append(s.gpa, x);
                     current += 1;
-                } else try s.dropStale(&x);
+                } else if (batch.len == 1) {
+                    try s.dropStale(&x);
+                } else {
+                    var y = x;
+                    y.solo = true;
+                    try s.storage.append(s.gpa, y);
+                }
             }
             return if (current > 0) .empty else .good;
         }
-        // Lists are matched to the requested accounts in order (a batch holds only accounts
-        // of the root it is asked under, so every one has storage there; geth sends no list
-        // for an account without storage). A task from an older root goes alone: no list or a
-        // list that does not verify = its storage changed since — left to healing, no blame.
+        // Lists are matched to the requested accounts in order. geth sends no list for an
+        // account without storage in the served state, so a task from an older root (deleted /
+        // emptied since) can shift the lists: processing stops at the first list that does not
+        // verify. If that task is from an older root it is ambiguous (changed storage, or the
+        // shift): it is retried alone (`solo`; alone, no list or a failing list = its storage
+        // changed — left to healing, no blame) and the rest are requeued. A failing list for a
+        // task of the root asked has no excuse (every earlier list matched, so no shift): bad.
         var served: usize = 0;
         var ti: usize = 0;
         for (r.slots, 0..) |sl, i| {
@@ -748,6 +758,16 @@ pub const Syncer = struct {
             const res = rangeproof.verify(ar, x.sroot, first, sl.hashes, sl.values, proof) catch |e| {
                 if (!std.mem.eql(u8, &x.from, &f.root)) {
                     try s.dropStale(&x);
+                    if (batch.len > 1) {
+                        // Ambiguous: undo the drop, retry it alone, requeue the rest.
+                        s.st.stale_storage -= 1;
+                        var y = x;
+                        y.solo = true;
+                        try s.putStTask(&y);
+                        try s.storage.append(s.gpa, y);
+                        try s.storage.appendSlice(s.gpa, batch[ti..]);
+                        return .good;
+                    }
                     served = ti;
                     continue;
                 }
