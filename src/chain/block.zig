@@ -26,13 +26,13 @@ pub const history_storage_address: Address = P.hexBytes(20, "0000f90827f1c53a10c
 pub const withdrawal_request_address: Address = P.hexBytes(20, "00000961ef480eb55e80d19ad83579a64c007002");
 pub const consolidation_request_address: Address = P.hexBytes(20, "0000bbddc7ce488642fb579f8b00f3a590007251");
 pub const deposit_contract_address: Address = P.hexBytes(20, "00000000219ab540356cbb839cbe05303d7705fa");
-const deposit_event_topic: Hash = P.hexBytes(32, "649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5");
+pub const deposit_event_topic: Hash = P.hexBytes(32, "649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5");
 const system_call_gas: u64 = 30_000_000;
 
 /// EIP-7918 (Osaka) blob reserve price.
 const blob_base_cost: u256 = 1 << 13;
 /// EIP-7934 (Osaka) maximum RLP-encoded block size.
-const max_block_size: usize = 10 * 1024 * 1024 - 2 * 1024 * 1024;
+pub const max_block_size: usize = 10 * 1024 * 1024 - 2 * 1024 * 1024;
 
 pub const Header = struct {
     parent_hash: Hash,
@@ -265,7 +265,7 @@ pub const ExecError = Invalid || interp.Internal || error{
     SystemContractCallFailed,
 };
 
-fn blockEnv(cfg: *const Config, h: *const Header, hashes: []const Hash, hashes_base: u64) interp.BlockEnv {
+pub fn blockEnv(cfg: *const Config, h: *const Header, hashes: []const Hash, hashes_base: u64) interp.BlockEnv {
     return .{
         .fork = cfg.fork,
         .coinbase = h.coinbase,
@@ -284,7 +284,7 @@ fn blockEnv(cfg: *const Config, h: *const Header, hashes: []const Hash, hashes_b
 
 /// Run a system call from SYSTEM_ADDRESS. Returns null when the target has
 /// no code; otherwise the call's status and a copy of its output.
-fn systemCall(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, target: Address, input: []const u8) !?struct { ok: bool, output: []const u8 } {
+pub fn systemCall(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, target: Address, input: []const u8) !?struct { ok: bool, output: []const u8 } {
     const code = st.code(target);
     if (code.len == 0) return null;
     var evm = interp.Evm.init(gpa, st, env, .{ .origin = system_address, .gas_price = 0 });
@@ -305,7 +305,7 @@ fn systemCall(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, t
     return .{ .ok = r.status == .success, .output = out };
 }
 
-fn addToBloom(bloom: *Bloom, data: []const u8) void {
+pub fn addToBloom(bloom: *Bloom, data: []const u8) void {
     const h = P.keccak(data);
     var i: usize = 0;
     while (i < 6) : (i += 2) {
@@ -314,7 +314,7 @@ fn addToBloom(bloom: *Bloom, data: []const u8) void {
     }
 }
 
-fn encodeReceipt(ar: Allocator, tx_type: u8, ok: bool, cumulative_gas: u64, bloom: *const Bloom, logs: []const state_mod.Log) ![]const u8 {
+pub fn encodeReceipt(ar: Allocator, tx_type: u8, ok: bool, cumulative_gas: u64, bloom: *const Bloom, logs: []const state_mod.Log) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     if (tx_type != 0) try out.append(ar, tx_type);
     const m = try rlp.beginList(&out, ar);
@@ -337,7 +337,7 @@ fn encodeReceipt(ar: Allocator, tx_type: u8, ok: bool, cumulative_gas: u64, bloo
 }
 
 /// EIP-6110: extract the 192-byte deposit request from a DepositEvent log.
-fn depositData(out: *std.ArrayList(u8), ar: Allocator, data: []const u8) !void {
+pub fn depositData(out: *std.ArrayList(u8), ar: Allocator, data: []const u8) !void {
     const offsets = [_]u64{ 160, 256, 320, 384, 512 };
     const sizes = [_]u64{ 48, 32, 8, 96, 8 };
     if (data.len != 576) return error.InvalidDepositEventLayout;
