@@ -24,7 +24,7 @@ mainnet last, and mainnet only as a non-validating follower.
 
 ## P3 — Sync
 - [x] RLPx, Hello, eth/68+69 Status, ForkID
-- [ ] discv4 + eth header/body download from Hoodi peers — agent 19
+- [~] discv4 + eth header/body download (11-08: built + vectors; Hoodi ForkID matches peers; no live download yet — all peers too_many_peers; peer manager = agent 21)
 - [ ] Genesis loader + execute Hoodi from genesis (RPC-fed first) — agent 17
 - [ ] Full sync pipeline over p2p: headers → bodies → execute → commit, peer scoring, timeouts, retries
 - [ ] snap/1 state sync (account/storage ranges + proofs, healing) — required for mainnet
@@ -32,7 +32,7 @@ mainnet last, and mainnet only as a non-validating follower.
 
 ## P4 — Engine API
 - [x] HTTP + JWT, newPayloadV4, forkchoiceUpdatedV3, getBlobs (no pool), capabilities, client version
-- [ ] Block building + tx pool + getPayloadV4/V5 — agent 18
+- [x] Block building + tx pool + getPayloadV4/V5 (11-08; 22,889/22,889 built blocks VALID, 22,586 byte-identical to fixtures; blob txs rejected until sidecars)
 - [ ] `zest-engine --db` (persistent node), SYNCING with backfill from p2p, newPayloadV3 (Cancun)
 - [ ] Blob pool (EIP-4844 sidecars, Osaka cell proofs) → real getBlobsV1/V2
 
