@@ -679,11 +679,18 @@ Findings (each with a unit test in the module that fails without the fix; `http`
   `eth.verifyBody` allows ≤ `gas_limit / 21000` transactions (16 MiB of `c0` built a 16M-entry trie) and requires
   withdrawals of exactly 4 fields.
 Not fixed / notes: JSON-RPC has no batch-size or nesting cap (only `max_body` 64 MiB, after JWT — a deeply nested
-64 MiB body costs ~40 B per level in std.json); float ids are echoed by value (`1.0` → `1`); `requestId` and
+64 MiB body costs memory proportional to its depth in std.json); float ids are echoed by value (`1.0` → `1`); `requestId` and
 Disconnect read lazily (trailing garbage after the first element is ignored, as go-ethereum). Harness bugs found on
 the way (aliasing `insert(i, items[i])`, shallow-copied `json.ObjectMap`, `&.{t}` of a temporary) are the
 reason the json/tree mutators copy before inserting.
-CAMPAIGN_PLACEHOLDER
+Campaign after the fixes (10 min each, seed 23, one core each of 2/10 shared with a gate run; rlpx, discv4, http
+ran before the merge of main 09f43f9, whose changes do not touch their code; 0 failures everywhere): rlpx 2.35M
+(321k full handshakes, 1.0M tampered packets rejected), discv4 1.60M (895k re-signed mutants accepted + prefix-checked),
+enr 1.56M (733k accepted, both-way oracle agreement), frame 15.6M (8.0M frames opened, 6.1M tampered rejected,
+7.5M `Conn.read`), snappy 10.8M (2.1M accepted vs ref, 5.4M round trips), p2pmsg 14.7M (1.1M bulk bodies,
+2.1M accepted bodies, 5.4M headers parsed), forkid 38.1M (610M validations), jsonrpc 11.9M, jwt 95.7M (3.3M
+accepted), http 66.6M (5.0M reached the handler), payload 2.18M (408k accepted + round-tripped, 101k blockHash
+mismatches all InvalidBlockHash), block 2.40M (2.28M blocks re-encoded identically, 3.06M headers).
 
 ## Runner invariants (don't weaken)
 * Every block test ends with: head == `lastblockhash` AND from-scratch root of the final state == head
