@@ -22,6 +22,20 @@
 //! unconfirmed tail (or a tip header that differs) is a dissent: the first is only noted, a
 //! second dissenting peer rolls the tail back (its peer is banned) and refetches it; if the tail
 //! gets confirmed instead, the dissenters are banned.
+//!
+//! Following (`Config.follow`, the snap → full-sync hand-off then the head): post-merge
+//! there is no NewBlock / NewBlockHashes gossip to wait for, so the head is *polled*: once
+//! every header up to `last` has a task, an idle peer (round robin) is asked at most every
+//! `probe_ms` for GetBlockHeaders(`last + 1`, `probe_limit`); a non-empty answer becomes the
+//! segment at `last + 1` (linked and two-peer confirmed like any other: the tip confirmation
+//! asks a second peer for the newest header) and `last` moves to its end; an empty answer
+//! means the peer has nothing newer (not scored). The caller may also raise `last` to the
+//! best announced head (eth/69 Status / BlockRangeUpdate) to catch up faster. Announced
+//! heads lag the tip, so in follow mode requests are not filtered by them (an empty answer
+//! near the tip requeues without a score penalty). A segment that does not link onto the
+//! confirmed chain counts as a tip fork (`Stats.tip_forks`) and is refetched from another
+//! peer: a reorg below the executed head cannot be followed without fork choice (a consensus
+//! client); the caller sees no progress and `tip_forks` rising.
 
 const std = @import("std");
 const p2p = @import("../p2p/p2p.zig");
@@ -47,6 +61,16 @@ pub const Config = struct {
     avoid_ms: i64 = 10_000,
     /// Safety net on top of the manager's request timeout.
     inflight_timeout_ms: i64 = 30_000,
+    /// Follow the network head (see "Following" in the file comment): `last` grows from
+    /// head probes; tip requests ignore the peers' announced heads; empty answers near the
+    /// tip are not scored; a segment that does not link onto a confirmed chain is a tip fork
+    /// (`Stats.tip_forks`), not a ban.
+    follow: bool = false,
+    /// Follow mode: one probe (GetBlockHeaders from `last + 1`) at most every this often.
+    probe_ms: i64 = 1000,
+    probe_limit: u64 = 64,
+    /// Follow mode: pause after an empty tip confirmation before asking again.
+    confirm_retry_ms: i64 = 200,
 };
 
 pub const Stats = struct {
@@ -68,6 +92,11 @@ pub const Stats = struct {
     txs: u64 = 0,
     withdrawals: u64 = 0,
     payload_bytes: u64 = 0,
+    /// Follow mode: head probes sent, headers they returned (beyond `last`), segments that
+    /// did not link onto the confirmed chain (a reorg below our head, or a lying peer).
+    probes: u64 = 0,
+    probe_headers: u64 = 0,
+    tip_forks: u64 = 0,
     last_bad: ?anyerror = null,
 };
 
@@ -77,7 +106,7 @@ const Seg = struct { start: u64, hs: []eth.Header, peer: Id };
 const LinkedSeg = struct { start: u64, len: u64, peer: Id };
 
 const Inflight = struct {
-    kind: union(enum) { headers: HTask, bodies: BTask, confirm: struct { num: u64, hash: [32]u8 } },
+    kind: union(enum) { headers: HTask, bodies: BTask, confirm: struct { num: u64, hash: [32]u8 }, probe: u64 },
     /// `Downloader.epoch` when sent: body answers from before a rollback are discarded.
     epoch: u32,
     slot: u32,
@@ -120,6 +149,11 @@ pub const Downloader = struct {
     inflight: std.AutoHashMapUnmanaged(u64, Inflight) = .empty,
     next_tag: u64 = 1,
     confirm_inflight: bool = false,
+    // Follow mode.
+    probe_inflight: bool = false,
+    next_probe_ms: i64 = 0,
+    probe_rr: usize = 0,
+    confirm_wait_until: i64 = 0,
     epoch: u32 = 0,
     stats: Stats = .{},
     done_buf: std.ArrayList(peers.Completion) = .empty,
@@ -194,6 +228,7 @@ pub const Downloader = struct {
     pub fn step(self: *Downloader, wait_ms: i64) !bool {
         self.mgr.tick();
         try self.makeHeaderTasks();
+        try self.probe();
         try self.assign();
         self.done_buf.clearRetainingCapacity();
         try self.mgr.waitCompletions(&self.done_buf, wait_ms);
@@ -224,6 +259,67 @@ pub const Downloader = struct {
             try self.htasks.append(self.gpa, .{ .start = self.next_task, .count = n });
             self.next_task += n;
         }
+    }
+
+    /// Follow mode: once every header up to `last` has a task, ask one idle peer (round
+    /// robin) for the headers after it. A non-empty answer becomes the segment at
+    /// `next_task` (linked + confirmed like any other) and moves `last` up.
+    fn probe(self: *Downloader) !void {
+        if (!self.cfg.follow or self.probe_inflight) return;
+        if (self.next_task <= self.cfg.last or self.next_task >= self.committed + self.cfg.lookahead) return;
+        const now = self.nowMs();
+        if (now < self.next_probe_ms) return;
+        var buf: [64]peers.PeerInfo = undefined;
+        const idle = self.mgr.idlePeers(&buf);
+        if (idle.len == 0) return;
+        const p = idle[self.probe_rr % idle.len];
+        self.probe_rr +%= 1;
+        const tag = self.next_tag;
+        self.next_tag += 1;
+        if (!self.mgr.submit(p.slot, p.gen, tag, .{ .headers = .{ .origin = .{ .number = self.next_task }, .limit = self.cfg.probe_limit } })) return;
+        try self.inflight.put(self.gpa, tag, .{ .kind = .{ .probe = self.next_task }, .slot = p.slot, .gen = p.gen, .peer = p.key, .started = now, .epoch = self.epoch });
+        self.probe_inflight = true;
+        self.next_probe_ms = now + self.cfg.probe_ms;
+        self.stats.probes += 1;
+    }
+
+    /// Could peer `p` serve block `n`? Its eth/69 range, except in follow mode, where
+    /// announced heads lag the tip (BlockRangeUpdate every few dozen blocks): any peer may be
+    /// asked for blocks above its announced head (an empty answer just requeues).
+    fn serves(self: *const Downloader, p: *const peers.PeerInfo, first: u64, last: u64) bool {
+        if (p.earliest > first) return false;
+        return p.latest >= last or self.cfg.follow;
+    }
+
+    /// Follow mode: an empty answer for a block near the tip is the peer not having it yet,
+    /// not a fault: not scored.
+    fn reportEmpty(self: *Downloader, inf: Inflight, first: u64) void {
+        if (self.cfg.follow and first + 2 * self.cfg.probe_limit > self.cfg.last) return;
+        self.mgr.report(inf.slot, inf.gen, .empty, 0);
+    }
+
+    fn onProbe(self: *Downloader, inf: Inflight, origin: u64, payload: []const u8, latency: i64) !void {
+        self.probe_inflight = false;
+        const hs = self.parseHeaders(payload, .{ .origin = .{ .number = origin }, .limit = self.cfg.probe_limit }) catch |e| {
+            self.stats.bad_headers += 1;
+            return self.bad(inf, e);
+        };
+        if (hs.len == 0) {
+            self.gpa.free(hs);
+            return; // at our head (or behind): nothing new
+        }
+        self.mgr.report(inf.slot, inf.gen, .good, latency);
+        // Superseded (`last` moved meanwhile and header tasks cover `origin`).
+        if (origin != self.next_task or self.segs.contains(origin)) {
+            self.freeSeg(.{ .start = origin, .hs = hs, .peer = inf.peer });
+            return;
+        }
+        self.stats.probe_headers += hs.len;
+        self.stats.headers_ok += hs.len;
+        self.cfg.last = @max(self.cfg.last, origin + hs.len - 1);
+        self.next_task = origin + hs.len;
+        try self.segs.put(self.gpa, origin, .{ .start = origin, .hs = hs, .peer = inf.peer });
+        if (hs.len == self.cfg.probe_limit) self.next_probe_ms = 0; // more behind it: ask again now
     }
 
     fn insertHTask(self: *Downloader, t: HTask) !void {
@@ -276,9 +372,9 @@ pub const Downloader = struct {
         const now = self.nowMs();
         for (idle) |p| {
             // Confirmation of the unconfirmed tail by a second peer: its last header by number.
-            if (self.cfg.confirm and !self.confirm_inflight and self.confirmed_end < self.linkedEnd()) {
+            if (self.cfg.confirm and !self.confirm_inflight and self.confirmed_end < self.linkedEnd() and now >= self.confirm_wait_until) {
                 const num = self.linkedEnd() - 1;
-                if (self.tailPeer()) |tp| if (!std.mem.eql(u8, &tp, &p.key) and !self.dissented(&p.key) and p.latest >= num and p.earliest <= num) {
+                if (self.tailPeer()) |tp| if (!std.mem.eql(u8, &tp, &p.key) and !self.dissented(&p.key) and self.serves(&p, num, num)) {
                     const tag = self.next_tag;
                     self.next_tag += 1;
                     if (self.mgr.submit(p.slot, p.gen, tag, .{ .headers = .{ .origin = .{ .number = num }, .limit = 1 } })) {
@@ -293,7 +389,7 @@ pub const Downloader = struct {
             var picked = false;
             for (self.btasks.items, 0..) |t, i| {
                 if (avoids(t.avoid, t.avoid_until, now, &p.key)) continue;
-                if (p.latest < t.nums[t.nums.len - 1] or p.earliest > t.nums[0]) continue;
+                if (!self.serves(&p, t.nums[0], t.nums[t.nums.len - 1])) continue;
                 const tag = self.next_tag;
                 self.next_tag += 1;
                 const hashes = try self.hashesOf(t.nums);
@@ -308,7 +404,7 @@ pub const Downloader = struct {
             if (picked) continue;
             for (self.htasks.items, 0..) |t, i| {
                 if (avoids(t.avoid, t.avoid_until, now, &p.key)) continue;
-                if (p.latest < t.start + t.count - 1 or p.earliest > t.start) continue;
+                if (!self.serves(&p, t.start, t.start + t.count - 1)) continue;
                 const tag = self.next_tag;
                 self.next_tag += 1;
                 if (!self.mgr.submit(p.slot, p.gen, tag, .{ .headers = .{ .origin = .{ .number = t.start }, .limit = t.count } })) break;
@@ -335,6 +431,7 @@ pub const Downloader = struct {
             .headers => |t| try self.insertHTask(.{ .start = t.start, .count = t.count, .avoid = if (avoid) inf.peer else null, .avoid_until = until }),
             .bodies => |t| try self.insertBTask(.{ .nums = t.nums, .avoid = if (avoid) inf.peer else null, .avoid_until = until }),
             .confirm => self.confirm_inflight = false,
+            .probe => self.probe_inflight = false,
         }
     }
 
@@ -361,6 +458,7 @@ pub const Downloader = struct {
                     .headers => |t| try self.onHeaders(inf, t, r.payload, r.latency_ms),
                     .bodies => |t| try self.onBodies(inf, t, r.payload, r.latency_ms),
                     .confirm => |x| try self.onConfirm(inf, x.num, x.hash, r.payload, r.latency_ms),
+                    .probe => |o| try self.onProbe(inf, o, r.payload, r.latency_ms),
                 }
             },
         }
@@ -400,7 +498,7 @@ pub const Downloader = struct {
         if (hs.len == 0) {
             self.gpa.free(hs);
             self.stats.empty += 1;
-            self.mgr.report(inf.slot, inf.gen, .empty, 0);
+            self.reportEmpty(inf, t.start);
             return self.requeue(inf, true);
         }
         if (t.start == 0 and !std.mem.eql(u8, &hs[0].hash, &self.cfg.genesis_hash)) {
@@ -433,7 +531,7 @@ pub const Downloader = struct {
         }
         if (r.count == 0) {
             self.stats.empty += 1;
-            self.mgr.report(inf.slot, inf.gen, .empty, 0);
+            self.reportEmpty(inf, t.nums[0]);
             return self.requeue(inf, true);
         }
         // Verify all first: one bad body condemns the whole answer.
@@ -474,7 +572,8 @@ pub const Downloader = struct {
         defer self.freeSeg(.{ .start = num, .hs = hs, .peer = inf.peer });
         if (hs.len == 0) {
             self.stats.empty += 1;
-            self.mgr.report(inf.slot, inf.gen, .empty, 0);
+            self.reportEmpty(inf, num);
+            if (self.cfg.follow) self.confirm_wait_until = self.nowMs() + self.cfg.confirm_retry_ms;
             return;
         }
         self.mgr.report(inf.slot, inf.gen, .good, latency);
@@ -502,7 +601,12 @@ pub const Downloader = struct {
                 const len = seg.hs.len;
                 self.freeSeg(seg);
                 try self.insertHTask(.{ .start = at, .count = len, .avoid = seg.peer, .avoid_until = self.nowMs() + self.cfg.avoid_ms });
-                if (self.tailPeer() == null) {
+                if (self.tailPeer() == null and self.cfg.follow) {
+                    // Following: the chain below is confirmed and maybe already executed, so
+                    // either this peer is wrong or the network reorganized below our head
+                    // (not handled: no fork choice without a consensus client). Not a ban.
+                    self.stats.tip_forks += 1;
+                } else if (self.tailPeer() == null) {
                     // Everything below is confirmed by two peers: this segment is wrong.
                     self.stats.bad_headers += 1;
                     try self.banKey(seg.peer);

@@ -16,7 +16,7 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/chain/tree.zig` | block tree: blocks by hash, side chains, `checkout` = move the state to any known block (in memory: snapshot + re-execution; on disk: changeset unwind to the fork point + re-execution) |
 | `src/p2p/` | devp2p: secp256k1 keys/ECDH/sign, ECIES, RLPx handshake + frames, Snappy, Hello/Disconnect/Status, ForkID, `Conn`, discv4 + ENR, eth header/body download, live `session.Peer`, Hoodi params, peer manager (`peers.zig`), scripted test peers (`testpeer.zig`), snap/1 codecs (`snap.zig`) (see known gaps 7, 7b, 7c, 7e). Note: ForkID now exists twice (`src/chain/spec.zig` and `src/p2p/forkid.zig`, both tested against 0x07c9462e; Hoodi only in the p2p one) — consolidate onto the spec |
 | `src/rpc/` | Engine API server: `jwt.zig` (HS256, ±60 s `iat`), `jsonrpc.zig` (framing, batches, error codes), `engine.zig` (`Node`: the methods over tree + State, one mutex), `server.zig` (HTTP/1.1, loopback-only, thread per connection, clean `stop`; minimal test `Client`); user JSON-RPC: `eth.zig` (eth_/net_/web3_ methods, item 5d), `call.zig` (eth_call execution), `chaindata.zig` (receipts + tx-lookup interface: `Mem`, `ChainDb`) |
-| `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider), `rangeproof.zig` (snap range proofs), `snap.zig` (snap/1 state sync driver) — known gaps 7c, 7d, 7e |
+| `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider), `rangeproof.zig` (snap range proofs), `snap.zig` (snap/1 state sync driver), `handoff.zig` (snap → full-sync hand-off at the pivot; tests in `handoff_test.zig`); `download.zig` follow mode (head polling) — known gaps 7c, 7d, 7e |
 | `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader), `zest-snap-sync` (snap/1 state sync, item 7e), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-rpctest` (user JSON-RPC over HTTP, item 5d), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`; `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
@@ -55,6 +55,8 @@ zest-sync-rpc --db /scratch/hoodi-db --to 1000
 zest-p2p-sync --db DBDIR --enrs enrs.txt [--serve 1] ; zest-p2p-sync --db DBDIR --source BLOCKSTORE --check-root 1 --verify-db 1
 # snap/1 state sync of Hoodi (live; resumes from the store's progress keys)
 zest-snap-sync --db DBDIR --enrs enrs.txt [--max-secs 3600]
+# snapped store → hand-off at the pivot → pipeline to the head → follow it (live; resumes at any stage)
+zest-p2p-sync --db DBDIR --enrs enrs.txt --follow 1 [--lag-csv FILE] [--max-secs 3600]
 ```
 Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`state_tests`, `blockchain_tests`,
 `blockchain_tests_engine` only). Also (item 9, not commit gates): EEST `tests@v21.0.2` in
@@ -900,12 +902,62 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    on the shared NVMe, ~21 % CPU), not peer-bound. Healing was small because every pivot move happens ≤ ~100 blocks
    apart and all later ranges come from the newer roots: only the ranges of older pivots needed it. Disk: 35 GB
    (`du`; 1.1 TB apparent = the sparse LMDB map) — left in place (< 40 GB): `zest-snap-sync --db
-   /home/eth/zest-vectors/agent30-db` reopens it (base = block 3,974,049). **Not done: hand-off to the full-sync
-   pipeline** at the pivot: the chain DB needs a base at the pivot header plus the 256 headers below it (BLOCKHASH;
-   `Tree.commitBase` + `canon`), then `zest-p2p-sync --db` would link from the pivot — see PRODUCTION P3.
-   Open: hand-off; overlap/no-sync commits or sorted per-task staging for the disk-bound phase; more than one request
+   /home/eth/zest-vectors/agent30-db` reopens it (base = block 3,974,049). Hand-off: below.
+   Open: overlap/no-sync commits or sorted per-task staging for the disk-bound phase; more than one request
    per peer; serving snap (we answer empty); `buildRecords` multi-threaded (822 s on one core); records for the
    heal of very large storage tries are fine but untested live beyond 7.5 k slots.
+
+   **Hand-off snap → full sync, then following the head (11-08, agent 36):**
+   | file | what |
+   |---|---|
+   | `sync/handoff.zig` | `status(db)` = `.empty` (snap, maybe resuming) / `.snapped` (state head, no chain base: hand-off pending) / `.ready`; `fetch` (one reverse GetBlockHeaders from the pivot *hash*, 257 headers, hash-linked by `eth.verifyHeaders` + decoded; GetBlockBodies + GetReceipts for the pivot, checked against tx / withdrawals / receipts roots, eth/69 receipts rebuilt into consensus encodings); `commit` (pivot header root = store head root = `snap.localRootOf` of the stored state, then `chaindb.putAnchoredBase` + `Db.snapCommitBase` in ONE txn); `run` = both if `.snapped`; `Unsafe` switches for the mutation tests |
+   | `db/chaindb.zig` (+) | `putAnchoredBase(db, ar, base, anchors, full)`: `putBase` + the anchors (headers right below the base, checked contiguous + hash-linked) in `hdr` + `canon` only (not `blocks`: no state, no body), meta `chain_anchor` = lowest; `full` = the base's body, receipts (compact), real RLP length, tx index; `Reader.anchor()`; `verify` checks anchors (canonical, hash-linked down from the base; `canon` = canonical + anchors, `hdr` = stored + anchors) and a base with its own body (counted, txs indexed); `putBase` drops `chain_anchor`. `Verified.anchors` |
+   | `sync/download.zig` (+) | `Config.follow` ("Following" in the header): head probes = GetBlockHeaders(`last + 1`, `probe_limit` 64) to an idle peer (round robin) every `probe_ms` (1 s) once all of `..last` has tasks; a non-empty answer becomes the segment at `last + 1` (linked + two-peer confirmed like any other) and moves `last`; empty = nothing new (no score); in follow mode requests are not filtered by announced heads and empty answers within `2 × probe_limit` of `last` are not scored; a non-linking segment on a confirmed chain = `tip_forks` (no ban); `confirm_retry_ms` (200) after an empty tip confirmation; `Stats.probes/probe_headers/tip_forks` |
+   | `p2p/peers.zig` (+) | `Request.receipts` (GetReceipts, same `[id, [hash…]]` shape as GetBlockBodies) |
+   | `p2p/testpeer.zig` (+) | `Chain.receipts69` / `receipts68` answers to GetReceipts |
+   | `tools/p2p_sync.zig` (+) | `--follow 1` (no target: hand-off on a snapped store with its own ≤ 60-dial manager, then the pipeline from pivot + 1; `dl.cfg.last` also raised to the best announced eth/69 head; stops after 300 s without progress while `tip_forks` rise), `--lag-csv FILE` (per block: number, timestamp, commit wall time, lag; via the pipeline's `on_commit` hook on the executor thread); map size ≥ the existing file |
+
+   Design notes. *Why 256 headers*: BLOCKHASH reaches 256 blocks back and `Tree.ancestry` reads below the tree's root
+   from `canon`, so the first block above the pivot needs pivot − 255; EIP-2935's 8,191-block window is contract
+   storage (part of the snapped state): nothing to fetch. *Why the pivot's body + receipts*: the pivot becomes a
+   complete stored block (served, txs indexed), so eth/69 `earliestBlock` = `historyRange().earliest` = the pivot and
+   no special case "base without body" is needed in serving; below it the store has headers only (no history mode).
+   *Authenticity*: the pivot hash is the trusted input (two peers agreed when it was chosen; the snapped state verified
+   against its root); everything fetched is checked against it (hash links, roots) — one peer suffices. *Atomicity*:
+   chain base + state base commit share one LMDB txn; a crash before it leaves `.snapped` (rerun), after it `.ready`.
+   *Following*: post-merge there is no NewBlock gossip to wait for; polling `last + 1` every second costs one tiny
+   request per second (an empty answer is ~10 B).
+
+   Tests (`zig build test`, `sync/handoff_test.zig`): a real 340-block Osaka chain built with `chain/builder.zig`
+   (1,500 funded idle accounts; block 1 deploys a contract, every block calls it: `[N] = BLOCKHASH(N − 1 − 7N mod
+   256)`, `[N + 2^16] = BLOCKHASH(N − 256)`, so pivot + 1 reads pivot − 255); 3 loopback peers (2 eth/69, 1 eth/68)
+   serve its blocks, receipts and, over snap/1, its state at pivot 294 then (after 20 account answers) 300 —
+   `snap.Syncer` moves the pivot and heals; restart (reopen) → still `.snapped`; hand-off fetched, written and aborted
+   before the commit ("crash") → reopen → still `.snapped` → hand-off committed (256 anchors, pivot receipts from ≥ 2
+   requests); pipeline in follow mode (no target) stopped abruptly at ≥ 306 → reopen → `Tree.open` at that head →
+   follows to the peers' head 320 → the old peers leave, two new ones serve up to 340 → reached from probes alone.
+   At 320 and 340: head, incremental and from-scratch root = header, `chaindb.verify` (256 anchors, canonical
+   pivot..head, txs = blocks incl. the pivot's), `historyRange` = 300..head, canon hashes 44..head and nothing at 43,
+   every block 300..head byte-equal to the source and its eth/69 receipts. **Mutations** (each makes it fail):
+   M1 anchors not written to `canon` → `PipelineFailed` (InvalidStateRoot at 301); M1b no anchors at all → same;
+   M2 `snap.Syncer.finish` never compares the built root with the pivot's (no healing; the test's heal assertion
+   removed) → the hand-off's own root check → `PivotRootMismatch`; M3 = M2 + the hand-off check removed →
+   `PipelineFailed` above the pivot. The same three are also kept as regular tests through `handoff.Unsafe` (asserting
+   the failure), so the checks stay load-bearing.
+
+   **Live Hoodi (11-08, agent 36; copy of agent 30's snapped DB = `/home/eth/zest-vectors/agent36-db`, pivot 3,974,049;
+   outbound only, ≤ 8 dials at once, ≤ 10 sessions, ≤ 600 dials, `nice -n 19 taskset -c 2,10`):** one run, 2,232 s live.
+   Hand-off 15.7 s (44 dials to get a session; 1 header request = 257 headers, 1 body, 1 receipts request; 0 bad).
+   Then **blocks 3,974,050..3,975,793 (1,744) executed, every state root / receipts root / gas exact**: caught up
+   (lag < 30 s) at block 3,975,656 after 108 s (1,606 blocks, 14.8 blocks/s; exec 665 Mgas/s, the first blocks ~420
+   ms each on a cold cache, then ~50 ms), then **followed the head for 30.4 min: 138 blocks in 153 slots (15 empty /
+   missed slots), lag (commit − block timestamp) mean 2.61 s, median 2.28, p90 3.91, p99 7.01, max 10.93 s; 13 blocks
+   > 4 s, none a slot behind**. `chaindb.verify`: 1,745 canonical blocks, 52,029 txs indexed. Peers: 14 sessions (Geth
+   9 served 3,897 requests, Nethermind 3, erigon 1, reth 1), 11 lasted ≥ 5 min; 299 dials (215 `too_many_peers`).
+   **Then a real 1-block reorg**: we executed block 3,975,793 `0x1288d5c0…` (slot 15:41:36, confirmed by two peers),
+   the next slot's block `0x143a1398…` (15:41:48) replaced it on the same parent `0x96054377…` (Blockscout marks ours
+   `type: reorg`); every peer's 3,975,794 then failed to link (3,442 `tip_forks` in 5 min) and the run stopped itself
+   after 300 s without progress — the reorg is not followed (see the follow-up below). Disk: 35 GB (`du`) after the run.
 
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
@@ -1221,6 +1273,13 @@ mismatches all InvalidBlockHash), block 2.40M (2.28M blocks re-encoded identical
 * DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).
 
 ## Gotchas
+- **Following the head** (11-08): post-merge there is no NewBlock / NewBlockHashes to wait for, and eth/69 peers send
+  BlockRangeUpdate only every few dozen blocks, so the announced heads lag the tip: the downloader polls
+  (`Config.follow`: GetBlockHeaders from `last + 1` every second, round robin) and, in follow mode, does not filter
+  tip requests by announced heads. A reorg below the executed head shows up as `tip_forks` (no ban) and is not
+  followed (no fork choice without a CL). `zest-p2p-sync --db` on a snapped store needs `--follow 1` or `--last N`
+  above the pivot. LMDB with WRITEMAP sizes the file to the map (never below the used pages): open a snapped
+  store (1 TiB sparse map) with at least its file size or it shrinks to 64 GiB (`zest-p2p-sync` does).
 - **snap/1** (11-08): message ids follow eth's (0x10 + 17 for eth/68, + 18 for eth/69 — BlockRangeUpdate takes one);
   geth sends *no* slot list for a requested account without storage in the served state (lists then shift against
   the request), so only accounts of the root being asked go into one GetStorageRanges batch; an eth/69 peer's

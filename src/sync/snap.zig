@@ -1225,10 +1225,10 @@ const testing = std.testing;
 const mpt = @import("../mpt.zig");
 const testpeer = p2p.testpeer;
 
-const TStorage = struct { keys: []Hash, vals: [][]const u8, nodes: mpt.NodeMap, root: Hash };
+pub const TStorage = struct { keys: []Hash, vals: [][]const u8, nodes: mpt.NodeMap, root: Hash };
 
 /// A full state with every trie node (the server side of the tests).
-const TState = struct {
+pub const TState = struct {
     keys: []Hash,
     accounts: []snapw.Account,
     leaves: [][]const u8,
@@ -1237,7 +1237,7 @@ const TState = struct {
     root: Hash,
     codes: std.AutoHashMapUnmanaged(Hash, []const u8) = .empty,
 
-    fn storageTrie(ar: Allocator, keys: []Hash, vals: [][]const u8) !*TStorage {
+    pub fn storageTrie(ar: Allocator, keys: []Hash, vals: [][]const u8) !*TStorage {
         var t = mpt.Trie.init(testing.allocator);
         defer t.deinit();
         for (keys, vals) |*k, v| try t.put(k, v);
@@ -1247,7 +1247,7 @@ const TState = struct {
         return st;
     }
 
-    fn sortHashes(h: []Hash) void {
+    pub fn sortHashes(h: []Hash) void {
         std.mem.sort(Hash, h, {}, struct {
             fn f(_: void, a: Hash, b: Hash) bool {
                 return std.mem.order(u8, &a, &b) == .lt;
@@ -1291,7 +1291,7 @@ const TState = struct {
         return s;
     }
 
-    fn rebuild(s: *TState, ar: Allocator) !void {
+    pub fn rebuild(s: *TState, ar: Allocator) !void {
         var t = mpt.Trie.init(testing.allocator);
         defer t.deinit();
         for (s.keys, s.accounts, s.leaves) |*k, a, *l| {
@@ -1386,7 +1386,7 @@ const TState = struct {
     }
 };
 
-const TServer = struct {
+pub const TServer = struct {
     states: []const *const TState,
     /// States served: bit i = states[i].
     mask: std.atomic.Value(u32) = .init(1),
@@ -1395,7 +1395,7 @@ const TServer = struct {
     /// After this many AccountRange answers, switch to serving only the last state.
     switch_after: u32 = std.math.maxInt(u32),
 
-    fn handler(self: *TServer) testpeer.SnapHandler {
+    pub fn handler(self: *TServer) testpeer.SnapHandler {
         return .{ .ctx = self, .f = handle };
     }
 

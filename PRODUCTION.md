@@ -45,8 +45,14 @@ mainnet last, and mainnet only as a non-validating follower.
 - [x] snap/1 state sync (account/storage ranges + proofs, healing) — required for mainnet (11-08, agent 30: `p2p/snap.zig`,
       `sync/rangeproof.zig`, `db/snapshot.zig`, `sync/snap.zig`, `zest-snap-sync`; HANDOFF 7e). Live Hoodi: the full state (52.5 M accounts, 283 M slots)
       at pivot 3,974,049, root exact after one heal round, 117 min live over 3 resumed runs
-- [ ] Hand-off snap → full sync at the pivot (chain base = pivot header + the 256 headers below it for BLOCKHASH;
-      the downloader then links from the pivot)
+- [x] Hand-off snap → full sync at the pivot, then follow the head (11-08, agent 36: `sync/handoff.zig`,
+      `chaindb.putAnchoredBase`, `download.zig` follow mode, `zest-p2p-sync --db DIR --follow 1`; HANDOFF 7e
+      "Hand-off"): chain base = the pivot (its header, body and receipts, checked against its roots) + the 256 headers
+      below it (hash-linked, canonical index only: BLOCKHASH); root check against the stored state; one txn; history
+      range = pivot..head; the head is polled (no block gossip post-merge). Live Hoodi: hand-off at pivot 3,974,049 in
+      15.7 s, 1,744 blocks executed root-exact, caught up in 108 s, head followed 30 min (138 blocks, lag mean 2.6 s,
+      p99 7.0 s) until a real 1-block Hoodi reorg orphaned our head.
+      Open: reorgs below the executed head while following (needs fork choice = a consensus client / engine API)
 - [~] Serving peers: ✅ GetBlockHeaders/Bodies/Receipts from the chain DB (eth/69 receipts, 1024 items / 2 MiB), Status = our head, eth/69 BlockRangeUpdate (agent 26, `p2p/serve.zig`); open: tx gossip (eth/68 announcements), inbound listener
 
 ## P4 — Engine API

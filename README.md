@@ -186,8 +186,17 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    downloaded from Geth/Nethermind peers over three resumed runs (117 min live), records built (822 s), one heal round
    (19,896 trie nodes) and the state root equals pivot block 3,974,049's** (`0x43f859ad…3ee5`); 0 bad answers. 35 GB on
    disk. The last third was disk-bound (LMDB writeback), not peer-bound — HANDOFF 7e.
-   Next: hand-off to the full-sync pipeline at the pivot (needs the 256 headers below it for BLOCKHASH), header
-   skeleton, tx gossip, an inbound listener.
+   ✅ **Snap → full-sync hand-off + following the head** (`src/sync/handoff.zig`, `zest-p2p-sync --db DIR --follow 1`):
+   on a snapped store the pivot header + the 256 headers below it (one reverse GetBlockHeaders from the pivot hash,
+   hash-linked: BLOCKHASH) and the pivot's body + receipts (checked against its roots) are fetched, the stored state's
+   root is checked against the pivot header, and the chain base = the pivot is committed in one transaction (history
+   range pivot..head, nothing below); then the same pipeline executes pivot + 1 → the network head and keeps
+   following it — polled (GetBlockHeaders from our last block every second; no block gossip post-merge), two-peer
+   confirmed. **Live Hoodi (11-08): from agent 30's snapped state at pivot 3,974,049, hand-off in 15.7 s, blocks
+   3,974,050..3,975,793 executed with every state root exact (caught up 1,606 blocks in 108 s), then the head followed
+   for 30 min: 138 blocks, lag commit − block timestamp mean 2.6 s, p99 7.0 s, max 10.9 s, never a slot behind** —
+   until a real 1-block reorg on Hoodi orphaned our head block, which the follower could not undo (HANDOFF 7e).
+   Next: reorgs while following (fork choice = a consensus client), header skeleton, tx gossip, an inbound listener.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first. Until zest's own CL exists, the
    Engine API server (milestone 5) is the EL⇄CL path: an external CL could drive zest on a testnet once state

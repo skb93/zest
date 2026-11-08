@@ -135,6 +135,8 @@ pub const Request = union(enum) {
     headers: eth.HeadersRequest,
     /// Copied by `submit`.
     bodies: []const [32]u8,
+    /// GetReceipts for these block hashes (copied by `submit`; the snap → full-sync hand-off).
+    receipts: []const [32]u8,
     /// A snap/1 request (deep-copied by `submit`); the completion holds the response payload.
     snap: snap.Request,
 };
@@ -624,11 +626,14 @@ pub const Manager = struct {
                 const code: u64, const q = switch (j.req) {
                     .headers => |h| .{ eth.Code.block_headers, eth.encodeGetBlockHeaders(self.gpa, id, h) catch break :loop },
                     .bodies => |b| .{ eth.Code.block_bodies, eth.encodeGetBlockBodies(self.gpa, id, b) catch break :loop },
+                    // GetReceipts has the GetBlockBodies shape: [id, [hash…]].
+                    .receipts => |b| .{ eth.Code.receipts, eth.encodeGetBlockBodies(self.gpa, id, b) catch break :loop },
                     .snap => |r| .{ peer.snapRel(r.code() + 1), snap.encodeRequest(self.gpa, id, r) catch break :loop },
                 };
                 const code_req: u64 = switch (j.req) {
                     .headers => eth.Code.get_block_headers,
                     .bodies => eth.Code.get_block_bodies,
+                    .receipts => eth.Code.get_receipts,
                     .snap => |r| peer.snapRel(r.code()),
                 };
                 peer.sendEth(code_req, q) catch {
@@ -840,7 +845,7 @@ pub const Manager = struct {
 
     fn freeJob(self: *Manager, s: *Slot) void {
         if (s.job) |j| switch (j.req) {
-            .bodies => |b| self.gpa.free(b),
+            .bodies, .receipts => |b| self.gpa.free(b),
             .snap => |r| r.free(self.gpa),
             .headers => {},
         };
@@ -902,6 +907,7 @@ pub const Manager = struct {
         const r: Request = switch (req) {
             .headers => req,
             .bodies => |b| .{ .bodies = self.gpa.dupe([32]u8, b) catch return false },
+            .receipts => |b| .{ .receipts = self.gpa.dupe([32]u8, b) catch return false },
             .snap => |r| .{ .snap = r.dupe(self.gpa) catch return false },
         };
         s.job = .{ .tag = tag, .req = r };
