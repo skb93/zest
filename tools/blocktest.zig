@@ -74,6 +74,16 @@ const Ctx = struct {
     cold: bool = false,
     unwind: bool = false,
     record_min: u64 = 64,
+    /// `--prove`: EIP-1186 proofs of every pre/post account (+ slots, + absent
+    /// ones) at the final head, verified against its header's state root.
+    prove: bool = false,
+    /// `--trace` (in-memory): before each block, replay every tx under the
+    /// callTracer from the parent state (`chain.trace.traceTx`), roll back,
+    /// and check its gas used / status against the block's receipts.
+    trace: bool = false,
+    traced: std.atomic.Value(usize) = .init(0),
+    proofs: std.atomic.Value(usize) = .init(0),
+    slot_proofs: std.atomic.Value(usize) = .init(0),
     case_seq: std.atomic.Value(usize) = .init(0),
     per_file: []Stats,
     printed: std.atomic.Value(usize) = .init(0),
@@ -91,6 +101,8 @@ pub fn main(init: std.process.Init) !void {
     var cold = false;
     var unwind = false;
     var record_min: u64 = 64;
+    var prove = false;
+    var trace = false;
     var files: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -113,6 +125,10 @@ pub fn main(init: std.process.Init) !void {
             cold = true;
         } else if (std.mem.eql(u8, args[i], "--unwind")) {
             unwind = true;
+        } else if (std.mem.eql(u8, args[i], "--prove")) {
+            prove = true;
+        } else if (std.mem.eql(u8, args[i], "--trace")) {
+            trace = true;
         } else if (std.mem.eql(u8, args[i], "--db")) {
             i += 1;
             db_dir = args[i];
@@ -123,13 +139,15 @@ pub fn main(init: std.process.Init) !void {
 
     const per_file = try arena.alloc(Stats, files.items.len);
     @memset(per_file, .{});
-    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .witness = witness, .witness_lazy = witness_lazy, .db_dir = db_dir, .cold = cold, .unwind = unwind, .record_min = record_min, .per_file = per_file };
+    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .witness = witness, .witness_lazy = witness_lazy, .db_dir = db_dir, .cold = cold, .unwind = unwind, .record_min = record_min, .prove = prove, .trace = trace, .per_file = per_file };
     const n = @min(std.Thread.getCpuCount() catch 4, 32);
     const threads = try arena.alloc(std.Thread, n);
     for (threads) |*t| t.* = try std.Thread.spawn(.{ .stack_size = 256 << 20 }, worker, .{&ctx});
     for (threads) |t| t.join();
 
     try fx.report(init.io, arena, files.items, per_file, "blockchain_tests/", fork, verbose);
+    if (trace) std.debug.print("traced replays: {d} txs (gas used + status = the receipts)\n", .{ctx.traced.load(.monotonic)});
+    if (prove) std.debug.print("proofs: {d} accounts, {d} slots, each verified against the head's state root ({s})\n", .{ ctx.proofs.load(.monotonic), ctx.slot_proofs.load(.monotonic), if (db_dir != null) "disk store" else "in-memory tries" });
 }
 
 fn worker(ctx: *Ctx) void {
@@ -219,6 +237,57 @@ fn witnessRun(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *State,
     return .{ .accepted = true };
 }
 
+/// `--prove`: every account named in `pre` / `postState` plus two absent
+/// ones, with all their fixture slots plus two absent slots, proven at the
+/// head (disk: from branch records + flat state) and checked by the
+/// independent verifier against `root`; values must match `postState`.
+fn proveAll(ctx: *Ctx, ar: Allocator, st: *State, t: json.ObjectMap, root: P.Hash) !?[]const u8 {
+    var addrs: std.AutoArrayHashMapUnmanaged(P.Address, std.ArrayList(u256)) = .empty;
+    const post = if (t.get("postState")) |ps| ps.object else null;
+    for ([_]?json.ObjectMap{ t.get("pre").?.object, post }) |m| if (m) |obj| {
+        var it = obj.iterator();
+        while (it.next()) |kv| {
+            const gop = try addrs.getOrPut(ar, try fx.hexAddr(kv.key_ptr.*));
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            if (kv.value_ptr.object.get("storage")) |sto| {
+                var sit = sto.object.iterator();
+                while (sit.next()) |e| try gop.value_ptr.append(ar, try fx.hexU256(e.key_ptr.*));
+            }
+        }
+    };
+    for ([_]u8{ 0xde, 0xdf }) |b| try addrs.put(ar, @splat(b), .empty);
+    for (addrs.keys(), addrs.values()) |a, *sl| {
+        try sl.append(ar, 0xdead_beef);
+        try sl.append(ar, std.math.maxInt(u256));
+        const r = zest.proof.prove(ar, st, a, sl.items) catch |e| return try std.fmt.allocPrint(ar, "proof of {x}: {t}", .{ &a, e });
+        zest.proof.verifyAccount(root, &r) catch |e| return try std.fmt.allocPrint(ar, "proof of {x} does not verify against the head root: {t}", .{ &a, e });
+        if (post) |ps| {
+            var found: ?json.ObjectMap = null;
+            var pit = ps.iterator();
+            while (pit.next()) |kv| if (std.mem.eql(u8, &(try fx.hexAddr(kv.key_ptr.*)), &a)) {
+                found = kv.value_ptr.object;
+            };
+            if (found) |o| {
+                if (r.nonce != try fx.hexU64(o.get("nonce").?.string) or r.balance != try fx.hexU256(o.get("balance").?.string))
+                    return try std.fmt.allocPrint(ar, "proof of {x}: nonce/balance differ from postState", .{&a});
+                for (r.storage_proof) |sp| {
+                    var want: u256 = 0;
+                    var sit = o.get("storage").?.object.iterator();
+                    while (sit.next()) |e| if (try fx.hexU256(e.key_ptr.*) == P.u256FromBytes(&sp.key)) {
+                        want = try fx.hexU256(e.value_ptr.string);
+                    };
+                    if (sp.value != want) return try std.fmt.allocPrint(ar, "proof of {x}: slot {x} = {x}, postState {x}", .{ &a, P.u256FromBytes(&sp.key), sp.value, want });
+                }
+            } else if (r.account_proof.len > 0 and (r.nonce != 0 or r.balance != 0)) {
+                return try std.fmt.allocPrint(ar, "proof of {x}: present but absent from postState", .{&a});
+            }
+        }
+        _ = ctx.proofs.fetchAdd(1, .monotonic);
+        _ = ctx.slot_proofs.fetchAdd(r.storage_proof.len, .monotonic);
+    }
+    return null;
+}
+
 fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpec) !?[]const u8 {
     const gpa = std.heap.smp_allocator;
 
@@ -293,6 +362,27 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
             witness_accepted = w.accepted;
         }
 
+        var traced_gas: []?struct { gas: u64, ok: bool } = &.{};
+        if (ctx.trace and db_path == null and !expect_invalid) {
+            traced_gas = try ar.alloc(@TypeOf(traced_gas[0]), block.txs.len);
+            for (traced_gas, 0..) |*g, ti| {
+                var ct: zest.evm.tracer.CallTracer = .{ .ar = ar };
+                const tt = ct.tracer();
+                const o = zest.chain.trace.traceTx(gpa, ar, &cfg, &st, &block, anc.hashes, anc.base, ti, &tt, &ct.log_base) catch |e| {
+                    g.* = null;
+                    try st.rollbackBlock();
+                    if (e == error.InvalidTransaction) continue;
+                    return try std.fmt.allocPrint(ar, "block {d} tx {d}: traced replay: {t}", .{ bi, ti, e });
+                };
+                try st.rollbackBlock();
+                g.* = switch (o) {
+                    .ok => |r| .{ .gas = r.gas_used, .ok = r.status },
+                    .invalid => null,
+                };
+                if (g.*) |x| if (ct.root.?.gas_used != x.gas or (ct.root.?.err == null) != x.ok)
+                    return try std.fmt.allocPrint(ar, "block {d} tx {d}: callTracer top frame disagrees with the outcome", .{ bi, ti });
+            }
+        }
         blk.execute(gpa, ar, &cfg, &st, &block, anc.hashes, anc.base, raw.len) catch |e| {
             if (e == error.StateStore) return "state store failure";
             try st.rollbackBlock();
@@ -308,6 +398,15 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
         }
         if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
             return try std.fmt.allocPrint(ar, "block {d}: incremental root != from-scratch root", .{bi});
+        var prev_cum: u64 = 0;
+        for (traced_gas, st.last_receipts, 0..) |g, rc, ti| {
+            const x = g orelse return try std.fmt.allocPrint(ar, "block {d} tx {d}: replay invalid in an accepted block", .{ bi, ti });
+            const d = try zest.rpc.chaindata.decodeReceipt(ar, rc);
+            if (d.cumulative_gas - prev_cum != x.gas or d.status != x.ok)
+                return try std.fmt.allocPrint(ar, "block {d} tx {d}: traced gas {d} / status {}, receipt {d} / {}", .{ bi, ti, x.gas, x.ok, d.cumulative_gas - prev_cum, d.status });
+            prev_cum = d.cumulative_gas;
+            _ = ctx.traced.fetchAdd(1, .monotonic);
+        }
         // Head while importing: a child of the head, or a longer side chain
         // (moved in the block's own transaction).
         const make_head = std.mem.eql(u8, &parent.hash, &tree.head) or block.header.number > tree.header(tree.head).?.number;
@@ -327,6 +426,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
     if (db_path != null) {
         if (try fx.checkChainStore(ar, &db, &tree, spec.chain_id)) |why| return why;
     }
+    if (ctx.prove) if (try proveAll(ctx, ar, &st, t, tree.header(tree.head).?.state_root)) |why| return why;
     if (ctx.unwind and db_path != null) {
         // Back through every block the changesets still cover. (An open
         // transaction holds at most the empty re-apply after a rejected block.)

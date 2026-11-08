@@ -65,7 +65,12 @@ mainnet last, and mainnet only as a non-validating follower.
       receipts, blocks/txs by hash/number/index, eth_feeHistory, eth_gasPrice/maxPriorityFeePerGas/blobBaseFee,
       net_/web3_ — agent 22 (11-08; separate no-JWT port, `zest-engine --http`; `zest-rpctest` over every EEST engine
       chain: 21,686 / 21,686; HANDOFF 5d)
-- [ ] Still open: eth_getProof, debug_traceTransaction & friends, eth_simulateV1, filters/subscriptions (WebSocket),
+- [~] eth_getProof + debug_trace* cores (11-08, agent 34; HANDOFF 5e): proofs in memory + on disk with an independent
+      verifier (EEST Osaka: 338,242 account + 2,304,843 slot proofs verified against head roots, memory and disk), tracer
+      hooks (+0.013 % instructions off), struct logger / callTracer / prestateTracer (+ diffMode), historical replay;
+      geth tracer goldens 7 / 7 applicable exact. Open: the RPC routes (`eth_getProof`, `debug_traceTransaction`,
+      `debug_traceBlockBy*`, `debug_traceCall`) — wiring listed in HANDOFF 5e
+- [ ] Still open: eth_simulateV1, filters/subscriptions (WebSocket),
       txpool_*, a log bloom index beyond the per-block header bloom, concurrent (lock-free) reads, `--db` node wiring
       of `chaindata.ChainDb`
 - [ ] Hive `rpc-compat` conformance — its test chain starts at Frontier (PoW blocks 1–35) and ends in Amsterdam: zest

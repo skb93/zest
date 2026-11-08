@@ -37,6 +37,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(txtest);
 
+    const tracetest = b.addExecutable(.{
+        .name = "zest-tracetest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/tracetest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(tracetest);
+    b.step("tracetest", "Build only zig-out/bin/zest-tracetest").dependOn(&b.addInstallArtifact(tracetest, .{}).step);
+
     const bench = b.addExecutable(.{
         .name = "zest-bench",
         .root_module = b.createModule(.{
@@ -117,6 +129,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(import_tool);
+    b.step("import", "Build only zig-out/bin/zest-import").dependOn(&b.addInstallArtifact(import_tool, .{}).step);
 
     const p2p_probe = b.addExecutable(.{
         .name = "zest-p2p-probe",
@@ -164,6 +177,7 @@ pub fn build(b: *std.Build) void {
     p2p_step.dependOn(&b.addInstallArtifact(p2p_crawl, .{}).step);
     p2p_step.dependOn(&b.addInstallArtifact(p2p_sync, .{}).step);
     p2p_step.dependOn(&b.addInstallArtifact(snap_sync, .{}).step);
+    b.step("sync", "Build only zig-out/bin/zest-p2p-sync").dependOn(&b.addInstallArtifact(p2p_sync, .{}).step);
 
     // Engine API server + its HTTP replay driver.
     const commit = b.option([]const u8, "commit", "8 hex digits reported by engine_getClientVersionV1") orelse "00000000";
