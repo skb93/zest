@@ -1,4 +1,4 @@
-//! Blocks (Cancun/Prague/Osaka): header and body decoding, header validation
+//! Blocks (Shanghai/Cancun/Prague/Osaka): header and body decoding, header validation
 //! and block execution (system calls, transactions, receipts, withdrawals,
 //! EIP-7685 requests from Prague) with every header commitment checked.
 //!
@@ -7,6 +7,11 @@
 //! and no EIP-7002/7251 system calls. The rest of the Cancun/Prague
 //! differences are fork gates in `src/evm` (EIP-7702, 7623, 2537) and the
 //! blob schedule (EIP-7691) in `Config.blobs`.
+//!
+//! Shanghai differs from Cancun here by: a 17-field header (no
+//! `blob_gas_used`, `excess_blob_gas`, `parent_beacon_block_root`; EIP-4844 /
+//! EIP-4788), no excess-blob-gas rule and no EIP-4788 beacon-root system call.
+//! Blob transactions are rejected by `evm/transaction.zig` (type not supported).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -67,6 +72,10 @@ pub const Header = struct {
     /// Cancun header (20 fields): there is no `requests_hash` (left zero, not
     /// encoded). False (= 21 fields, Prague+) is the zero value on purpose.
     no_requests_hash: bool = false,
+    /// Shanghai header (17 fields): no `blob_gas_used`, `excess_blob_gas`,
+    /// `parent_beacon_block_root` (left zero, not encoded) and no
+    /// `requests_hash`; `no_requests_hash` must then be true as well.
+    no_blob_fields: bool = false,
 };
 
 pub const Withdrawal = struct { index: u64, validator_index: u64, address: Address, amount_gwei: u64 };
@@ -93,9 +102,10 @@ fn nextItem(it: *rlp.Iterator) DecodeError!rlp.Item {
 pub fn decodeHeader(item: rlp.Item) DecodeError!Header {
     var it = try item.list();
     const n = try it.count();
-    if (n != 20 and n != 21) return error.InvalidHeader;
+    if (n != 17 and n != 20 and n != 21) return error.InvalidHeader;
     var h: Header = undefined;
-    h.no_requests_hash = n == 20;
+    h.no_blob_fields = n == 17;
+    h.no_requests_hash = n <= 20;
     h.parent_hash = try fixed(32, try nextItem(&it));
     h.ommers_hash = try fixed(32, try nextItem(&it));
     h.coinbase = try fixed(20, try nextItem(&it));
@@ -113,15 +123,21 @@ pub fn decodeHeader(item: rlp.Item) DecodeError!Header {
     h.nonce = try fixed(8, try nextItem(&it));
     h.base_fee = try (try nextItem(&it)).uint(u256);
     h.withdrawals_root = try fixed(32, try nextItem(&it));
-    h.blob_gas_used = try (try nextItem(&it)).uint(u64);
-    h.excess_blob_gas = try (try nextItem(&it)).uint(u64);
-    h.parent_beacon_block_root = try fixed(32, try nextItem(&it));
+    if (n == 17) {
+        h.blob_gas_used = 0;
+        h.excess_blob_gas = 0;
+        h.parent_beacon_block_root = @splat(0);
+    } else {
+        h.blob_gas_used = try (try nextItem(&it)).uint(u64);
+        h.excess_blob_gas = try (try nextItem(&it)).uint(u64);
+        h.parent_beacon_block_root = try fixed(32, try nextItem(&it));
+    }
     h.requests_hash = if (n == 21) try fixed(32, try nextItem(&it)) else @splat(0);
     h.hash = P.keccak(item.raw);
     return h;
 }
 
-/// RLP-encode a header (21 fields; 20 for a Cancun header: inverse of `decodeHeader`).
+/// RLP-encode a header (21 fields; 20 for a Cancun header, 17 for Shanghai: inverse of `decodeHeader`).
 /// `keccak` of the result is the block hash. `h.hash` is not read.
 pub fn encodeHeader(ar: Allocator, h: *const Header) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -143,10 +159,12 @@ pub fn encodeHeader(ar: Allocator, h: *const Header) Allocator.Error![]const u8 
     try rlp.appendBytes(&out, ar, &h.nonce);
     try rlp.appendUint(&out, ar, h.base_fee);
     try rlp.appendBytes(&out, ar, &h.withdrawals_root);
-    try rlp.appendUint(&out, ar, h.blob_gas_used);
-    try rlp.appendUint(&out, ar, h.excess_blob_gas);
-    try rlp.appendBytes(&out, ar, &h.parent_beacon_block_root);
-    if (!h.no_requests_hash) try rlp.appendBytes(&out, ar, &h.requests_hash);
+    if (!h.no_blob_fields) {
+        try rlp.appendUint(&out, ar, h.blob_gas_used);
+        try rlp.appendUint(&out, ar, h.excess_blob_gas);
+        try rlp.appendBytes(&out, ar, &h.parent_beacon_block_root);
+        if (!h.no_requests_hash) try rlp.appendBytes(&out, ar, &h.requests_hash);
+    }
     rlp.endList(&out, m);
     return out.items;
 }
@@ -234,9 +252,13 @@ pub const Invalid = error{
     InvalidNonce,
     InvalidOmmersHash,
     BlockTooLarge,
-    /// Header field set does not match the fork (requests_hash present iff Prague+).
+    /// Header field set does not match the fork (blob fields + beacon root present iff
+    /// Cancun+, requests_hash present iff Prague+).
     InvalidHeaderFields,
 };
+
+/// Largest header gas limit (go-ethereum `params.MaxGasLimit`).
+pub const max_gas_limit: u64 = (1 << 63) - 1;
 
 pub fn validateHeader(cfg: *const Config, h: *const Header, parent: *const Header) Invalid!void {
     if (!std.mem.eql(u8, &h.parent_hash, &parent.hash)) return error.InvalidParentHash;
@@ -246,14 +268,24 @@ pub fn validateHeader(cfg: *const Config, h: *const Header, parent: *const Heade
     // u128: `parent.gas_limit + delta` must not wrap for limits near 2^64.
     if (@as(u128, h.gas_limit) >= @as(u128, parent.gas_limit) + delta or h.gas_limit <= parent.gas_limit - delta or h.gas_limit < 5000)
         return error.InvalidGasLimit;
+    // go-ethereum `params.MaxGasLimit` (reth: MAXIMUM_GAS_LIMIT_BLOCK): 2^63 - 1. Not in
+    // execution-specs (unbounded Uint), but ethereum/tests GasLimitHigherThan2p63m1 expects it.
+    if (h.gas_limit > max_gas_limit) return error.InvalidGasLimit;
     if (h.gas_used > h.gas_limit) return error.GasUsedAboveLimit;
     if (h.base_fee != baseFee(parent)) return error.InvalidBaseFee;
-    if (h.excess_blob_gas != excessBlobGas(cfg, parent)) return error.InvalidExcessBlobGas;
+    if (!layoutOk(cfg.fork, h)) return error.InvalidHeaderFields;
+    // EIP-4844 (Cancun); a Shanghai parent counts as excess = used = 0 (its decoded zeros).
+    if (cfg.fork.atLeast(.cancun) and h.excess_blob_gas != excessBlobGas(cfg, parent)) return error.InvalidExcessBlobGas;
     if (h.extra_data.len > 32) return error.InvalidExtraData;
     if (h.difficulty != 0) return error.InvalidDifficulty;
     if (!std.mem.allEqual(u8, &h.nonce, 0)) return error.InvalidNonce;
     if (!std.mem.eql(u8, &h.ommers_hash, &empty_ommers_hash)) return error.InvalidOmmersHash;
-    if (h.no_requests_hash == cfg.fork.atLeast(.prague)) return error.InvalidHeaderFields;
+}
+
+/// The header carries exactly the fields of `fork`: 17 (Shanghai), 20 (Cancun), 21 (Prague+).
+pub fn layoutOk(fork: Fork, h: *const Header) bool {
+    return h.no_blob_fields != fork.atLeast(.cancun) and h.no_requests_hash != fork.atLeast(.prague) and
+        (!h.no_blob_fields or h.no_requests_hash);
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +320,8 @@ pub fn blockEnv(cfg: *const Config, h: *const Header, hashes: []const Hash, hash
         .gas_limit = h.gas_limit,
         .prevrandao = h.prev_randao,
         .base_fee = h.base_fee,
-        .blob_base_fee = evm_tx.blobBaseFee(h.excess_blob_gas, cfg.blobs.update_fraction),
+        // No blobs before Cancun (and no blob schedule: update_fraction 0).
+        .blob_base_fee = if (cfg.fork.atLeast(.cancun)) evm_tx.blobBaseFee(h.excess_blob_gas, cfg.blobs.update_fraction) else 0,
         .chain_id = cfg.chain_id,
         .max_blobs_per_block = cfg.blobs.max,
         .block_hashes = hashes,
@@ -387,9 +420,9 @@ fn executeUnchecked(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *Stat
 
     const prague = cfg.fork.atLeast(.prague);
     // A header of the wrong layout for the fork (also checked by `validateHeader`).
-    if (h.no_requests_hash == prague) return error.InvalidHeaderFields;
+    if (!layoutOk(cfg.fork, h)) return error.InvalidHeaderFields;
     // System calls at block start (EIP-4788 Cancun, EIP-2935 Prague); absence of code is not an error.
-    _ = try systemCall(gpa, ar, st, env, beacon_roots_address, &h.parent_beacon_block_root);
+    if (cfg.fork.atLeast(.cancun)) _ = try systemCall(gpa, ar, st, env, beacon_roots_address, &h.parent_beacon_block_root);
     if (prague) _ = try systemCall(gpa, ar, st, env, history_storage_address, &h.parent_hash);
 
     var gas_used: u64 = 0;
@@ -497,6 +530,7 @@ test "encodeHeader is the inverse of decodeHeader" {
     h.parent_beacon_block_root = @splat(0x55);
     h.requests_hash = @splat(0x66);
     h.no_requests_hash = false;
+    h.no_blob_fields = false;
     const enc = try encodeHeader(ar, &h);
     const d = try decodeHeader(try rlp.validate(enc));
     try std.testing.expectEqualSlices(u8, &P.keccak(enc), &d.hash);
@@ -511,13 +545,27 @@ test "encodeHeader is the inverse of decodeHeader" {
     const d20 = try decodeHeader(try rlp.validate(enc20));
     h.hash = d20.hash;
     try std.testing.expectEqualDeep(h, d20);
-    // 19 fields (Shanghai) is not a header zest accepts.
-    var it = try (try rlp.validate(enc20)).list();
-    var short: std.ArrayList(u8) = .empty;
-    const m = try rlp.beginList(&short, ar);
-    for (0..19) |_| try short.appendSlice(ar, (try it.next()).?.raw);
-    rlp.endList(&short, m);
-    try std.testing.expectError(error.InvalidHeader, decodeHeader(try rlp.validate(short.items)));
+    // Shanghai layout: 17 fields, the blob fields and beacon root absent (decoded as zero).
+    h.no_blob_fields = true;
+    h.blob_gas_used = 0;
+    h.excess_blob_gas = 0;
+    h.parent_beacon_block_root = @splat(0);
+    const enc17 = try encodeHeader(ar, &h);
+    const d17 = try decodeHeader(try rlp.validate(enc17));
+    h.hash = d17.hash;
+    try std.testing.expectEqualDeep(h, d17);
+    try std.testing.expect(layoutOk(.shanghai, &d17) and !layoutOk(.cancun, &d17));
+    try std.testing.expect(layoutOk(.cancun, &d20) and !layoutOk(.shanghai, &d20) and !layoutOk(.prague, &d20));
+    try std.testing.expect(layoutOk(.prague, &d) and !layoutOk(.cancun, &d));
+    // 18 and 19 fields are no header layout.
+    for ([_]usize{ 18, 19 }) |nf| {
+        var it = try (try rlp.validate(enc20)).list();
+        var short: std.ArrayList(u8) = .empty;
+        const m = try rlp.beginList(&short, ar);
+        for (0..nf) |_| try short.appendSlice(ar, (try it.next()).?.raw);
+        rlp.endList(&short, m);
+        try std.testing.expectError(error.InvalidHeader, decodeHeader(try rlp.validate(short.items)));
+    }
 }
 
 test "logs bloom bit placement" {
@@ -526,4 +574,32 @@ test "logs bloom bit placement" {
     var set: usize = 0;
     for (b) |x| set += @popCount(x);
     try std.testing.expect(set >= 1 and set <= 3);
+}
+
+test "validateHeader: header layout per fork, gas limit cap 2^63 - 1" {
+    const cfg: Config = .{ .fork = .shanghai, .chain_id = 1, .blobs = .{ .target = 0, .max = 0, .update_fraction = 0 } };
+    var parent = std.mem.zeroes(Header);
+    parent.ommers_hash = empty_ommers_hash;
+    parent.gas_limit = max_gas_limit;
+    parent.gas_used = max_gas_limit / 2; // at target: base fee unchanged
+    parent.base_fee = 7;
+    parent.hash = @splat(1);
+    parent.no_blob_fields = true;
+    parent.no_requests_hash = true;
+    var h = parent;
+    h.parent_hash = parent.hash;
+    h.number = 1;
+    h.timestamp = 1;
+    h.gas_used = 0;
+    try validateHeader(&cfg, &h, &parent);
+    h.gas_limit = max_gas_limit + 1; // within parent ± 1/1024, but above the cap
+    try std.testing.expectError(error.InvalidGasLimit, validateHeader(&cfg, &h, &parent));
+    h.gas_limit = max_gas_limit;
+    // A Cancun-layout header (blob fields present) is not a Shanghai header, and vice versa.
+    h.no_blob_fields = false;
+    try std.testing.expectError(error.InvalidHeaderFields, validateHeader(&cfg, &h, &parent));
+    const cancun: Config = .{ .fork = .cancun, .chain_id = 1, .blobs = .{ .target = 3, .max = 6, .update_fraction = 3_338_477 } };
+    try validateHeader(&cancun, &h, &parent); // Shanghai parent: excess blob gas 0
+    h.no_blob_fields = true;
+    try std.testing.expectError(error.InvalidHeaderFields, validateHeader(&cancun, &h, &parent));
 }

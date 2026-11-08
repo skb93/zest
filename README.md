@@ -6,16 +6,18 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
 > Status: **milestones 1–4 done (of 8)** — zest decodes, validates and executes real blocks, with state on disk.
 > EEST v5.4.0:
 >
-> | suite | Osaka (mainnet) | Prague | Cancun |
-> |---|---|---|---|
-> | state tests | 19,517 / 19,517 | 18,869 / 18,869 | 16,847 / 16,847 |
-> | blockchain tests | 21,667 / 21,667 | 20,957 / 20,957 | 17,685 / 17,685 |
-> | blockchain tests (engine: `engine_newPayloadV4`, Cancun `V3`) | 21,686 / 21,686 | 20,976 / 20,976 | 17,685 / 17,685 |
+> | suite | Osaka (mainnet) | Prague | Cancun | Shanghai |
+> |---|---|---|---|---|
+> | state tests | 19,517 / 19,517 | 18,869 / 18,869 | 16,847 / 16,847 | 1,745 / 1,745 |
+> | blockchain tests | 21,667 / 21,667 | 20,957 / 20,957 | 17,745 / 17,745 | 1,849 / 1,849 |
+> | blockchain tests (engine: `engine_newPayloadV4`, Cancun `V3`, Shanghai `V2`) | 21,686 / 21,686 | 20,976 / 20,976 | 17,745 / 17,745 | 1,849 / 1,849 |
 >
 > 0 failures. Osaka includes the fork-transition tests `PragueToOsakaAtTime15k` and the blob-parameter-only
-> transitions `OsakaToBPO1` … `BPO3ToBPO4`, Prague the 98 `CancunToPragueAtTime15k` cases (fork picked per block
-> by timestamp). Only transitions from forks zest does not implement (60 `ShanghaiToCancunAtTime15k` cases) are
-> reported as unsupported. **Hoodi from genesis**: zest builds the Hoodi genesis state + header from
+> transitions `OsakaToBPO1` … `BPO3ToBPO4`, Prague the 98 `CancunToPragueAtTime15k` cases, Cancun the 60
+> `ShanghaiToCancunAtTime15k` cases (fork picked per block by timestamp). Only the 40 `ParisToShanghaiAtTime15k`
+> cases are unsupported (Paris and earlier are out of scope: mainnet sync will start from a post-Cancun snap pivot).
+> Also passing: ethereum/tests v17.2 filled GeneralStateTests / BlockchainTests / TransactionTests (Shanghai+) and
+> the newer EEST `tests@v21.0.2` release (Shanghai … Osaka) — see HANDOFF item 9. **Hoodi from genesis**: zest builds the Hoodi genesis state + header from
 > `genesis.json` (hash `0xbbe31286…c971b`, exact) and executes Hoodi blocks 1–20,000 (144k txs, 344 Ggas, on the
 > disk store) fetched from a public RPC with every state root exact (`zest-sync-rpc`, roadmap 5). Over devp2p
 > it downloads and verifies the same blocks 0..20,000 from live Hoodi peers (roadmap 6); not a full node yet.
@@ -87,7 +89,8 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    BPO1, BPO2; checked against reth's `eth_config` fork id) and Hoodi (checked against go-ethereum's fork-id table),
    EIP-2124 fork id, geth `genesis.json` configs; all runners and `zest-import` choose each block's rules from it.
    ✅ **Cancun rules** (Prague minus EIP-7702/7623/2537/2935/6110/7002/7251/7685, 20-field header, blob schedule
-   3/6/3338477, `engine_newPayloadV3`). ✅ **Genesis loader** (`src/chain/genesis.zig`: alloc → state, genesis header
+   3/6/3338477, `engine_newPayloadV3`). ✅ **Shanghai rules** (Cancun minus EIP-1153/4788/4844/5656/6780/7516,
+   17-field header, no blobs, `engine_newPayloadV2`; HANDOFF item 9). ✅ **Genesis loader** (`src/chain/genesis.zig`: alloc → state, genesis header
    per go-ethereum `toBlock`). ✅ **Hoodi from genesis** (`zest-sync-rpc`): blocks from a public JSON-RPC endpoint,
    rebuilt to RLP (every tx hash and the block hash checked), executed on the disk store — see HANDOFF item 8.
    ✅ **Block tree** (`src/chain/tree.zig`): side chains and reorgs in memory (snapshots +
@@ -300,7 +303,7 @@ cd ../zest-vectors/eest/fixtures/state_tests
 ../../../../zest/zig-out/bin/zest-statetest --diff FILE  # account-level diff on mismatch
 ```
 
-Blockchain tests: `zest-blocktest --fork Osaka|Prague|Cancun [--verify-root] [--db <scratch> [--cold] [--record-min N]] <dir>`
+Blockchain tests: `zest-blocktest --fork Osaka|Prague|Cancun|Shanghai [--verify-root] [--db <scratch> [--cold] [--record-min N]] <dir>`
 (`--db` runs on a fresh LMDB store per test; `--cold` drops the cache after every block; `--unwind`
 then undoes the chain block by block from its changesets, checking every earlier header state root).
 `zig build test -Dtest-filter=changesets` runs a subset of the unit tests. With `--db` every case ends with a
@@ -312,7 +315,7 @@ Crash recovery: `zest-crashtest --scratch <dir> [--fork Osaka] [--iters N] [--ov
 must land on a commit the child made, pass `chaindb.verify` + `checkRecords` before and after `Tree.open`, and
 then finish the chain with the fixture's final head and state).
 
-Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague|Cancun [--verify-root] [--negative] [--db <scratch> [--cold] [--record-min N]] <dir>`
+Engine tests (`blockchain_tests_engine`): `zest-enginetest --fork Osaka|Prague|Cancun|Shanghai [--verify-root] [--negative] [--db <scratch> [--cold] [--record-min N]] <dir>`
 (`--negative` also submits corrupted copies of every valid payload — flipped `blockHash`, dropped / extra /
 reordered blob versioned hashes — which must all be INVALID with the state untouched; `--db` as for blocktest).
 
@@ -328,6 +331,10 @@ engine fixtures as `engine_newPayloadV4` + `engine_forkchoiceUpdatedV3` calls wi
 `latestValidHash`, the final head (`eth_getBlockByNumber`), forkchoice edge cases and the state at the head.
 Osaka 21,686 / 21,686 and Prague 20,878 / 20,878 pass over HTTP (98 Cancun-transition cases unsupported: the server
 has no `engine_newPayloadV3` route yet, although `chain.payload` handles V3).
+
+Transaction tests (ethereum/tests `TransactionTests`, EEST `transaction_tests`): `zest-txtest --fork
+Shanghai|Cancun|Prague|Osaka <dir>` — decode (strict RLP, chain id 1, sender) + the fork's state-free validity checks
+(`evm.transaction.staticCheck`, the same code block import runs); valid cases must match hash, sender, intrinsic gas.
 
 Hoodi from genesis: `zest-sync-rpc --db <scratch dir> [--to N] [--rate R] [--offline]` (defaults: genesis
 `/home/eth/zest-vectors/hoodi/genesis.json` — `tools/fetch-hoodi-genesis.sh` fetches it and checks the pinned sha256 —,

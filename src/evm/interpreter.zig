@@ -1,4 +1,4 @@
-//! EVM interpreter (Prague rules).
+//! EVM interpreter (Shanghai, Cancun, Prague and Osaka rules).
 //!
 //! Frames are executed recursively; per-depth buffers (stack, memory,
 //! return data, jumpdest bitmap) are pooled on the `Evm` so a call costs no
@@ -22,6 +22,12 @@ pub const max_initcode_size = 2 * max_code_size;
 const max_mem: u64 = 1 << 32;
 
 pub const Fork = enum(u8) {
+    /// Shanghai: Cancun without EIP-1153 (TLOAD/TSTORE), EIP-5656 (MCOPY),
+    /// EIP-4844 (BLOBHASH, blob txs, point evaluation 0x0a), EIP-7516
+    /// (BLOBBASEFEE) and EIP-6780 (SELFDESTRUCT always deletes the account);
+    /// outside the interpreter also without EIP-4788 (beacon root call) and the
+    /// blob header fields (17-field header).
+    shanghai,
     /// Cancun: Prague's opcode set, without EIP-7702 delegations (and, outside
     /// the interpreter, without EIP-2537/2935/6110/7002/7251/7623/7685).
     cancun,
@@ -449,10 +455,18 @@ const OpInfo = struct {
 
 fn opTable(fork: Fork) *const [256]OpInfo {
     return switch (fork) {
+        .shanghai => &op_table_shanghai,
         .cancun, .prague => &op_table_prague,
         .osaka => &op_table_osaka,
     };
 }
+
+/// Cancun added BLOBHASH + BLOBBASEFEE (EIP-4844/7516), TLOAD + TSTORE (EIP-1153), MCOPY (EIP-5656).
+const op_table_shanghai: [256]OpInfo = blk: {
+    var t = op_table_prague;
+    for ([_]u8{ 0x49, 0x4a, 0x5c, 0x5d, 0x5e }) |op| t[op] = .{};
+    break :blk t;
+};
 
 const op_table_osaka: [256]OpInfo = blk: {
     var t = op_table_prague;
@@ -1053,8 +1067,9 @@ const Frame = struct {
                     if (bal != 0 and st.isDead(ben)) try chargeGas(&gas, 25000);
                     try st.subBalance(self, bal);
                     try st.addBalance(ben, bal);
-                    // EIP-6780: only accounts created in this tx are destroyed.
-                    if (st.createdInTx(self)) {
+                    // EIP-6780 (Cancun): only accounts created in this tx are destroyed;
+                    // before it every SELFDESTRUCT deletes the account at the end of the tx.
+                    if (fork == .shanghai or st.createdInTx(self)) {
                         try st.markDestructed(self);
                         // Balance sent to self is burned.
                         if (std.mem.eql(u8, &ben, &self)) try st.subBalance(self, st.balance(self));

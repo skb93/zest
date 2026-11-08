@@ -42,13 +42,19 @@ zest-crashtest --scratch /tmp/zc --fork Osaka [--overlap] [--separate-fc] [--fin
 # engine tests (the same chains fed as engine_newPayloadV4 calls; Cancun payloads V3)
 cd ../zest-vectors/eest/fixtures/blockchain_tests_engine         && ../../../../zest/zig-out/bin/zest-enginetest --fork Prague --verify-root --negative .
 cd ../zest-vectors/eest-develop/fixtures/blockchain_tests_engine && ../../../../zest/zig-out/bin/zest-enginetest --fork Osaka --verify-root --negative .
-# Cancun (stable fixtures): state 16,847, blockchain 17,685 (+60 unsupported ShanghaiToCancun), engine 17,685 (+60)
+# Cancun (stable fixtures): state 16,847, blockchain 17,745, engine 17,745 (incl. the 60 ShanghaiToCancunAtTime15k)
 zest-statetest --fork Cancun . ; zest-blocktest --fork Cancun --verify-root . ; zest-enginetest --fork Cancun --verify-root --negative .
+# Shanghai (stable fixtures, item 9): state 1,745, blockchain 1,849 (+40 ParisToShanghai unsupported), engine 1,849 (+40)
+zest-statetest --fork Shanghai . ; zest-blocktest --fork Shanghai --verify-root . ; zest-enginetest --fork Shanghai --verify-root --negative .
+# Transaction tests (item 9): ethereum/tests TransactionTests and EEST transaction_tests
+zest-txtest --fork Prague /home/eth/zest-vectors/ethereum-tests-tx/TransactionTests
 # Hoodi from genesis (network: ≤ 5 req/s to a public endpoint, blocks cached; --offline = cache only)
 zest-sync-rpc --db /scratch/hoodi-db --to 1000
 ```
 Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`state_tests`, `blockchain_tests`,
-`blockchain_tests_engine` only).
+`blockchain_tests_engine` only). Also (item 9, not commit gates): EEST `tests@v21.0.2` in
+`../zest-vectors/eest-v21.0.2/fixtures`, ethereum/tests v17.2 filled fixtures in `../zest-vectors/ethereum-tests-filled`,
+`TransactionTests` in `../zest-vectors/ethereum-tests-tx`.
 
 ## Known gaps / next steps (in order)
 1. ✅ **Fork transitions** (11-07): the runner picks the fork per block by timestamp (`Network` in
@@ -56,7 +62,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    `--fork` of the fork it ends in. Mutation check: switch at 15,001 instead of 15,000 → 33 Osaka failures.
    ✅ **Chain spec in `src/`** (11-07): `src/chain/spec.zig` — `ChainSpec{chain_id, forks (ordered timestamp
    activations), genesis_hash, block_forks}`, `configAt(ts) ?blk.Config` (null for forks zest does not implement:
-   Shanghai/pre-Shanghai; Cancun since 11-08, item 8), `forkId(number, time)` (EIP-2124, for p2p Status). Built-in `mainnet`: Prague
+   pre-Shanghai; Cancun since 11-08, item 8; Shanghai since 11-08, item 9), `forkId(number, time)` (EIP-2124, for p2p Status). Built-in `mainnet`: Prague
    1746612311, Osaka 1764798551, BPO1 1765290071 (10/15/8346193), BPO2 1767747671 (14/21/11684671); verified against
    reth's `eth_config` (BPO2 time + blobs, forkId 0x07c9462e — a CRC over *every* activation, pinned by the unit test
    "mainnet fork ids") and ethrex v30's embedded mainnet genesis config (all times + blob schedules).
@@ -591,10 +597,92 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      endpoint in total: 20,006 (20,000 block fetches incl. 1 by curl, 1 retry, 5 curl probes: genesis block,
      `eth_config`, 2 × `eth_blockNumber`); cache `/home/eth/zest-vectors/hoodi/blocks/` = 286 MB, 20,000 files, so
      `--offline --to 20000` replays it without the network.
-   * Not done / next: Shanghai rules (60 ShanghaiToCancun cases); the RPC server (`src/rpc`, other owner) has no
+   * Not done / next: ✅ Shanghai rules (item 9); the RPC server (`src/rpc`, other owner) has no
      `engine_newPayloadV3` route and prints `requestsHash` for Cancun headers too; `zest-sync-rpc` always restarts from
      genesis (no resume from a store: the store numbers commits itself, see item 2); blocks are fetched one per request
      (no batching), so a sequential run is latency-bound at ~2–4 blocks/s.
+
+9. ✅ **Shanghai rules, legacy ethereum/tests, EEST refresh (11-08)**.
+   * **Shanghai** = `Fork.shanghai` (before `.cancun`). Differences from Cancun, each checked against
+     execution-specs `forks/shanghai` vs `forks/cancun` (default branch `forks/bogota` @ ce7375fe, 2026-11-07:
+     fork.py, transactions.py, blocks.py, vm/gas.py, vm/instructions/{__init__,system,storage,memory,environment}.py,
+     vm/precompiled_contracts/mapping.py, state_tracker.py; interpreter.py and block.py differ only in docstrings):
+     | rule | where |
+     |---|---|
+     | no TLOAD/TSTORE (EIP-1153), MCOPY (EIP-5656), BLOBHASH (EIP-4844), BLOBBASEFEE (EIP-7516): `op_table_shanghai` = Prague's table with 0x49/0x4a/0x5c/0x5d/0x5e undefined; `run` gets a fourth comptime instance | `evm/interpreter.zig` |
+     | SELFDESTRUCT (pre-EIP-6780): every one marks the account for deletion at tx end (balance to the beneficiary first, burnt if it is itself) — `if (fork == .shanghai or createdInTx)` | `evm/interpreter.zig` |
+     | precompiles 0x01–0x09 (no point evaluation 0x0a) — `index` and the EIP-2929 warm set | `evm/precompiles.zig` |
+     | type-3 (blob) tx: `type_not_supported` | `evm/transaction.zig` `staticCheck` |
+     | 17-field header (`Header.no_blob_fields`: no blob_gas_used / excess_blob_gas / parent_beacon_block_root, decoded as zero; implies `no_requests_hash`); `layoutOk(fork, h)` in `validateHeader` and `execute`; no excess-blob-gas rule; no EIP-4788 call; blob base fee 0 (no blob schedule: `Activation.blobs` all zero, `ChainSpec.check` requires that) | `chain/block.zig`, `chain/spec.zig` |
+     | `engine_newPayloadV2` (1 param, ExecutionPayloadV2: withdrawals required, blob fields → -32602 UnexpectedField; V2 ⇔ Shanghai, else -38005); no versioned-hash list | `chain/payload.zig` (additive) |
+     EIP-3651/3855/3860/4895 were already in (Cancun has them). First Cancun block on a Shanghai parent: excess
+     blob gas from parent zeros = 0 (execution-specs "at the fork block, these are defined as zero"). Also:
+     `spec.mainnet` Shanghai now has rules (`configAt(1681338455..1710338134)` = Shanghai), `genesis.zig` accepts a
+     Shanghai genesis (17-field header), fixture genesis headers without blob fields are Shanghai.
+     Gates: EEST v5.4.0 stable `--fork Shanghai` state 1,745 / blockchain 1,849 / engine 1,849 (40
+     `ParisToShanghaiAtTime15k` unsupported: Paris is out of scope); `--fork Cancun` blockchain and engine 17,745
+     (the 60 `ShanghaiToCancunAtTime15k` pass, 0 unsupported). Develop has the same Shanghai cases.
+     Interpreter: `instructions:u` of `zest-import --repeat 4` minus `--repeat 1` over mainnet-50: 50,470,189,795
+     before, 50,469,734,941 after (−0.0009 %; the Osaka instance is untouched).
+     Mutations: MCOPY left enabled in Shanghai → 1 Shanghai state (`test_all_opcodes`) + 3 Shanghai blockchain
+     failures (thin: the 0x5e-before-Cancun cases are few); EIP-6780 applied in Shanghai → 48 Shanghai state + 59
+     Shanghai blockchain failures, Cancun state still 16,847 / 16,847.
+   * **`evm.transaction.staticCheck(fork, tx)`**: the checks that need neither state nor a block (types the fork
+     has, blob / set-code structure, EIP-7594 per-tx blob cap, EIP-2681 nonce < 2^64−1, EIP-7825 gas cap, priority ≤
+     max fee, gas × fee cap < 2^256, intrinsic gas, EIP-7623 floor, EIP-3860 initcode size). `apply` runs it first
+     (same verdicts as before: everything it rejects was rejected before, the order of checks is unobservable).
+     **`zest-txtest`** (`tools/txtest.zig`) = TransactionTests runner: strict decode (chain id 1, sender) +
+     `staticCheck`; valid cases must match hash, sender and intrinsic gas.
+   * **ethereum/tests** (develop c67e485 = v17.2, 2025-06-04, the last release; the repo ships *filled* fixtures as
+     `fixtures_general_state_tests.tgz` / `fixtures_blockchain_tests.tgz`, extracted to
+     `/home/eth/zest-vectors/ethereum-tests-filled/`; `TransactionTests/` fetched file by file (212, size-checked)
+     into `/home/eth/zest-vectors/ethereum-tests-tx/`). Forks in them: state tests Cancun + Prague only; blockchain
+     tests Cancun 20,313, Prague 18,572, Shanghai 5 (+ 5 each pre-Shanghai, out of scope); transaction tests every
+     fork. Results: GeneralStateTests Cancun **19,732 / 19,732**, Prague **17,992 / 17,992**; BlockchainTests
+     (`--verify-root`) Cancun **20,313 / 20,313**, Prague **18,572 / 18,572**, Shanghai **5 / 5**; TransactionTests
+     Shanghai 210 / 210, Cancun 211 / 211, Prague 212 / 212. Not applicable: `EIPTests` (gone from develop),
+     `DifficultyTests` / `PoWTests` / `BasicTests` difficulty (pre-merge), `KeyStoreTests`, `ABITests`,
+     `GenesisTests` (pre-merge genesis format), `EOFTests` (EOF never shipped). `LegacyTests` = pre-Cancun forks.
+     **Failures found + fixed** (both before any Shanghai change, on the Cancun runs): (1)
+     `bcInvalidHeaderTest/GasLimitHigherThan2p63m1`: gas limit 2^63 on a 2^63−1 parent (inside ±1/1024) must be
+     invalid — go-ethereum `params.MaxGasLimit`, reth `MAXIMUM_GAS_LIMIT_BLOCK`; execution-specs has no such cap
+     (unbounded `Uint`), so EEST never tests it: `block.max_gas_limit` in `validateHeader` (+ unit test). (2)
+     `bcExpectSection/filling_unexpectedException`: a block listed with both `expectException` and its decoded
+     `blockHeader` (a retesteth self-test) whose `lastblockhash` *is* that block: zest-blocktest now follows
+     go-ethereum `BlockTest.insertBlocks` (a block with `blockHeader` must import). (3) Runner crash: the tarballs
+     contain `.meta/index.json` (not a test); the runners parsed it (ReleaseFast UB on `.object` of a string:
+     segfault or silent garbage, depending on scheduling) — `fixture.collect` and statetest's `collect` now skip
+     dot-directories. (4) Found on EEST v21 (below): zest-statetest built the tx from the JSON fields only and never
+     looked at `txbytes`, so state tests whose only fault is the signature or chain id (`test_bad_v_r_s`,
+     `test_unrecoverable_signature`, `test_invalid_chain_id`, `test_legacy_chain_id_over_64_bits`: 21 Shanghai, 26
+     each Cancun/Prague/Osaka) were "accepted". The blockchain/engine forms of the same tests already passed (block
+     import decodes and recovers every tx), so this was a runner gap, not a consensus bug. statetest now decodes
+     `txbytes` like a block body item (`chain.tx.decode`: strict RLP, sender recovery, chain id) and requires the
+     JSON sender; an undecodable tx counts as invalid.
+   * **EEST refresh**: EEST moved into ethereum/execution-specs; its newest stable release is **`tests@v21.0.2`**
+     (2026-10-26, `fixtures.tar.gz` 939 MB, sha256 e2fa7ea2…79ed9 = the release digest), extracted (state,
+     blockchain, engine, transaction tests; not engine_x/sync/.meta) to `/home/eth/zest-vectors/eest-v21.0.2/`
+     (layout `for_<fork>/<eip dir>/…`). The old v5.4.0 dirs are untouched. Results (0 failures after fix 4):
+     | suite | Shanghai | Cancun | Prague | Osaka (+BPO1/2) |
+     |---|---|---|---|---|
+     | state | 4,086 | 11,578 | 13,919 | 14,665 |
+     | blockchain `--verify-root` | 4,626 (+40 Paris→Shanghai) | 12,935 | 16,625 | 17,936 |
+     | engine `--verify-root --negative` | 4,626 (+40) | 12,935 | 16,644 | 17,955 |
+     | transaction (`zest-txtest`) | 39 | 39 | 94 | 94 |
+     Run: `cd /home/eth/zest-vectors/eest-v21.0.2/fixtures/<state_tests|blockchain_tests|blockchain_tests_engine|transaction_tests>
+     && zest-<statetest|blocktest|enginetest|txtest> --fork <F> [--verify-root [--negative]] .` (the runners filter by network).
+     Newer forks zest does not implement (counted as "other", not run): **Amsterdam** (EIP-7773 meta; at tag
+     tests@v21.0.2): EIP-2780 resource-based intrinsic tx gas, EIP-7708 ETH transfers emit a log, EIP-7778 block gas
+     accounting without refunds, EIP-7843 SLOTNUM, EIP-7928 block-level access lists, EIP-7954 larger max contract
+     size, EIP-7976 calldata floor increase, EIP-7981 access-list cost increase, EIP-7997 deterministic factory
+     contract, EIP-8024 stack access instructions (DUPN/SWAPN/EXCHANGE), EIP-8037 state-creation gas increase,
+     EIP-8038 state-access gas update, EIP-8246 remove SELFDESTRUCT balance burn, EIP-8282 builder execution
+     requests; plus the synthetic `AmsterdamBPOIncrease/Decrease` blob forks and `BPO2ToAmsterdamAtTime15k`.
+     Devnet-only releases (bogota/heze/frames/focil/glamsterdam devnets, zkevm, benchmark) not fetched.
+   * Not done: the RPC server (`src/rpc`, other owner) has no `engine_newPayloadV2` route (nor V3) and prints the
+     blob fields + requestsHash for every header (`eth_getBlockBy*` of a Shanghai block must omit
+     blobGasUsed/excessBlobGas/parentBeaconBlockRoot); `src/p2p/eth.zig` `parseHeader` already takes 15–21 fields.
+     Block building (`builder.zig`) still assumes Cancun+ (no getPayloadV2).
 
 ## Differential fuzzing (`zig build fuzz` → `zig-out/bin/zest-fuzz`, 11-07)
 Zig 0.17.1's built-in `zig build test --fuzz` fails here ("corrupted coverage file: pcs_len was zero"), so

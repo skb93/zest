@@ -11,9 +11,17 @@ mainnet last, and mainnet only as a non-validating follower.
 ## P1 — Consensus correctness
 - [x] Prague + Osaka (+ BPO1–4) — all EEST state/blockchain/engine suites
 - [x] Fork schedule in `src/chain/spec.zig` (mainnet ForkID verified vs reth)
-- [x] Cancun rules (11-08: state 16,847, blockchain + engine 17,685; the 98 CancunToPrague fixtures pass)
+- [x] Cancun rules (11-08: state 16,847, blockchain + engine 17,685; the 98 CancunToPrague fixtures pass;
+      17,745 with the 60 ShanghaiToCancun since Shanghai)
+- [x] Shanghai rules (EIP-3651/3855/3860/4895; 17-field header, pre-6780 SELFDESTRUCT, `engine_newPayloadV2`):
+      EEST Shanghai state/blockchain/engine + the 60 ShanghaiToCancun cases (11-08, HANDOFF 9). Paris and earlier:
+      out of scope (mainnet sync = snap from a post-Cancun pivot)
 - [x] Differential fuzzing harness (`zest-fuzz`) — keep extending (EVM programs vs a reference, RLP of blocks)
-- [ ] ethereum/tests legacy suites that still apply (GeneralStateTests ≥ Cancun), EEST develop refresh
+- [x] ethereum/tests legacy suites that still apply: v17.2 filled GeneralStateTests (Cancun, Prague),
+      BlockchainTests (Shanghai, Cancun, Prague), TransactionTests (`zest-txtest`) — 0 failures after the fixes in HANDOFF 9 (11-08)
+- [x] EEST refresh: `tests@v21.0.2` (execution-specs, 2026-10-26), Shanghai … Osaka — HANDOFF 9
+- [ ] Amsterdam (Glamsterdam) EIPs — in EEST v21 stable; list in HANDOFF 9 (not started)
+- [ ] RPC server routes for `engine_newPayloadV2/V3` (`src/rpc`, other owner); fork-correct header JSON
 
 ## P2 — Persistence
 - [x] Disk state store (LMDB, flat state + branch records), per-block changesets + `unwind`
