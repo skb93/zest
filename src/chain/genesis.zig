@@ -7,8 +7,9 @@
 //! London is at genesis), withdrawals root = empty trie (Shanghai at genesis),
 //! blob gas used / excess blob gas = the JSON values or 0 and a zero parent
 //! beacon root (Cancun at genesis), requests hash = sha256("") (Prague at
-//! genesis). zest's header supports only the Cancun (20 fields) and Prague+
-//! (21 fields) layouts, so Cancun must be active at the genesis timestamp.
+//! genesis). zest's header supports the Shanghai (17 fields), Cancun (20) and
+//! Prague+ (21) layouts, so Shanghai or later must be active at the genesis
+//! timestamp; the blob fields and beacon root exist only from Cancun.
 //!
 //! Numbers may be JSON numbers, decimal strings or 0x-hex strings (geth's
 //! HexOrDecimal). The file is untrusted input: every field is checked, nothing
@@ -27,7 +28,7 @@ const Address = P.Address;
 
 pub const Error = error{
     InvalidGenesis,
-    /// Cancun is not active at the genesis timestamp (zest has no pre-Cancun header layout).
+    /// No Shanghai-or-later fork is active at the genesis timestamp (zest has no pre-Shanghai header layout).
     UnsupportedGenesis,
     Overflow,
 };
@@ -71,6 +72,11 @@ pub fn parse(ar: Allocator, src: []const u8) !Genesis {
     h.excess_blob_gas = try optNum(u64, g.get("excessBlobGas"), 0);
     h.parent_beacon_block_root = @splat(0);
     h.no_requests_hash = !cfg.fork.atLeast(.prague);
+    h.no_blob_fields = !cfg.fork.atLeast(.cancun);
+    if (h.no_blob_fields) {
+        h.blob_gas_used = 0;
+        h.excess_blob_gas = 0;
+    }
     if (!h.no_requests_hash) std.crypto.hash.sha2.Sha256.hash("", &h.requests_hash, .{});
 
     return .{ .spec = spec, .alloc = try object(g.get("alloc") orelse return error.InvalidGenesis), .template = h };
@@ -230,7 +236,15 @@ test "genesis: header fields per fork at genesis, numbers in every geth form" {
     );
     try testing.expect(!prague.template.no_requests_hash);
     try testing.expectEqualSlices(u8, &P.hexBytes(32, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), &prague.template.requests_hash);
-    // Pre-Cancun genesis: no header layout for it.
+    // Shanghai at genesis: 17-field header (no blob fields, no beacon root).
+    const sh = try parse(ar,
+        \\{"config":{"chainId":7,"shanghaiTime":0,"cancunTime":10,"blobSchedule":{"cancun":{"target":3,"max":6,"baseFeeUpdateFraction":3338477}}},"alloc":{}}
+    );
+    try testing.expect(sh.template.no_blob_fields and sh.template.no_requests_hash);
+    const shh = try header(ar, &sh, trie.empty_root);
+    try testing.expect((try blk.decodeHeader(try @import("../rlp.zig").validate(try blk.encodeHeader(ar, &shh)))).no_blob_fields);
+    try testing.expectEqual(@as(usize, 2), sh.spec.forks.len);
+    // Pre-Shanghai genesis: no header layout for it.
     try testing.expectError(error.UnsupportedGenesis, parse(ar,
         \\{"config":{"chainId":7,"cancunTime":10,"blobSchedule":{"cancun":{"target":3,"max":6,"baseFeeUpdateFraction":3338477}}},"alloc":{}}
     ));

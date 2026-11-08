@@ -40,8 +40,12 @@ python3 -I tools/sidechain-fixtures.py blockchain_tests . /tmp/sc --network Osak
 # engine tests (the same chains fed as engine_newPayloadV4 calls; Cancun payloads V3)
 cd ../zest-vectors/eest/fixtures/blockchain_tests_engine         && ../../../../zest/zig-out/bin/zest-enginetest --fork Prague --verify-root --negative .
 cd ../zest-vectors/eest-develop/fixtures/blockchain_tests_engine && ../../../../zest/zig-out/bin/zest-enginetest --fork Osaka --verify-root --negative .
-# Cancun (stable fixtures): state 16,847, blockchain 17,685 (+60 unsupported ShanghaiToCancun), engine 17,685 (+60)
+# Cancun (stable fixtures): state 16,847, blockchain 17,745, engine 17,745 (incl. the 60 ShanghaiToCancunAtTime15k)
 zest-statetest --fork Cancun . ; zest-blocktest --fork Cancun --verify-root . ; zest-enginetest --fork Cancun --verify-root --negative .
+# Shanghai (stable fixtures, item 9): state 1,745, blockchain 1,849 (+40 ParisToShanghai unsupported), engine 1,849 (+40)
+zest-statetest --fork Shanghai . ; zest-blocktest --fork Shanghai --verify-root . ; zest-enginetest --fork Shanghai --verify-root --negative .
+# Transaction tests (item 9): ethereum/tests TransactionTests and EEST transaction_tests
+zest-txtest --fork Prague /home/eth/zest-vectors/ethereum-tests-tx/TransactionTests
 # Hoodi from genesis (network: ≤ 5 req/s to a public endpoint, blocks cached; --offline = cache only)
 zest-sync-rpc --db /scratch/hoodi-db --to 1000
 ```

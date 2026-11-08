@@ -1,6 +1,6 @@
 //! zest-statetest: run EEST/ethereum-tests GeneralStateTest fixtures.
 //!
-//!   zest-statetest [--fork Prague|Osaka|Cancun] [--verbose] <dir-or-file>...
+//!   zest-statetest [--fork Prague|Osaka|Cancun|Shanghai] [--verbose] <dir-or-file>...
 //!
 //! Files are processed in parallel; prints per-directory and total
 //! pass / fail / unsupported counts. "Unsupported" means a precompile that
@@ -191,7 +191,7 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
     const src = try std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ar, .limited(512 << 20));
     const root = try json.parseFromSliceLeaky(json.Value, ar, src, .{});
 
-    const fork_id: interp.Fork = if (std.mem.eql(u8, ctx.fork, "Osaka")) .osaka else if (std.mem.eql(u8, ctx.fork, "Prague")) .prague else if (std.mem.eql(u8, ctx.fork, "Cancun")) .cancun else return error.UnsupportedFork;
+    const fork_id: interp.Fork = if (std.mem.eql(u8, ctx.fork, "Osaka")) .osaka else if (std.mem.eql(u8, ctx.fork, "Prague")) .prague else if (std.mem.eql(u8, ctx.fork, "Cancun")) .cancun else if (std.mem.eql(u8, ctx.fork, "Shanghai")) .shanghai else return error.UnsupportedFork;
     var stats: Stats = .{};
     var it = root.object.iterator();
     while (it.next()) |kv| {
@@ -219,7 +219,7 @@ fn runFile(ctx: *Ctx, path: []const u8) !Stats {
             .gas_limit = try hexU64(env.get("currentGasLimit").?.string),
             .prevrandao = if (env.get("currentRandom")) |v| try hexHash(v.string) else P.zero_hash,
             .base_fee = if (env.get("currentBaseFee")) |v| try hexU256(v.string) else 0,
-            .blob_base_fee = tx_mod.blobBaseFee(excess, fraction),
+            .blob_base_fee = if (fork_id.atLeast(.cancun)) tx_mod.blobBaseFee(excess, fraction) else 0, // no blobs in Shanghai
             .chain_id = if (t.get("config")) |c| (if (c.object.get("chainid")) |v| try hexU256(v.string) else 1) else 1,
         };
 

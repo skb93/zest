@@ -1,6 +1,6 @@
 //! zest-blocktest: run EEST BlockchainTest fixtures (RLP-encoded blocks).
 //!
-//!   zest-blocktest [--fork Cancun|Prague|Osaka] [--verbose] [--verify-root]
+//!   zest-blocktest [--fork Shanghai|Cancun|Prague|Osaka] [--verbose] [--verify-root]
 //!                  [--db <scratch-dir>] <dir-or-file>...
 //!
 //! `--witness` (in-memory mode) also executes every block statelessly: the
@@ -25,7 +25,10 @@
 //! re-execute the other branch).
 //!
 //! For each test: load the pre-state, then import every block in order. A
-//! block must be rejected iff the fixture says `expectException`. A valid
+//! block must be rejected iff the fixture says `expectException` and gives no
+//! decoded `blockHeader` (go-ethereum `BlockTest.insertBlocks`: a block listed
+//! with its `blockHeader` must import; ethereum/tests `filling_unexpectedException`
+//! carries both, and its `lastblockhash` is that block). A valid
 //! block must reproduce every header commitment (state/tx/receipt/withdrawal
 //! roots, bloom, gas, blob gas, requests hash). A block may extend any
 //! imported block (`chain.tree`: the state is moved to its parent first; disk
@@ -35,9 +38,9 @@
 //! imported block it names. The fork schedule is `chain.spec.fromFixture`:
 //! transition networks `<A>To<B>AtTime15k` pick the fork per block (B from
 //! timestamp 15,000) and run under `--fork` B; they are supported when both
-//! sides are Prague, Osaka or a blob-parameter-only fork (BPO1.., EIP-7892:
-//! Osaka rules + their own blob schedule). Others (e.g.
-//! CancunToPragueAtTime15k) are counted as unsupported.
+//! sides are implemented (Shanghai, Cancun, Prague, Osaka or a
+//! blob-parameter-only fork BPO1.., EIP-7892: Osaka rules + their own blob
+//! schedule). Others (e.g. ParisToShanghaiAtTime15k) are counted as unsupported.
 
 const std = @import("std");
 const zest = @import("zest");
@@ -252,7 +255,7 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
 
     for (t.get("blocks").?.array.items, 0..) |bj, bi| {
         const b = bj.object;
-        const expect_invalid = b.get("expectException") != null;
+        const expect_invalid = b.get("expectException") != null and b.get("blockHeader") == null;
         const raw = try fx.hexBytes(ar, b.get("rlp").?.string);
 
         const block = blk.decodeBlock(ar, raw, spec.chain_id) catch |e| {

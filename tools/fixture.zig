@@ -26,6 +26,7 @@ pub fn parseFork(name: []const u8) !Fork {
     if (std.mem.eql(u8, name, "Osaka")) return .osaka;
     if (std.mem.eql(u8, name, "Prague")) return .prague;
     if (std.mem.eql(u8, name, "Cancun")) return .cancun;
+    if (std.mem.eql(u8, name, "Shanghai")) return .shanghai;
     return error.UnsupportedFork;
 }
 
@@ -143,6 +144,7 @@ pub fn genesisHeader(ar: Allocator, g: json.ObjectMap) !blk.Header {
             return (o.get(name) orelse return error.MissingGenesisField).string;
         }
     }.f;
+    const shanghai = g.get("parentBeaconBlockRoot") == null and g.get("blobGasUsed") == null and g.get("excessBlobGas") == null;
     var h: blk.Header = .{
         .parent_hash = try hexHash(try s(g, "parentHash")),
         .ommers_hash = try hexHash(try s(g, "uncleHash")),
@@ -161,13 +163,15 @@ pub fn genesisHeader(ar: Allocator, g: json.ObjectMap) !blk.Header {
         .nonce = try hexFixed(8, try s(g, "nonce")),
         .base_fee = try hexU256(try s(g, "baseFeePerGas")),
         .withdrawals_root = try hexHash(try s(g, "withdrawalsRoot")),
-        .blob_gas_used = try hexU64(try s(g, "blobGasUsed")),
-        .excess_blob_gas = try hexU64(try s(g, "excessBlobGas")),
-        .parent_beacon_block_root = try hexHash(try s(g, "parentBeaconBlockRoot")),
+        // Shanghai genesis headers have no blob fields / beacon root (17 fields).
+        .blob_gas_used = if (shanghai) 0 else try hexU64(try s(g, "blobGasUsed")),
+        .excess_blob_gas = if (shanghai) 0 else try hexU64(try s(g, "excessBlobGas")),
+        .parent_beacon_block_root = if (shanghai) @splat(0) else try hexHash(try s(g, "parentBeaconBlockRoot")),
         // Cancun genesis headers have no requestsHash (20 fields).
         .requests_hash = if (g.get("requestsHash")) |v| try hexHash(v.string) else @splat(0),
         .hash = undefined,
         .no_requests_hash = g.get("requestsHash") == null,
+        .no_blob_fields = shanghai,
     };
     h.hash = P.keccak(try blk.encodeHeader(ar, &h));
     if (!std.mem.eql(u8, &h.hash, &(try hexHash(try s(g, "hash"))))) return error.GenesisHashMismatch;
