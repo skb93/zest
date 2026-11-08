@@ -31,7 +31,11 @@ mainnet last, and mainnet only as a non-validating follower.
 - [x] discv4 + eth header/body download + peer manager (11-08: Hoodi blocks 0..20,000 downloaded live from Geth peers and verified from genesis, two-peer confirmation; HANDOFF 7c)
 - [x] Genesis loader + execute Hoodi from genesis (11-08: blocks 1–20,000 from a public RPC, every root exact)
 - [x] Full sync pipeline over p2p: headers → bodies → execute → commit, peer scoring, timeouts, retries (11-08, agent 26: `sync/pipeline.zig` — one process, chain DB as the downloader's store, bounded queue + backpressure, resumable from the stored head; live Hoodi from genesis, see HANDOFF 7d; header skeleton still open)
-- [ ] snap/1 state sync (account/storage ranges + proofs, healing) — required for mainnet
+- [x] snap/1 state sync (account/storage ranges + proofs, healing) — required for mainnet (11-08, agent 30: `p2p/snap.zig`,
+      `sync/rangeproof.zig`, `db/snapshot.zig`, `sync/snap.zig`, `zest-snap-sync`; HANDOFF 7e). Live Hoodi: the full state (52.5 M accounts, 283 M slots)
+      at pivot 3,974,049, root exact after one heal round, 117 min live over 3 resumed runs
+- [ ] Hand-off snap → full sync at the pivot (chain base = pivot header + the 256 headers below it for BLOCKHASH;
+      the downloader then links from the pivot)
 - [~] Serving peers: ✅ GetBlockHeaders/Bodies/Receipts from the chain DB (eth/69 receipts, 1024 items / 2 MiB), Status = our head, eth/69 BlockRangeUpdate (agent 26, `p2p/serve.zig`); open: tx gossip (eth/68 announcements), inbound listener
 
 ## P4 — Engine API

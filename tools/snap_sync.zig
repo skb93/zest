@@ -36,7 +36,25 @@ const Opts = struct {
     max_nodes: usize = 3000,
     record_min: u64 = 64,
     verbose: bool = false,
+    /// Offline: build the branch records of what is stored (no network), print the local root
+    /// next to the saved pivot's, then abort the transaction (the store stays as downloaded).
+    build_only: bool = false,
 };
+
+fn buildOnly(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, db_dir: []const u8, record_min: u64) !void {
+    const dbz = try arena.dupeSentinel(u8, db_dir, 0);
+    var db = try statedb.Db.open(gpa, dbz, .{ .record_min = record_min });
+    defer db.close();
+    const t0 = nowMs(io);
+    var st: zest.db.snapshot.BuildStats = .{};
+    const root = try zest.db.snapshot.buildRecords(&db, gpa, &st);
+    const ms = nowMs(io) - t0;
+    const t = try db.tx();
+    const pv = try t.get(db.meta, "snap/pivot");
+    std.debug.print("build-only: {d} accounts, {d} storage tries, {d} slots, {d} records, {d} storage roots differed from the peers' (stale or partial storage); local root 0x{x} in {d} ms\n", .{ st.accounts, st.storage_tries, st.slots, st.records, st.fixed_storage_roots, &root, ms });
+    if (pv) |v| if (v.len == 72) std.debug.print("            saved pivot {d} root 0x{x} ({s})\n", .{ std.mem.readInt(u64, v[0..8], .big), v[40..72], if (std.mem.eql(u8, v[40..72], &root)) "MATCH" else "differs: healing needed" });
+    db.abort();
+}
 
 fn usage() noreturn {
     std.debug.print("usage: zest-snap-sync --db DBDIR [--enrs FILE] [--max-secs S ≤ 7200] [--max-dials N ≤ 600] [--max-peers N ≤ 10] [--max-dialing N ≤ 8] [--max-nodes N] [--verbose 0|1]\n", .{});
@@ -71,11 +89,14 @@ pub fn main(init: std.process.Init) !void {
             o.max_nodes = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, a, "--record-min")) {
             o.record_min = try std.fmt.parseInt(u64, v, 10);
+        } else if (std.mem.eql(u8, a, "--build-only")) {
+            o.build_only = std.mem.eql(u8, v, "1");
         } else if (std.mem.eql(u8, a, "--verbose")) {
             o.verbose = std.mem.eql(u8, v, "1");
         } else usage();
     }
     const db_dir = o.db orelse usage();
+    if (o.build_only) return buildOnly(gpa, io, arena, db_dir, o.record_min);
     // Budgets of this host's live-network rules.
     if (o.max_secs > 7200 or o.max_dials > 600 or o.max_peers > 10 or o.max_dialing > 8) usage();
 

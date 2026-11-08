@@ -160,7 +160,18 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    queue 36,585 times). Peers: Geth (8 sessions, served everything), Nethermind (3, `too_many_peers` after 6–118 s);
    8 of 11 sessions lasted ≥ 5 min (longest 3,583 s). No peer asked us for data (we are ~3.9 M blocks behind them), so
    serving did not measurably change retention here — see HANDOFF 7d. Chain DB at block 102,800: 2.2 GB.
-   Next: header skeleton, snap/1, tx gossip, an inbound listener.
+   ✅ **snap/1 state sync** (`src/p2p/snap.zig`, `src/sync/rangeproof.zig`, `src/db/snapshot.zig`, `src/sync/snap.zig`,
+   `zest-snap-sync --db DIR --enrs FILE`): snap/1 offered next to eth/68/69 (ids after eth's), account / storage /
+   bytecode ranges from all snap peers in parallel, every range checked with a Merkle range proof (go-ethereum
+   `VerifyRangeProof` semantics, ported `proof_test.go` cases + a differential test against zest's own tries), written
+   straight into the flat tables, branch records built in one streaming pass, root compared with the pivot header;
+   a moving pivot + GetTrieNodes healing until the root matches; progress persisted for resume.
+   **Live Hoodi (11-08): the full state — 52.5 M accounts, 283 M storage slots in 4.26 M tries, ~5 M bytecodes —
+   downloaded from Geth/Nethermind peers over three resumed runs (117 min live), records built (822 s), one heal round
+   (19,896 trie nodes) and the state root equals pivot block 3,974,049's** (`0x43f859ad…3ee5`); 0 bad answers. 35 GB on
+   disk. The last third was disk-bound (LMDB writeback), not peer-bound — HANDOFF 7e.
+   Next: hand-off to the full-sync pipeline at the pivot (needs the 256 headers below it for BLOCKHASH), header
+   skeleton, tx gossip, an inbound listener.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first. Until zest's own CL exists, the
    Engine API server (milestone 5) is the EL⇄CL path: an external CL could drive zest on a testnet once state
