@@ -205,6 +205,9 @@ pub fn main(init: std.process.Init) !void {
         .slow_dial_interval_ms = o.slow_dial_ms,
         .slow_after_peers = o.slow_after,
         .pipeline = o.pipeline,
+        // eth/69 peers announcing 0..0 (crawlers, nodes still syncing themselves: mainnet 11-08,
+        // Geth v1.16.7 among them) cannot serve a recent state: turned away (useless_range).
+        .need_to = 1,
         .verbose = o.verbose,
         .snap = true,
         .require_snap = true,

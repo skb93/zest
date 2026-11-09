@@ -74,6 +74,8 @@ pub const Options = struct {
     pivot_offset: u64 = 8,
     /// Move the pivot once it is this many blocks below the best announced head.
     pivot_max_age: u64 = 96,
+    /// An empty GetTrieNodes answer slower than this is a serving time-out, not "root gone".
+    stale_trie_ms: i64 = 1000,
     /// Move the pivot once this many distinct peers answered its root with nothing.
     stale_peers: u32 = 2,
     max_heal_rounds: u32 = 12,
@@ -119,6 +121,8 @@ pub const Stats = struct {
     chunks: u64 = 0,
     pivots: u32 = 0,
     heal_rounds: u32 = 0,
+    /// Heal rounds committed as progress (`persistHealRound`).
+    heal_commits: u32 = 0,
     heal_accounts: u64 = 0,
     heal_slots: u64 = 0,
     heal_deletes: u64 = 0,
@@ -814,7 +818,11 @@ pub const Syncer = struct {
                         // An empty answer to a request for an older root (sent before the last pivot
                         // move) says nothing about the current one.
                         const current = if (s.pivot) |p| std.mem.eql(u8, &f.root, &p.root) else false;
-                        if ((f.kind == .account or f.kind == .trie) and current) s.stale.put(s.gpa, f.key, {}) catch {};
+                        // A GetTrieNodes answer can also be empty because geth ran out of its serving time budget
+                        // (mainnet 11-08: empty after 2–8 s while it serves the root; a missing root is answered
+                        // at once): only a quick empty trie answer counts.
+                        const quick = ok.latency_ms < s.opts.stale_trie_ms;
+                        if ((f.kind == .account or (f.kind == .trie and quick)) and current) s.stale.put(s.gpa, f.key, {}) catch {};
                         if (f.kind != .storage) s.requeue(&f);
                     },
                     .bad => {
@@ -1029,11 +1037,28 @@ pub const Syncer = struct {
             if (s.pivotStale()) s.setPivot(try s.choosePivot(deadline));
             std.debug.print("[snap] heal round {d}: local root 0x{x} ≠ pivot {d} root 0x{x}\n", .{ round, &root, s.pivot.?.number, &s.pivot.?.root });
             root = try s.healRound(deadline);
+            if (!std.mem.eql(u8, &root, &s.pivot.?.root) and s.db.pending.active) try s.persistHealRound(root);
         }
         const p = s.pivot.?;
         try s.clearProgress();
         if (s.db.pending.active) try s.db.commitBase(p.number, p.hash) else try s.db.snapCommitBase(p.number, p.hash, p.root);
         return p;
+    }
+
+    /// Commit a heal round that did not reach the pivot root yet: its changes (applied with the
+    /// records maintained) become durable and leave memory — mainnet 11-08: 12 rounds of one
+    /// uncommitted transaction held 80 M healed slots, 20 GB of the 24 GB cap, and a restart
+    /// would have lost them. The head becomes (pivot, local root) — a root that is not the
+    /// pivot header's, so the hand-off refuses it (`PivotRootMismatch`) — and `snap/built` the
+    /// local root, so a rerun goes straight back to healing from here.
+    fn persistHealRound(s: *Syncer, root: Hash) !void {
+        const p = s.pivot.?;
+        try s.saveProgress();
+        const t = try s.db.writeTxn();
+        try t.put(s.db.meta, meta_built, &root, 0);
+        try s.db.commitBase(p.number, p.hash);
+        s.st.heal_commits += 1;
+        std.debug.print("[snap] heal round committed (local root 0x{x}, pivot {d})\n", .{ &root, p.number });
     }
 
     fn healRound(s: *Syncer, deadline: i64) !Hash {
@@ -1815,6 +1840,18 @@ fn runSyncPipelined(gpa: Allocator, states: []const *const TState, switch_after:
         const r = try buildAndMark(&db, gpa, &bs);
         try testing.expectEqual(r, (try builtRoot(&db)).?);
         try testing.expect(bs.accounts > 0);
+        // A committed heal round (`persistHealRound`) that left the state wrong — one account's
+        // balance off — must be durable (head + snap/built = its root) and healed back by the
+        // next `finish`.
+        const k = states[0].keys[0];
+        var acc = (try db.getAccount(&k)).?;
+        acc.balance +%= 1;
+        const bogus = try db.apply(&.{.{ .key = k, .account = acc }});
+        if (s.pivot == null) s.pivot = .{ .number = 1, .hash = @splat(1), .root = r };
+        try s.persistHealRound(bogus);
+        try testing.expectEqual(bogus, (try builtRoot(&db)).?);
+        try testing.expectEqual(bogus, (try db.getHead()).?.state_root);
+        try testing.expectEqual(@as(u32, 1), s.st.heal_commits);
     }
     const p = try s.finish(deadline);
     if (prebuild) try testing.expectEqual(@as(i64, 0), s.st.build_ms);
