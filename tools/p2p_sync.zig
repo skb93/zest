@@ -41,7 +41,9 @@
 const std = @import("std");
 const zest = @import("zest");
 const p2p = zest.p2p;
-const hoodi = p2p.hoodi;
+const chains = p2p.chains;
+/// The network (`--chain hoodi|mainnet`, default Hoodi); set once in `main` before any thread starts.
+var chain: *const chains.Chain = &chains.hoodi_chain;
 const forkid = p2p.forkid;
 const disc = p2p.disc;
 const eth = p2p.eth;
@@ -55,6 +57,10 @@ const Io = std.Io;
 const client_id = "zest/v0.0.1-sync";
 
 const Opts = struct {
+    fn attempts(o: *const Opts) u32 {
+        return @max(o.max_attempts, o.max_dials);
+    }
+
     out: ?[]const u8 = null,
     /// `enr:` records, one per line (e.g. `tools/enrtree-fetch.py` output): extra candidates.
     enrs: ?[]const u8 = null,
@@ -82,11 +88,33 @@ const Opts = struct {
     lag_csv: ?[]const u8 = null,
     /// Dial budget of the hand-off's own peer manager (taken from --max-dials).
     handoff_dials: u32 = 60,
+    /// Pipelined mode: TCP connects incl. redials of nodes already tried (0 = --max-dials);
+    /// --max-dials is then the budget of distinct nodes. Redial backoff after too_many_peers.
+    max_attempts: u32 = 0,
+    redial_ms: i64 = 120_000,
+    max_backoff_ms: i64 = 32 * 60_000,
 };
 
 fn usage() noreturn {
     std.debug.print("usage: zest-p2p-sync --out DIR [--last N] [--max-secs S] [--max-dials N] [--max-peers N] [--max-dialing N] [--max-nodes N] [--confirm 0|1] [--verbose 0|1]\n       zest-p2p-sync --verify DIR [--last N]\n", .{});
     std.process.exit(2);
+}
+
+/// SIGINT / SIGTERM: the pipelined run leaves its loop at the next turn (download stops,
+/// the queue drains, the summary is printed); a second signal exits at once.
+var stop_signal: std.atomic.Value(u32) = .init(0);
+
+fn onSignal(sig: std.posix.SIG) callconv(.c) void {
+    _ = sig;
+    if (stop_signal.fetchAdd(1, .acq_rel) >= 1) std.os.linux.exit_group(130);
+}
+
+fn installSignals() void {
+    const act: std.posix.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.INT, &act, null);
+    std.posix.sigaction(.TERM, &act, null);
+    const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.PIPE, &ign, null);
 }
 
 fn nowMs(io: Io) i64 {
@@ -137,7 +165,7 @@ const Discovery = struct {
         const p = svc.peers.getPtr(id) orelse return false;
         const r = p.enr orelse return false;
         const e = r.eth orelse return false;
-        if (!forkid.isChainHash(&hoodi.schedule, e.hash)) return false;
+        if (!chain.matches(e.hash)) return false;
         var n = p.node;
         if (r.ip4) |ip| n.ip = .v4(ip);
         if (r.tcp) |t| n.tcp = t;
@@ -152,7 +180,7 @@ const Discovery = struct {
         defer svc.deinit();
         var boot_ids: std.ArrayList([32]u8) = .empty;
         defer boot_ids.deinit(gpa);
-        for (hoodi.bootnodes) |b| {
+        for (chain.bootnodes) |b| {
             const pk = try p2p.hex.parseFixed(64, b.pubkey);
             try boot_ids.append(gpa, (try svc.addNode(.{ .ip = .v4(b.ip), .udp = b.udp, .tcp = b.tcp, .id = pk }, true)).?);
         }
@@ -209,7 +237,7 @@ const Discovery = struct {
                 if (p.bonded()) st.bonded += 1;
                 const r = p.enr orelse continue;
                 st.enrs += 1;
-                if (r.eth) |e| if (forkid.isChainHash(&hoodi.schedule, e.hash)) {
+                if (r.eth) |e| if (chain.matches(e.hash)) {
                     st.hoodi += 1;
                 };
             }
@@ -244,7 +272,7 @@ fn progress(out: *Io.Writer, t0: i64, io: Io, m: *peers.Manager, dl: *const sync
     const ds = d.stats();
     const secs = @as(f64, @floatFromInt(nowMs(io) - t0)) / 1000.0;
     const got = dl.committed - start_block;
-    try out.print("[{d:>6.1}s] peers {d} dialing {d} dials {d}/{d} cands {d} (fresh {d}, waiting {d}, banned {d}) | headers {d} confirmed {d} blocks {d} ({d:.1}/s) | disc nodes {d} enr {d} hoodi {d} fed {d}\n", .{
+    try out.print("[{d:>6.1}s] peers {d} dialing {d} dials {d}/{d} cands {d} (fresh {d}, waiting {d}, banned {d}) | headers {d} confirmed {d} blocks {d} ({d:.1}/s) | disc nodes {d} enr {d} chain {d} fed {d}\n", .{
         secs, c.established, c.dialing, m.stats.attempts, m.cfg.max_dial_attempts, c.candidates, c.fresh, c.waiting, c.banned, dl.linkedEnd(), dl.confirmed_end, dl.committed, @as(f64, @floatFromInt(got)) / @max(secs, 0.001), ds.nodes, ds.enrs, ds.hoodi, ds.fed,
     });
     for (0..m.slots.len) |i| {
@@ -280,7 +308,7 @@ fn verifyStore(gpa: std.mem.Allocator, io: Io, dir: []const u8, last: ?u64, out:
         const h = try eth.parseHeader((try it.next()).?);
         if (h.number != i) return error.WrongNumber;
         if (i == 0) {
-            if (!std.mem.eql(u8, &h.hash, &hoodi.genesis_hash)) return error.WrongGenesis;
+            if (!std.mem.eql(u8, &h.hash, &chain.genesis_hash)) return error.WrongGenesis;
         } else if (!std.mem.eql(u8, &h.parent_hash, &parent)) return error.BrokenChain;
         // The rest of the block is the body's fields: rebuild `[txs, ommers, withdrawals]`.
         const rest = b[@intFromPtr(h.raw.ptr) - @intFromPtr(b.ptr) + h.raw.len ..];
@@ -293,7 +321,7 @@ fn verifyStore(gpa: std.mem.Allocator, io: Io, dir: []const u8, last: ?u64, out:
         ws += info.withdrawals;
         parent = h.hash;
     }
-    try out.print("verify    {s}: blocks 0..{d} OK — genesis 0x{x}, every parent link, every tx/ommers/withdrawals root; {d} txs, {d} withdrawals, {d} bytes; tip 0x{x}\n", .{ dir, n, &hoodi.genesis_hash, txs, ws, bytes, &parent });
+    try out.print("verify    {s}: blocks 0..{d} OK — genesis 0x{x}, every parent link, every tx/ommers/withdrawals root; {d} txs, {d} withdrawals, {d} bytes; tip 0x{x}\n", .{ dir, n, &chain.genesis_hash, txs, ws, bytes, &parent });
 }
 
 // --- offline execution -------------------------------------------------------------------
@@ -334,7 +362,7 @@ fn executeStore(io: Io, arena: std.mem.Allocator, dir: []const u8, genesis_path:
     const h0 = try sync.store.blockHash(b0);
     try out.print("execute   genesis.json: chain id {d}, {d} accounts, state root 0x{x}, hash 0x{x} — {s} block 0 of the p2p store\n", .{ spec.chain_id, g.alloc.count(), &root, &genesis.hash, if (std.mem.eql(u8, &h0, &genesis.hash)) "equals" else "DIFFERS FROM" });
     try out.flush();
-    if (!std.mem.eql(u8, &h0, &genesis.hash) or !std.mem.eql(u8, &genesis.hash, &hoodi.genesis_hash)) return error.GenesisMismatch;
+    if (!std.mem.eql(u8, &h0, &genesis.hash) or !std.mem.eql(u8, &genesis.hash, &chain.genesis_hash)) return error.GenesisMismatch;
 
     var hashes: std.ArrayList([32]u8) = .empty;
     defer hashes.deinit(gpa);
@@ -399,7 +427,9 @@ pub fn main(init: std.process.Init) !void {
         if (i + 1 >= args.len) usage();
         i += 1;
         const v = args[i];
-        if (std.mem.eql(u8, a, "--source")) o.source = v else if (std.mem.eql(u8, a, "--export")) o.export_dir = v else if (std.mem.eql(u8, a, "--serve")) {
+        if (std.mem.eql(u8, a, "--chain")) {
+            chain = chains.byName(v) orelse usage();
+        } else if (std.mem.eql(u8, a, "--source")) o.source = v else if (std.mem.eql(u8, a, "--export")) o.export_dir = v else if (std.mem.eql(u8, a, "--serve")) {
             o.serve = !std.mem.eql(u8, v, "0");
         } else if (std.mem.eql(u8, a, "--check-root")) {
             o.check_root = std.mem.eql(u8, v, "1");
@@ -411,15 +441,23 @@ pub fn main(init: std.process.Init) !void {
             o.last = try std.fmt.parseInt(u64, v, 10);
             last_set = true;
         } else if (std.mem.eql(u8, a, "--max-secs")) {
-            o.max_secs = @min(try std.fmt.parseInt(i64, v, 10), 5400);
+            o.max_secs = @min(try std.fmt.parseInt(i64, v, 10), 36000);
         } else if (std.mem.eql(u8, a, "--max-dials")) {
-            o.max_dials = @min(try std.fmt.parseInt(u32, v, 10), 600);
+            o.max_dials = @min(try std.fmt.parseInt(u32, v, 10), 1500);
         } else if (std.mem.eql(u8, a, "--max-peers")) {
             o.max_peers = @max(1, @min(try std.fmt.parseInt(u32, v, 10), 10));
         } else if (std.mem.eql(u8, a, "--max-dialing")) {
             o.max_dialing = @max(1, @min(try std.fmt.parseInt(u32, v, 10), 8));
         } else if (std.mem.eql(u8, a, "--max-nodes")) {
             o.max_nodes = @min(try std.fmt.parseInt(usize, v, 10), 5000);
+        } else if (std.mem.eql(u8, a, "--max-attempts")) {
+            o.max_attempts = @min(try std.fmt.parseInt(u32, v, 10), 20_000);
+        } else if (std.mem.eql(u8, a, "--handoff-dials")) {
+            o.handoff_dials = @min(try std.fmt.parseInt(u32, v, 10), 1500);
+        } else if (std.mem.eql(u8, a, "--redial-ms")) {
+            o.redial_ms = @max(30_000, try std.fmt.parseInt(i64, v, 10));
+        } else if (std.mem.eql(u8, a, "--max-backoff-ms")) {
+            o.max_backoff_ms = try std.fmt.parseInt(i64, v, 10);
         } else if (std.mem.eql(u8, a, "--follow")) {
             o.follow = std.mem.eql(u8, v, "1");
         } else if (std.mem.eql(u8, a, "--lag-csv")) {
@@ -455,8 +493,8 @@ pub fn main(init: std.process.Init) !void {
     const dir = o.out orelse usage();
 
     const now_s: u64 = @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
-    const fid = forkid.forkId(&hoodi.schedule, std.math.maxInt(u64), now_s);
-    try out.print("hoodi     network {d}, genesis 0x{x}, fork id now 0x{x}/{d}\n", .{ hoodi.network_id, &hoodi.genesis_hash, &fid.hash, fid.next });
+    const fid = forkid.forkId(chain.schedule, std.math.maxInt(u64), now_s);
+    try out.print("{s: <9} network {d}, genesis 0x{x}, fork id now 0x{x}/{d}\n", .{ chain.name, chain.network_id, &chain.genesis_hash, &fid.hash, fid.next });
     try out.print("limits    {d} s, {d} dials, {d} sessions, {d} concurrent dials, {d} discovery nodes; outbound only; target blocks 0..{d}\n", .{ o.max_secs, o.max_dials, o.max_peers, o.max_dialing, o.max_nodes, o.last });
 
     var fs = try sync.store.FileStore.open(gpa, io, dir);
@@ -470,7 +508,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const sk = try p2p.secp.generateSecretKey(io);
-    const net: p2p.session.Network = .{ .network_id = hoodi.network_id, .schedule = &hoodi.schedule, .genesis_td = hoodi.genesis_td };
+    const net = chain.net();
     const m = try peers.Manager.init(gpa, io, .{
         .net = net,
         .sk = sk,
@@ -484,7 +522,7 @@ pub fn main(init: std.process.Init) !void {
         .verbose = o.verbose,
     });
     defer m.deinit();
-    var dl = sync.download.Downloader.init(gpa, io, m, fs.store(), .{ .genesis_hash = hoodi.genesis_hash, .last = o.last, .confirm = o.confirm, .lookahead = 32768 });
+    var dl = sync.download.Downloader.init(gpa, io, m, fs.store(), .{ .genesis_hash = chain.genesis_hash, .last = o.last, .confirm = o.confirm, .lookahead = 32768 });
     defer dl.deinit();
 
     if (o.enrs) |path| {
@@ -506,13 +544,13 @@ pub fn main(init: std.process.Init) !void {
                 n_other += 1;
                 continue;
             };
-            if (!forkid.isChainHash(&hoodi.schedule, e.hash) or r.ip4 == null or r.tcp == null) {
+            if (!chain.matches(e.hash) or r.ip4 == null or r.tcp == null) {
                 n_other += 1;
                 continue;
             }
             if (m.addCandidate(.{ .ip = .v4(r.ip4.?), .udp = r.udp orelse 0, .tcp = r.tcp.?, .id = r.pubkey }, r.seq)) n_ok += 1;
         }
-        try out.print("enrs      {s}: {d} Hoodi candidates added, {d} not Hoodi / no tcp, {d} bad records\n", .{ path, n_ok, n_other, n_bad });
+        try out.print("enrs      {s}: {d} candidates of this chain added, {d} other chains / no tcp, {d} bad records\n", .{ path, n_ok, n_other, n_bad });
         try out.flush();
     }
 
@@ -562,8 +600,8 @@ pub fn main(init: std.process.Init) !void {
         const span = @as(f64, @floatFromInt(t_end - fb)) / 1000.0;
         try out.print("          download rate after the first block: {d:.1} blocks/s ({d} blocks in {d:.1} s)\n", .{ @as(f64, @floatFromInt(dl.committed - first_block_at)) / @max(span, 0.001), dl.committed - first_block_at, span });
     }
-    try out.print("discovery bootnodes bonded {d}/{d}, nodes {d}, bonded {d}, ENRs {d}, Hoodi ENRs {d}, fed to manager {d}, lookups {d}, external ip {f}{s}{s}\n", .{
-        ds.boot_bonded, hoodi.bootnodes.len, ds.nodes, ds.bonded, ds.enrs, ds.hoodi, ds.fed, ds.lookups, ds.external orelse p2p.discv4.Ip{}, if (ds.err != null) ", error " else "", if (ds.err) |e| @errorName(e) else "",
+    try out.print("discovery bootnodes bonded {d}/{d}, nodes {d}, bonded {d}, ENRs {d}, chain ENRs {d}, fed to manager {d}, lookups {d}, external ip {f}{s}{s}\n", .{
+        ds.boot_bonded, chain.bootnodes.len, ds.nodes, ds.bonded, ds.enrs, ds.hoodi, ds.fed, ds.lookups, ds.external orelse p2p.discv4.Ip{}, if (ds.err != null) ", error " else "", if (ds.err) |e| @errorName(e) else "",
     });
     try out.print("dials     {d} attempts to {d} distinct nodes (candidates {d}, refused as non-public/self {d}); sessions established {d}\n", .{ st.attempts, st.distinct, st.candidates_added, st.candidates_rejected, st.established_total });
     try out.print("          outcomes:", .{});
@@ -606,8 +644,11 @@ const Node = struct {
 fn openNode(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, n: *Node, o: *const Opts, out: *Io.Writer) !void {
     const genesis_mod = zest.chain.genesis;
     const cwd = Io.Dir.cwd();
-    const g = try genesis_mod.parse(arena, try cwd.readFileAlloc(io, o.genesis, arena, .limited(256 << 20)));
-    n.spec = g.spec;
+    // Hoodi: genesis.json (block 0 can be built); mainnet: the built-in spec, and only a
+    // snap-synced store can be opened (zest does not execute pre-Shanghai blocks).
+    const g: ?genesis_mod.Genesis = if (chain.from_genesis) try genesis_mod.parse(arena, try cwd.readFileAlloc(io, o.genesis, arena, .limited(256 << 20))) else null;
+    n.spec = if (g) |x| x.spec else chain.spec.*;
+    if (!std.mem.eql(u8, &(n.spec.genesis_hash orelse chain.genesis_hash), &chain.genesis_hash)) return error.GenesisMismatch;
     const db_path = try std.fmt.allocPrintSentinel(arena, "{s}", .{o.db.?}, 0);
     try cwd.createDirPath(io, db_path);
     // The map never below the existing file (a snap-synced store is created with a 1 TiB
@@ -623,6 +664,10 @@ fn openNode(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, n: *Node, 
     n.st.attach(&n.db);
     try n.st.enableTracking();
     n.snapped = false;
+    sync.snap.bindChain(&n.db, chain.genesis_hash, chains.hoodi_chain.genesis_hash) catch |e| {
+        if (e == error.WrongChain) try out.print("db        {s}: belongs to another chain than {s}\n", .{ o.db.?, chain.name });
+        return e;
+    };
     if (try n.db.getHead()) |h| if (try sync.handoff.status(&n.db) == .snapped) {
         n.snapped = true;
         n.resumed = false;
@@ -636,14 +681,18 @@ fn openNode(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, n: *Node, 
         n.resumed = true;
         try out.print("db        {s}: resumed at block {d} (0x{x}), {d} blocks restored into the tree, repaired {}, {d} ms\n", .{ o.db.?, h.number, &h.hash, n.tree.restored, n.tree.repaired, nowMs(io) - t0 });
     } else {
-        try genesis_mod.loadAlloc(gpa, arena, &n.st, g.alloc);
+        const gg = g orelse {
+            try out.print("db        {s}: empty; {s} needs a snap-synced store (zest-snap-sync --chain {s})\n", .{ o.db.?, chain.name, chain.name });
+            return error.NeedsSnapSync;
+        };
+        try genesis_mod.loadAlloc(gpa, arena, &n.st, gg.alloc);
         const root = try n.st.commitRoot();
-        const genesis = try genesis_mod.header(arena, &g, root);
-        if (!std.mem.eql(u8, &genesis.hash, &hoodi.genesis_hash)) return error.GenesisMismatch;
+        const genesis = try genesis_mod.header(arena, &gg, root);
+        if (!std.mem.eql(u8, &genesis.hash, &chain.genesis_hash)) return error.GenesisMismatch;
         try Tree.commitBase(&n.st, &genesis);
         n.tree = try Tree.init(gpa, &n.spec, &n.st, genesis, 0);
         n.resumed = false;
-        try out.print("db        {s}: new, genesis {d} accounts, state root 0x{x}, hash 0x{x} (= Hoodi)\n", .{ o.db.?, g.alloc.count(), &root, &genesis.hash });
+        try out.print("db        {s}: new, genesis {d} accounts, state root 0x{x}, hash 0x{x} (= {s})\n", .{ o.db.?, gg.alloc.count(), &root, &genesis.hash, chain.name });
     }
     try out.flush();
 }
@@ -793,19 +842,23 @@ fn bestAnnounced(m: *peers.Manager) u64 {
 
 /// Hand-off on a snap-synced store: its own peer manager + discovery (eth only), then
 /// `sync.handoff.run`. Returns the dials it used.
-fn runHandoff(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, n: *Node, o: *const Opts, out: *Io.Writer) !u32 {
+fn runHandoff(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, n: *Node, o: *const Opts, out: *Io.Writer) ![2]u32 {
     const h = (try n.db.getHead()).?;
     try out.print("handoff   pivot {d} 0x{x}: fetching its header + 256 ancestors (reverse from the hash), body, receipts; ≤ {d} dials\n", .{ h.number, &h.hash, o.handoff_dials });
     try out.flush();
     const sk = try p2p.secp.generateSecretKey(io);
-    const net: p2p.session.Network = .{ .network_id = hoodi.network_id, .schedule = &hoodi.schedule, .genesis_td = hoodi.genesis_td };
+    const net = chain.net();
     const m = try peers.Manager.init(gpa, io, .{
         .net = net,
         .sk = sk,
         .client_id = client_id,
         .max_dialing = o.max_dialing,
         .max_peers = o.max_peers,
-        .max_dial_attempts = @min(o.handoff_dials, o.max_dials),
+        .max_distinct_dials = @min(o.handoff_dials, o.max_dials),
+        .max_dial_attempts = @max(@min(o.handoff_dials, o.max_dials), o.attempts() / 4),
+        .too_many_backoff_ms = o.redial_ms,
+        .redial_min_ms = @min(o.redial_ms, 120_000),
+        .max_backoff_ms = o.max_backoff_ms,
         .need_from = h.number -| 256,
         .need_to = h.number,
         .verbose = o.verbose,
@@ -825,7 +878,7 @@ fn runHandoff(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, n: *Node
     });
     try out.flush();
     try r;
-    return m.stats.attempts;
+    return .{ m.stats.distinct, m.stats.attempts };
 }
 
 fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *const Opts, out: *Io.Writer) !void {
@@ -833,9 +886,12 @@ fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *co
     try openNode(gpa, io, arena, &n, o, out);
     defer closeNode(&n);
     var dials_used: u32 = 0;
+    var attempts_used: u32 = 0;
     if (n.snapped) {
         if (o.source != null) return error.SnappedStoreNeedsTheNetwork;
-        dials_used = try runHandoff(gpa, io, arena, &n, o, out);
+        const used = try runHandoff(gpa, io, arena, &n, o, out);
+        dials_used = used[0];
+        attempts_used = used[1];
         n.tree = try Tree.open(gpa, &n.spec, &n.st, .{});
         n.snapped = false;
         const r = try chaindb.Reader.begin(&n.db);
@@ -895,29 +951,33 @@ fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *co
     }
 
     const now_s: u64 = @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
-    const fid = forkid.forkId(&hoodi.schedule, std.math.maxInt(u64), now_s);
-    try out.print("hoodi     network {d}, genesis 0x{x}, fork id now 0x{x}/{d}; serving {s}\n", .{ hoodi.network_id, &hoodi.genesis_hash, &fid.hash, fid.next, if (o.serve) "on (Status = our head, headers/bodies/receipts from the chain DB, BlockRangeUpdate)" else "OFF (genesis-only Status, empty answers)" });
+    const fid = forkid.forkId(chain.schedule, std.math.maxInt(u64), now_s);
+    try out.print("{s: <9} network {d}, genesis 0x{x}, fork id now 0x{x}/{d}; serving {s}\n", .{ chain.name, chain.network_id, &chain.genesis_hash, &fid.hash, fid.next, if (o.serve) "on (Status = our head, headers/bodies/receipts from the chain DB, BlockRangeUpdate)" else "OFF (genesis-only Status, empty answers)" });
     if (o.follow) {
-        try out.print("limits    {d} s, {d} dials ({d} used by the hand-off), {d} sessions, {d} concurrent dials, {d} discovery nodes; outbound only; FOLLOW the head from {d} (polled every 1 s + announced heads)\n", .{ o.max_secs, o.max_dials, dials_used, o.max_peers, o.max_dialing, o.max_nodes, start });
+        try out.print("limits    {d} s, {d} distinct dials ({d} used by the hand-off), {d} connects, {d} sessions, {d} concurrent dials, {d} discovery nodes; outbound only; FOLLOW the head from {d} (polled every 1 s + announced heads)\n", .{ o.max_secs, o.max_dials, dials_used, o.attempts(), o.max_peers, o.max_dialing, o.max_nodes, start });
     } else try out.print("limits    {d} s, {d} dials, {d} sessions, {d} concurrent dials, {d} discovery nodes; outbound only; target {d}\n", .{ o.max_secs, o.max_dials, o.max_peers, o.max_dialing, o.max_nodes, o.last });
     try out.flush();
     const t0_real = realMs(io);
     const sk = try p2p.secp.generateSecretKey(io);
-    const net: p2p.session.Network = .{ .network_id = hoodi.network_id, .schedule = &hoodi.schedule, .genesis_td = hoodi.genesis_td };
+    const net = chain.net();
     const m = try peers.Manager.init(gpa, io, .{
         .net = net,
         .sk = sk,
         .client_id = client_id,
         .max_dialing = o.max_dialing,
         .max_peers = o.max_peers,
-        .max_dial_attempts = o.max_dials -| dials_used,
+        .max_distinct_dials = o.max_dials -| dials_used,
+        .max_dial_attempts = o.attempts() -| attempts_used,
+        .too_many_backoff_ms = o.redial_ms,
+        .redial_min_ms = @min(o.redial_ms, 120_000),
+        .max_backoff_ms = o.max_backoff_ms,
         .need_from = @max(start + 1, 1),
         .need_to = if (o.follow) start + 1 else o.last,
         .verbose = o.verbose,
         .provider = if (o.serve) pl.provider() else null,
     });
     defer m.deinit();
-    var dl = sync.download.Downloader.init(gpa, io, m, pl.store(), .{ .genesis_hash = hoodi.genesis_hash, .last = if (o.follow) start else o.last, .confirm = o.confirm, .lookahead = 4096, .follow = o.follow });
+    var dl = sync.download.Downloader.init(gpa, io, m, pl.store(), .{ .genesis_hash = chain.genesis_hash, .last = if (o.follow) start else o.last, .confirm = o.confirm, .lookahead = 4096, .follow = o.follow });
     defer dl.deinit();
     if (o.enrs) |path| try addEnrs(io, arena, m, path, out);
     var d: Discovery = .{ .gpa = gpa, .io = io, .sk = sk, .mgr = m, .max_nodes = o.max_nodes };
@@ -925,7 +985,8 @@ fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *co
     var dl_err: ?anyerror = null;
     var progress_head: u64 = start;
     var progress_ms = nowMs(io);
-    while ((o.follow or !dl.done()) and nowMs(io) < deadline) {
+    installSignals();
+    while ((o.follow or !dl.done()) and nowMs(io) < deadline and stop_signal.load(.acquire) == 0) {
         if (pl.failure() != null) break;
         if (o.follow) {
             const b = bestAnnounced(m);
@@ -965,7 +1026,7 @@ fn runPipelined(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, o: *co
             break;
         }
         const c = m.counts();
-        if (c.established == 0 and c.dialing == 0 and m.stats.attempts >= o.max_dials -| dials_used) {
+        if (c.established == 0 and c.dialing == 0 and m.stats.attempts >= o.attempts() -| attempts_used) {
             try out.print("          dial budget spent and no sessions left: stopping\n", .{});
             break;
         }
@@ -1059,21 +1120,21 @@ fn addEnrs(io: Io, arena: std.mem.Allocator, m: *peers.Manager, path: []const u8
             n_other += 1;
             continue;
         };
-        if (!forkid.isChainHash(&hoodi.schedule, e.hash) or r.ip4 == null or r.tcp == null) {
+        if (!chain.matches(e.hash) or r.ip4 == null or r.tcp == null) {
             n_other += 1;
             continue;
         }
         if (m.addCandidate(.{ .ip = .v4(r.ip4.?), .udp = r.udp orelse 0, .tcp = r.tcp.?, .id = r.pubkey }, r.seq)) n_ok += 1;
     }
-    try out.print("enrs      {s}: {d} Hoodi candidates added, {d} not Hoodi / no tcp, {d} bad records\n", .{ path, n_ok, n_other, n_bad });
+    try out.print("enrs      {s}: {d} candidates of this chain added, {d} other chains / no tcp, {d} bad records\n", .{ path, n_ok, n_other, n_bad });
     try out.flush();
 }
 
 fn netSummary(out: *Io.Writer, m: *peers.Manager, dl: *const sync.download.Downloader, d: *Discovery) !void {
     const ds = d.stats();
     const st = m.stats;
-    try out.print("discovery bootnodes bonded {d}/{d}, nodes {d}, bonded {d}, ENRs {d}, Hoodi ENRs {d}, fed to manager {d}, lookups {d}{s}{s}\n", .{
-        ds.boot_bonded, hoodi.bootnodes.len, ds.nodes, ds.bonded, ds.enrs, ds.hoodi, ds.fed, ds.lookups, if (ds.err != null) ", error " else "", if (ds.err) |e| @errorName(e) else "",
+    try out.print("discovery bootnodes bonded {d}/{d}, nodes {d}, bonded {d}, ENRs {d}, chain ENRs {d}, fed to manager {d}, lookups {d}{s}{s}\n", .{
+        ds.boot_bonded, chain.bootnodes.len, ds.nodes, ds.bonded, ds.enrs, ds.hoodi, ds.fed, ds.lookups, if (ds.err != null) ", error " else "", if (ds.err) |e| @errorName(e) else "",
     });
     try out.print("dials     {d} attempts to {d} distinct nodes (candidates {d}, refused as non-public/self {d}); sessions established {d}\n", .{ st.attempts, st.distinct, st.candidates_added, st.candidates_rejected, st.established_total });
     try out.print("          outcomes:", .{});

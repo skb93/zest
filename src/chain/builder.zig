@@ -1,5 +1,6 @@
-//! Block building (payload production) for `engine_forkchoiceUpdatedV3` with
-//! payloadAttributes (Prague / Osaka, incl. BPO forks).
+//! Block building (payload production) for `engine_forkchoiceUpdatedV2` / `V3` with
+//! payloadAttributes (Shanghai, Cancun, Prague, Osaka, incl. BPO forks: the header layout,
+//! the EIP-4788 / EIP-2935 calls and the EIP-7685 requests follow the fork at `timestamp`).
 //!
 //! `build` assembles a block on top of `parent`, whose post-state `st` holds
 //! (tracking enabled), from the attributes the consensus layer sends and a tx
@@ -511,6 +512,52 @@ test "builder: block is valid under blk.execute, skips bad txs, returns the stat
     try testing.expectError(error.InvalidStateRoot, blk.execute(gpa, ar, &c.cfg, &c.st, &bad, &.{c.genesis.hash}, 0, built.rlp_len));
     try c.st.rollbackBlock();
     try testing.expectEqualSlices(u8, &pre_root, &(try c.st.commitRoot()));
+}
+
+test "builder: Shanghai and Cancun blocks (older header layouts, no 2935 call / requests) pass blk.execute" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const sk_a: [32]u8 = @splat(0x11);
+    const a = try pool_mod.testAddress(&sk_a);
+    for ([_]interp.Fork{ .shanghai, .cancun }) |fork| {
+        var c: Chain = undefined;
+        try testChain(&c, ar, &.{a});
+        defer c.st.deinit();
+        c.cfg.fork = fork;
+        c.cfg.blobs = if (fork == .cancun) .{ .target = 3, .max = 6, .update_fraction = 3_338_477 } else .{ .target = 0, .max = 0, .update_fraction = 0 };
+        var pool = pool_mod.Pool.init(gpa, .{});
+        defer pool.deinit();
+        const gwei: u256 = 1_000_000_000;
+        _ = try pool.add(&c.st, &c.cfg, &c.genesis, try pool_mod.signDynamicFee(ar, &sk_a, 1, 0, 2 * gwei, 10 * gwei, 21000, @splat(0x77), 5, ""));
+        const pre_root = try c.st.commitRoot();
+        const attrs: Attributes = .{ .timestamp = 1012, .prev_randao = @splat(0xaa), .fee_recipient = @splat(0xfe), .withdrawals = &.{.{ .index = 0, .validator_index = 1, .address = @splat(0x55), .amount_gwei = 32 }}, .parent_beacon_block_root = @splat(0xbb) };
+        var it = try pool.iterator(ar, &c.st, blk.baseFee(&c.genesis));
+        const built = try build(gpa, ar, &c.cfg, &c.st, &c.genesis, &attrs, .{}, &.{c.genesis.hash}, 0, &it);
+        try testing.expectEqualSlices(u8, &pre_root, &(try c.st.commitRoot()));
+        const h = &built.block.header;
+        try testing.expectEqual(@as(usize, 1), built.block.txs.len);
+        try testing.expectEqual(@as(usize, 0), built.requests.len);
+        try testing.expect(h.no_requests_hash);
+        try testing.expectEqual(fork == .shanghai, h.no_blob_fields);
+        // 17 (Shanghai) / 20 (Cancun) header fields; the hash is over that encoding.
+        const enc = try blk.encodeHeader(ar, h);
+        try testing.expectEqual(@as(usize, if (fork == .shanghai) 17 else 20), try (try (try rlp.decode(enc)).list()).count());
+        try testing.expectEqualSlices(u8, &P.keccak(enc), &h.hash);
+        try blk.validateHeader(&c.cfg, h, &c.genesis);
+        try blk.execute(gpa, ar, &c.cfg, &c.st, &built.block, &.{c.genesis.hash}, 0, built.rlp_len);
+        // No EIP-2935 write before Prague (the parent hash slot stays empty).
+        try testing.expect(!c.st.hasStorage(blk.history_storage_address));
+        try c.st.rollbackBlock();
+        if (fork == .cancun) {
+            // Cancun ran the 4788 call: another beacon root gives another state root.
+            var bad = built.block;
+            bad.header.parent_beacon_block_root[0] ^= 1;
+            try testing.expectError(error.InvalidStateRoot, blk.execute(gpa, ar, &c.cfg, &c.st, &bad, &.{c.genesis.hash}, 0, built.rlp_len));
+            try c.st.rollbackBlock();
+        }
+    }
 }
 
 test "builder: gas limit and empty source" {

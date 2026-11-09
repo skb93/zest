@@ -17,7 +17,8 @@
 //!    SYNCING (nothing is fetched or kept); an already imported block → VALID.
 //!    A payload extending any known block (side chain) is fully validated, so
 //!    ACCEPTED is never returned. Does not move the head.
-//!  * `engine_forkchoiceUpdatedV3`: forkchoiceState malformed → -32602;
+//!  * `engine_forkchoiceUpdatedV2` (Shanghai attributes) / `V3` (Cancun and later; the
+//!    other version's attribute structure → -38003): forkchoiceState malformed → -32602;
 //!    payloadAttributes malformed → -38003, its timestamp not in an implemented
 //!    fork → -38005 (both before anything changes). Unknown head → SYNCING
 //!    (or INVALID if it is a known-invalid payload); known head → safe and
@@ -36,15 +37,15 @@
 //!    same id (and reuse the job). A block that cannot be built (e.g. a system
 //!    contract without code) → -32000 with `data.err` = the reason. The last
 //!    `max_payloads` jobs are kept.
-//!  * `engine_getPayloadV4` (Prague) / `V5` (Osaka and BPO forks): unknown id
+//!  * `engine_getPayloadV2` (Shanghai) / `V3` (Cancun) / `V4` (Prague) / `V5` (Osaka and BPO forks): unknown id
 //!    → -38001; the job's fork does not match the version → -38005. If the
 //!    pool changed since the job was built, the block is rebuilt on the same
 //!    parent and replaces the old one when its value is not lower. Answer:
-//!    `executionPayload` (V3 shape), `blockValue` (Σ priority fees, wei),
-//!    `blobsBundle` (the block's blob txs' sidecars in block order: V1 = one
-//!    blob proof per blob for V4, V2 = 128 cell proofs per blob for V5;
+//!    `executionPayload` (V2 shape for V2, else V3), `blockValue` (Σ priority fees, wei);
+//!    from V3: `blobsBundle` (the block's blob txs' sidecars in block order: V1 = one
+//!    blob proof per blob for V3 / V4, V2 = 128 cell proofs per blob for V5;
 //!    0x-hex `commitments` / `proofs` / `blobs`), `shouldOverrideBuilder:
-//!    false`, `executionRequests`.
+//!    false`; from V4: `executionRequests`.
 //!    Nothing is imported: the CL sends the payload back via newPayload.
 //!  * `eth_sendRawTransaction`: decode, recover the sender and check it against
 //!    the head state (`chain.pool`: chain id, nonce, intrinsic gas, fee cap vs
@@ -137,7 +138,10 @@ pub const capabilities = [_][]const u8{
     "engine_newPayloadV2",
     "engine_newPayloadV3",
     "engine_newPayloadV4",
+    "engine_forkchoiceUpdatedV2",
     "engine_forkchoiceUpdatedV3",
+    "engine_getPayloadV2",
+    "engine_getPayloadV3",
     "engine_getPayloadV4",
     "engine_getPayloadV5",
     "engine_getBlobsV1",
@@ -407,7 +411,10 @@ pub const Node = struct {
         engine_newPayloadV2,
         engine_newPayloadV3,
         engine_newPayloadV4,
+        engine_forkchoiceUpdatedV2,
         engine_forkchoiceUpdatedV3,
+        engine_getPayloadV2,
+        engine_getPayloadV3,
         engine_getPayloadV4,
         engine_getPayloadV5,
         engine_getBlobsV1,
@@ -424,7 +431,10 @@ pub const Node = struct {
             .engine_newPayloadV2 => n.newPayload(ar, params, 2),
             .engine_newPayloadV3 => n.newPayload(ar, params, 3),
             .engine_newPayloadV4 => n.newPayload(ar, params, 4),
-            .engine_forkchoiceUpdatedV3 => n.forkchoiceUpdatedV3(ar, params),
+            .engine_forkchoiceUpdatedV2 => n.forkchoiceUpdated(ar, params, 2),
+            .engine_forkchoiceUpdatedV3 => n.forkchoiceUpdated(ar, params, 3),
+            .engine_getPayloadV2 => n.getPayload(ar, params, 2),
+            .engine_getPayloadV3 => n.getPayload(ar, params, 3),
             .engine_getPayloadV4 => n.getPayload(ar, params, 4),
             .engine_getPayloadV5 => n.getPayload(ar, params, 5),
             .engine_getBlobsV1 => n.getBlobs(ar, params, 1),
@@ -461,7 +471,9 @@ pub const Node = struct {
 
         const hash = np.payload.block_hash;
         const parent_hash = np.payload.parent_hash;
-        const known = n.tree.get(hash) != null;
+        // Known: in the tree, or (disk mode) a block of the chain DB below the tree's root — an
+        // already imported, finalized payload sent again (hive "Re-Execute Payload") is VALID.
+        const known = n.tree.get(hash) != null or (n.disk and n.headerOf(hash) != null);
         if (known or n.invalid.contains(hash) or n.tree.get(parent_hash) == null) {
             // Not executed here: still verify blockHash / transactions / blob hashes (even while syncing).
             _ = pl.toBlock(ar, &np, cfg.chain_id) catch |e| switch (e) {
@@ -554,6 +566,66 @@ pub const Node = struct {
             .invalid_params => return .fail(rpc.invalid_params),
             .unsupported_fork => return .fail(rpc.unsupported_fork),
         }
+    }
+
+    pub const ImportResult = union(enum) {
+        /// Executed and committed; the new head.
+        imported: u64,
+        /// Already in the tree (nothing done).
+        known,
+        /// Rejected (decode, unknown parent, no implemented fork, header or execution).
+        rejected: anyerror,
+    };
+
+    /// `zest import`: one RLP-encoded block (consensus form, as in `chain.rlp`)
+    /// decoded, validated against its parent, executed and committed as the
+    /// new head (canonical index + fork-choice head in the same transaction) —
+    /// the `zest-blocktest --db` path. Lock held; the caller `leave`s after.
+    pub fn importBlockRlp(n: *Node, raw: []const u8) !ImportResult {
+        const bar = try n.gpa.create(std.heap.ArenaAllocator);
+        bar.* = .init(n.gpa);
+        var keep = false;
+        defer if (!keep) {
+            bar.deinit();
+            n.gpa.destroy(bar);
+        };
+        const ba = bar.allocator();
+        var scratch = std.heap.ArenaAllocator.init(n.gpa);
+        defer scratch.deinit();
+        const ar = scratch.allocator();
+        const block = try ba.create(blk.Block);
+        block.* = blk.decodeBlock(ba, try ba.dupe(u8, raw), n.spec.chain_id) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .rejected = e },
+        };
+        if (n.tree.get(block.header.hash) != null) return .known;
+        const parent = (n.tree.header(block.header.parent_hash) orelse return .{ .rejected = error.UnknownParent }).*;
+        const cfg = n.spec.configAt(block.header.timestamp) orelse return .{ .rejected = error.UnsupportedFork };
+        blk.validateHeader(&cfg, &block.header, &parent) catch |e| return .{ .rejected = e };
+        try n.tree.checkout(parent.hash);
+        const anc = try n.tree.ancestry(ar, parent.hash);
+        blk.execute(n.gpa, ar, &cfg, n.st, block, anc.hashes, anc.base, raw.len) catch |e| {
+            if (e == error.StateStore or e == error.OutOfMemory) return e;
+            try n.st.rollbackBlock();
+            try n.invalid.put(n.gpa, block.header.hash, parent.hash);
+            return .{ .rejected = e };
+        };
+        if (n.disk) {
+            try n.disk_arenas.ensureUnusedCapacity(n.gpa, 1);
+            try n.tree.commitBlock(block, raw.len, n.st.last_receipts, .{ .make_head = true });
+            n.disk_arenas.appendAssumeCapacity(.{ .arena = bar, .hash = block.header.hash });
+        } else {
+            const rs = try ba.alloc([]const u8, n.st.last_receipts.len);
+            for (rs, n.st.last_receipts) |*d, s| d.* = try ba.dupe(u8, s);
+            try n.st.finalizeBlock();
+            try n.block_arenas.append(n.gpa, bar);
+            try n.tree.add(block, raw.len);
+            try n.chain.putBlock(block, rs);
+            keep = true;
+            try n.tree.setHead(block.header.hash);
+        }
+        keep = true;
+        return .{ .imported = block.header.number };
     }
 
     fn pendingIndex(n: *const Node, hash: Hash) ?usize {
@@ -742,7 +814,8 @@ pub const Node = struct {
         return r.canonicalHash(number) catch null;
     }
 
-    fn forkchoiceUpdatedV3(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
+    /// V2: Shanghai attributes (no `parentBeaconBlockRoot`); V3: Cancun and later.
+    fn forkchoiceUpdated(n: *Node, ar: Allocator, params: []const json.Value, version: u8) !Outcome {
         n.stats.fcu += 1;
         if (params.len < 1 or params.len > 2) return .fail(rpc.invalid_params);
         const fcs = switch (params[0]) {
@@ -761,12 +834,19 @@ pub const Node = struct {
         // payloadAttributes: structure (-38003) and fork (-38005) before anything changes.
         var attrs: ?builder.Attributes = null;
         if (params.len == 2 and params[1] != .null) {
-            const a = parseAttributesV3(ar, params[1]) catch |e| switch (e) {
+            // The attributes structure of the other version (V3 without parentBeaconBlockRoot,
+            // V2 with one) is invalid payload attributes, -38003, before the fork check (what
+            // hive's engine-cancun suite expects, like geth).
+            // (`"parentBeaconBlockRoot": null` counts as absent: hive's CL mocker sends V2 that way.)
+            if (version < 3 and params[1] == .object) if (params[1].object.get("parentBeaconBlockRoot")) |br| if (br != .null)
+                return .fail(rpc.invalid_payload_attributes);
+            const a = parseAttributes(ar, params[1], version >= 3) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .fail(rpc.invalid_payload_attributes),
             };
             const cfg = n.spec.configAt(a.timestamp) orelse return .fail(rpc.unsupported_fork);
-            if (!cfg.fork.atLeast(.prague)) return .fail(rpc.unsupported_fork);
+            // V2 ⇔ Shanghai, V3 ⇔ Cancun and later.
+            if (cfg.fork.atLeast(.cancun) != (version >= 3)) return .fail(rpc.unsupported_fork);
             attrs = a;
         }
 
@@ -855,9 +935,9 @@ pub const Node = struct {
         }
     }
 
-    /// PayloadAttributesV3: timestamp, prevRandao, suggestedFeeRecipient,
-    /// withdrawals, parentBeaconBlockRoot (withdrawals in `ar`).
-    fn parseAttributesV3(ar: Allocator, v: json.Value) (pl.ParamsError || Allocator.Error)!builder.Attributes {
+    /// PayloadAttributesV2 / V3: timestamp, prevRandao, suggestedFeeRecipient,
+    /// withdrawals (+ parentBeaconBlockRoot for V3; zero for V2). Withdrawals in `ar`.
+    fn parseAttributes(ar: Allocator, v: json.Value, v3: bool) (pl.ParamsError || Allocator.Error)!builder.Attributes {
         const o = switch (v) {
             .object => |o| o,
             else => return error.InvalidData,
@@ -866,7 +946,7 @@ pub const Node = struct {
             .timestamp = try pl.quantity(u64, o.get("timestamp") orelse return error.MissingField),
             .prev_randao = try pl.fixedData(32, o.get("prevRandao") orelse return error.MissingField),
             .fee_recipient = try pl.fixedData(20, o.get("suggestedFeeRecipient") orelse return error.MissingField),
-            .parent_beacon_block_root = try pl.fixedData(32, o.get("parentBeaconBlockRoot") orelse return error.MissingField),
+            .parent_beacon_block_root = if (v3) try pl.fixedData(32, o.get("parentBeaconBlockRoot") orelse return error.MissingField) else @splat(0),
             .withdrawals = &.{},
         };
         const ws = o.get("withdrawals") orelse return error.MissingField;
@@ -927,8 +1007,9 @@ pub const Node = struct {
         if (params.len != 1) return .fail(rpc.invalid_params);
         const id = pl.fixedData(8, params[0]) catch return .fail(rpc.invalid_params);
         const j = n.findJob(id) orelse return .fail(rpc.unknown_payload);
-        // V4 = Prague, V5 = Osaka (and the BPO forks, which run Osaka rules).
-        if ((version == 5) != j.fork.atLeast(.osaka)) return .fail(rpc.unsupported_fork);
+        // V2 = Shanghai, V3 = Cancun, V4 = Prague, V5 = Osaka (and the BPO forks, which run Osaka rules).
+        const want: u8 = if (j.fork.atLeast(.osaka)) 5 else if (j.fork.atLeast(.prague)) 4 else if (j.fork.atLeast(.cancun)) 3 else 2;
+        if (version != want) return .fail(rpc.unsupported_fork);
         if (j.pool_version != n.pool.version and n.tree.get(j.parent) != null) {
             // Txs arrived (or left) since the build: rebuild, keep the better block.
             var fresh = std.heap.ArenaAllocator.init(n.gpa);
@@ -953,7 +1034,7 @@ pub const Node = struct {
             j.pool_version = n.pool.version;
         }
         var out: std.Io.Writer.Allocating = .init(ar);
-        writePayload(&out.writer, &j.built) catch return error.OutOfMemory;
+        writePayloadV(&out.writer, &j.built, version) catch return error.OutOfMemory;
         return .{ .result = out.written() };
     }
 
@@ -961,6 +1042,12 @@ pub const Node = struct {
     /// sidecars in block order (`Built.blobs`): V1 (V4, one blob proof per blob)
     /// and V2 (V5, 128 cell proofs per blob, blob-major) have the same three fields.
     pub fn writePayload(w: *std.Io.Writer, b: *const builder.Built) std.Io.Writer.Error!void {
+        return writePayloadV(w, b, 4);
+    }
+
+    /// GetPayloadV2 (Shanghai: ExecutionPayloadV2 + blockValue), V3 (Cancun: V3 payload +
+    /// blobsBundle + shouldOverrideBuilder), V4 / V5 (+ executionRequests).
+    pub fn writePayloadV(w: *std.Io.Writer, b: *const builder.Built, version: u8) std.Io.Writer.Error!void {
         const h = &b.block.header;
         try w.print("{{\"executionPayload\":{{\"parentHash\":\"0x{x}\",\"feeRecipient\":\"0x{x}\",\"stateRoot\":\"0x{x}\",\"receiptsRoot\":\"0x{x}\",", .{ &h.parent_hash, &h.coinbase, &h.state_root, &h.receipts_root });
         try w.print("\"logsBloom\":\"0x{x}\",\"prevRandao\":\"0x{x}\",\"blockNumber\":\"0x{x}\",\"gasLimit\":\"0x{x}\",\"gasUsed\":\"0x{x}\",", .{ &h.logs_bloom, &h.prev_randao, h.number, h.gas_limit, h.gas_used });
@@ -970,14 +1057,20 @@ pub const Node = struct {
         for (b.block.withdrawals, 0..) |wd, i| {
             try w.print("{s}{{\"index\":\"0x{x}\",\"validatorIndex\":\"0x{x}\",\"address\":\"0x{x}\",\"amount\":\"0x{x}\"}}", .{ if (i == 0) "" else ",", wd.index, wd.validator_index, &wd.address, wd.amount_gwei });
         }
+        if (version == 2) return w.print("]}},\"blockValue\":\"0x{x}\"}}", .{b.block_value});
         try w.print("],\"blobGasUsed\":\"0x{x}\",\"excessBlobGas\":\"0x{x}\"}},\"blockValue\":\"0x{x}\",", .{ h.blob_gas_used, h.excess_blob_gas, b.block_value });
+        // The blobs of the included blob txs, in block order (V1: one proof per blob; V2 from
+        // getPayloadV5: 128 cell proofs per blob, blob-major — `builder.BlobsBundle`).
+        const bb = &b.blobs;
         try w.writeAll("\"blobsBundle\":{\"commitments\":[");
-        for (b.blobs.commitments, 0..) |*c, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", c });
+        for (bb.commitments, 0..) |*c, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", c });
         try w.writeAll("],\"proofs\":[");
-        for (b.blobs.proofs, 0..) |*p, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", p });
+        for (bb.proofs, 0..) |*p, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", p });
         try w.writeAll("],\"blobs\":[");
-        for (b.blobs.blobs, 0..) |*x, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", x });
-        try w.writeAll("]},\"shouldOverrideBuilder\":false,\"executionRequests\":[");
+        for (bb.blobs, 0..) |*x, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", x });
+        try w.writeAll("]},\"shouldOverrideBuilder\":false");
+        if (version == 3) return w.writeAll("}");
+        try w.writeAll(",\"executionRequests\":[");
         for (b.requests, 0..) |r, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", r });
         try w.writeAll("]}");
     }
@@ -1258,6 +1351,197 @@ test "engine: sendRawTransaction → forkchoiceUpdated(attributes) → getPayloa
     try testing.expectEqual(@as(i64, -32000), try S.code(ar, h, "eth_sendRawTransaction", try std.fmt.allocPrint(ar, "[\"0x{x}\"]", .{try pool_mod.signDynamicFee(ar, &sk, 1, 0, 3 * gwei, 10 * gwei, 21000, to, 5, "")})));
 }
 
+test "engine: Shanghai (fcU V2 → getPayloadV2 → newPayloadV2) and Cancun (V3) building, version checks" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const S = struct {
+        fn raw(a: Allocator, hd: rpc.Handler, method: []const u8, params: []const u8) !json.ObjectMap {
+            const body = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{s}}}", .{ method, params });
+            return (try json.parseFromSliceLeaky(json.Value, a, (try rpc.handle(a, body, hd)).?, .{})).object;
+        }
+        fn call(a: Allocator, hd: rpc.Handler, method: []const u8, params: []const u8) !json.Value {
+            const o = try raw(a, hd, method, params);
+            return o.get("result") orelse {
+                std.debug.print("{s} → {f}\n", .{ method, std.json.fmt(o.get("error").?, .{}) });
+                return error.RpcError;
+            };
+        }
+        fn code(a: Allocator, hd: rpc.Handler, method: []const u8, params: []const u8) !i64 {
+            const e = (try raw(a, hd, method, params)).get("error") orelse return 0;
+            return e.object.get("code").?.integer;
+        }
+    };
+    const z = "0x0000000000000000000000000000000000000000000000000000000000000000";
+    for ([_]Fork{ .shanghai, .cancun }) |fork| {
+        var c: builder.Chain = undefined;
+        try builder.testChain(&c, ar, &.{});
+        defer c.st.deinit();
+        const acts = [_]spec_mod.Activation{if (fork == .shanghai)
+            .{ .name = "Shanghai", .time = 0, .rules = .shanghai, .blobs = .{ .target = 0, .max = 0, .update_fraction = 0 } }
+        else
+            .{ .name = "Cancun", .time = 0, .rules = .cancun, .blobs = .{ .target = 3, .max = 6, .update_fraction = 3_338_477 } }};
+        const n = try Node.create(gpa, testing.io, .{ .chain_id = 1, .forks = &acts }, &c.st, c.genesis);
+        defer n.destroy();
+        const h = n.handler();
+        const gh = try std.fmt.allocPrint(ar, "0x{x}", .{&c.genesis.hash});
+        const fcs = try std.fmt.allocPrint(ar, "{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"{s}\",\"finalizedBlockHash\":\"{s}\"}}", .{ gh, z, z });
+        const a2 = "{\"timestamp\":\"0x3f4\",\"prevRandao\":\"" ++ z ++ "\",\"suggestedFeeRecipient\":\"0x00000000000000000000000000000000000000fe\",\"withdrawals\":[]}";
+        const a3 = "{\"timestamp\":\"0x3f4\",\"prevRandao\":\"" ++ z ++ "\",\"suggestedFeeRecipient\":\"0x00000000000000000000000000000000000000fe\",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"" ++ z ++ "\"}";
+        const good_v: []const u8 = if (fork == .shanghai) "engine_forkchoiceUpdatedV2" else "engine_forkchoiceUpdatedV3";
+        const bad_v: []const u8 = if (fork == .shanghai) "engine_forkchoiceUpdatedV3" else "engine_forkchoiceUpdatedV2";
+        const good_a: []const u8 = if (fork == .shanghai) a2 else a3;
+        // The other version with its own structure: wrong fork; with the other structure: -38003.
+        try testing.expectEqual(@as(i64, -38005), try S.code(ar, h, bad_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, if (fork == .shanghai) a3 else a2 })));
+        try testing.expectEqual(@as(i64, -38003), try S.code(ar, h, good_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, if (fork == .shanghai) a3 else a2 })));
+        if (fork == .shanghai) {
+            // V2 with `"parentBeaconBlockRoot": null` (hive's CL mocker) is the V2 structure.
+            const a2null = "{\"timestamp\":\"0x3f5\",\"prevRandao\":\"" ++ z ++ "\",\"suggestedFeeRecipient\":\"0x00000000000000000000000000000000000000fe\",\"withdrawals\":[],\"parentBeaconBlockRoot\":null}";
+            const rn = try S.call(ar, h, good_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, a2null }));
+            try testing.expect(rn.object.get("payloadId").? == .string);
+        }
+        const r = try S.call(ar, h, good_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, good_a }));
+        const idp = try std.fmt.allocPrint(ar, "[\"{s}\"]", .{r.object.get("payloadId").?.string});
+        const gp_v: []const u8 = if (fork == .shanghai) "engine_getPayloadV2" else "engine_getPayloadV3";
+        try testing.expectEqual(@as(i64, -38005), try S.code(ar, h, "engine_getPayloadV4", idp));
+        try testing.expectEqual(@as(i64, -38005), try S.code(ar, h, if (fork == .shanghai) "engine_getPayloadV3" else "engine_getPayloadV2", idp));
+        const gp = try S.call(ar, h, gp_v, idp);
+        const ep = gp.object.get("executionPayload").?;
+        try testing.expectEqual(fork == .cancun, ep.object.get("blobGasUsed") != null);
+        try testing.expectEqual(fork == .cancun, gp.object.get("blobsBundle") != null);
+        try testing.expect(gp.object.get("executionRequests") == null);
+        // Sent back through the fork's newPayload version: VALID, then the head.
+        const np = if (fork == .shanghai)
+            try std.fmt.allocPrint(ar, "[{f}]", .{std.json.fmt(ep, .{})})
+        else
+            try std.fmt.allocPrint(ar, "[{f},[],\"{s}\"]", .{ std.json.fmt(ep, .{}), z });
+        const st = try S.call(ar, h, if (fork == .shanghai) "engine_newPayloadV2" else "engine_newPayloadV3", np);
+        try testing.expectEqualStrings("VALID", st.object.get("status").?.string);
+        const bh = ep.object.get("blockHash").?.string;
+        _ = try S.call(ar, h, good_v, try std.fmt.allocPrint(ar, "[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"{s}\",\"finalizedBlockHash\":\"{s}\"}},null]", .{ bh, z, z }));
+        try testing.expectEqualStrings("0x1", (try S.call(ar, h, "eth_blockNumber", "[]")).string);
+    }
+}
+
+test "engine: getPayload JSON carries the built blobsBundle (V3 / V4 / V5), none in V2" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const kzg = @import("../crypto/kzg.zig");
+    var hdr = std.mem.zeroes(blk.Header);
+    hdr.extra_data = "";
+    const blob = try ar.create(kzg.Blob);
+    blob.* = @splat(0xe3);
+    const built: builder.Built = .{
+        .block = .{ .header = hdr, .txs = &.{}, .withdrawals = &.{}, .withdrawals_raw = &.{} },
+        .rlp_len = 0,
+        .requests = &.{},
+        .block_value = 0,
+        .skipped = 0,
+        .blobs = .{ .version = 1, .commitments = &.{@as(kzg.Bytes48, @splat(0xc1))}, .proofs = &.{@as(kzg.Bytes48, @splat(0xd2))}, .blobs = @as(*const [1]kzg.Blob, @ptrCast(blob)) },
+    };
+    for ([_]u8{ 2, 3, 4, 5 }) |v| {
+        var out: std.Io.Writer.Allocating = .init(ar);
+        try Node.writePayloadV(&out.writer, &built, v);
+        const o = (try json.parseFromSliceLeaky(json.Value, ar, out.written(), .{})).object;
+        try testing.expectEqual(v >= 4, o.get("executionRequests") != null);
+        const bb = o.get("blobsBundle") orelse {
+            try testing.expectEqual(@as(u8, 2), v);
+            continue;
+        };
+        try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "0x{x}", .{&@as(kzg.Bytes48, @splat(0xc1))}), bb.object.get("commitments").?.array.items[0].string);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "0x{x}", .{&@as(kzg.Bytes48, @splat(0xd2))}), bb.object.get("proofs").?.array.items[0].string);
+        const b0 = bb.object.get("blobs").?.array.items[0].string;
+        try testing.expectEqual(@as(usize, 2 + 2 * kzg.bytes_per_blob), b0.len);
+        try testing.expectEqualStrings("0xe3e3", b0[0..6]);
+    }
+}
+
+test "engine: importBlockRlp (zest import) — a built block imported as the head, known, rejected" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const rlp = @import("../rlp.zig");
+    const sk: [32]u8 = @splat(0x11);
+    const sender = try pool_mod.testAddress(&sk);
+    const osaka_only = [_]spec_mod.Activation{.{ .name = "Osaka", .time = 0, .rules = .osaka, .blobs = .{ .target = 6, .max = 9, .update_fraction = 5_007_716 } }};
+    const spec: spec_mod.ChainSpec = .{ .chain_id = 1, .forks = &osaka_only };
+    // Node A builds block 1 (one transfer, one withdrawal).
+    var ca: builder.Chain = undefined;
+    try builder.testChain(&ca, ar, &.{sender});
+    defer ca.st.deinit();
+    const a = try Node.create(gpa, testing.io, spec, &ca.st, ca.genesis);
+    defer a.destroy();
+    const gwei: u256 = 1_000_000_000;
+    const raw_tx = try pool_mod.signDynamicFee(ar, &sk, 1, 0, 2 * gwei, 10 * gwei, 21000, @splat(0x77), 5, "");
+    _ = try a.sendRawTransaction(ar, &.{.{ .string = try std.fmt.allocPrint(ar, "0x{x}", .{raw_tx}) }});
+    const attrs: builder.Attributes = .{ .timestamp = ca.genesis.timestamp + 12, .prev_randao = @splat(0xaa), .fee_recipient = @splat(0xfe), .parent_beacon_block_root = @splat(0xbb), .withdrawals = &.{.{ .index = 0, .validator_index = 1, .address = @splat(0x55), .amount_gwei = 32 }} };
+    try a.startJob(payloadId(ca.genesis.hash, &attrs), ca.genesis.hash, &attrs);
+    const built = &a.jobs.items[0].built.block;
+    try testing.expectEqual(@as(usize, 1), built.txs.len);
+
+    // Its consensus RLP: [header, [txs], [], [withdrawals]] (`hdr` swaps the header).
+    const enc = struct {
+        fn f(al: Allocator, bl: *const blk.Block, hdr: *const blk.Header) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            const top = try rlp.beginList(&out, al);
+            try out.appendSlice(al, try blk.encodeHeader(al, hdr));
+            const tl = try rlp.beginList(&out, al);
+            for (bl.txs) |t| try rlp.appendBytes(&out, al, t.encoding);
+            rlp.endList(&out, tl);
+            rlp.endList(&out, try rlp.beginList(&out, al));
+            const wl = try rlp.beginList(&out, al);
+            for (bl.withdrawals_raw) |w| try out.appendSlice(al, w);
+            rlp.endList(&out, wl);
+            rlp.endList(&out, top);
+            return out.items;
+        }
+    }.f;
+    const raw = try enc(ar, built, &built.header);
+    // Gas used off by one: the header no longer matches the execution.
+    var bad_hdr = built.header;
+    bad_hdr.gas_used += 1;
+    const bad = try enc(ar, built, &bad_hdr);
+
+    // Node B (same genesis) imports it.
+    var cb: builder.Chain = undefined;
+    try builder.testChain(&cb, ar, &.{sender});
+    defer cb.st.deinit();
+    const b = try Node.create(gpa, testing.io, spec, &cb.st, cb.genesis);
+    defer b.destroy();
+    try testing.expect((try b.importBlockRlp("\xc0")) == .rejected);
+    try testing.expect((try b.importBlockRlp(bad)) == .rejected);
+    try testing.expectEqualSlices(u8, &cb.genesis.hash, &b.tree.head);
+    try testing.expectEqualSlices(u8, &cb.genesis.state_root, &(try cb.st.stateRoot(gpa)));
+
+    const r = try b.importBlockRlp(raw);
+    try testing.expectEqual(@as(u64, 1), r.imported);
+    try testing.expectEqualSlices(u8, &built.header.hash, &b.tree.head);
+    try testing.expectEqualSlices(u8, &built.header.state_root, &(try cb.st.stateRoot(gpa)));
+    try testing.expect((try b.importBlockRlp(raw)) == .known);
+    // Receipts are served like after a newPayload import.
+    try testing.expectEqual(@as(usize, 1), (try b.chain.receipts(ar, built.header.hash)).?.len);
+    try testing.expectEqual(@as(usize, 1), (try b.chain.txLocations(ar, P.keccak(raw_tx))).len);
+
+    // The same payload on a chain with another chain id: its hash is right, its tx does not
+    // recover (WrongChainId) → INVALID with latestValidHash = the parent (it is known), not null.
+    var cc: builder.Chain = undefined;
+    try builder.testChain(&cc, ar, &.{sender});
+    defer cc.st.deinit();
+    const nc = try Node.create(gpa, testing.io, .{ .chain_id = 2, .forks = &osaka_only }, &cc.st, cc.genesis);
+    defer nc.destroy();
+    var pj: std.Io.Writer.Allocating = .init(ar);
+    try Node.writePayloadV(&pj.writer, &a.jobs.items[0].built, 4);
+    const ep = (try json.parseFromSliceLeaky(json.Value, ar, pj.written(), .{})).object.get("executionPayload").?;
+    const body = try std.fmt.allocPrint(ar, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV4\",\"params\":[{f},[],\"0x{x}\",[]]}}", .{ std.json.fmt(ep, .{}), &attrs.parent_beacon_block_root });
+    const resp = (try json.parseFromSliceLeaky(json.Value, ar, (try rpc.handle(ar, body, nc.handler())).?, .{})).object.get("result").?.object;
+    try testing.expectEqualStrings("INVALID", resp.get("status").?.string);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "0x{x}", .{&cc.genesis.hash}), resp.get("latestValidHash").?.string);
+    try testing.expectEqualStrings("WrongChainId", resp.get("validationError").?.string);
+}
 /// Test helper: JSON-RPC over a real HTTP connection (optional JWT).
 const HttpRpc = struct {
     cl: *server.Client,

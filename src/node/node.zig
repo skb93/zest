@@ -81,10 +81,14 @@ pub const Config = struct {
     metrics: ?Io.net.IpAddress = null,
     allow_non_loopback: bool = false,
     p2p: bool = true,
-    /// devp2p TCP listener + discv4 UDP on the same port (`--p2p.listen`); null = outbound only.
-    p2p_listen: ?Io.net.IpAddress = null,
     /// eth/68 tx gossip into / out of the node's pool (`--txgossip`).
     tx_gossip: bool = true,
+    /// Inbound devp2p from private / loopback sources (`--p2p.allow-private-inbound`; Hive).
+    p2p_allow_private_inbound: bool = false,
+    /// Inbound connections per source IP (`--p2p.max-per-ip`).
+    p2p_max_per_ip: u32 = 2,
+    /// Pooled txs per sender (`--txpool.accountslots`; `chain/pool.zig` `max_per_sender`).
+    txpool_per_sender: usize = 64,
     max_peers: u32 = 10,
     max_dialing: u32 = 8,
     max_dials: u32 = 600,
@@ -104,6 +108,16 @@ pub const Config = struct {
     status_secs: u64 = 30,
     /// Testing: exit after this many seconds as if SIGTERM arrived.
     exit_after_s: ?u64 = null,
+    /// Inbound devp2p TCP listener (`--p2p.listen`; off by default). Loopback unless
+    /// `allow_non_loopback`.
+    p2p_listen: ?Io.net.IpAddress = null,
+    /// devp2p network id for a chain without a built-in network (`--networkid`; a
+    /// genesis-file chain then gets a network: fork id from its spec + genesis hash).
+    network_id: ?u64 = null,
+    /// Discovery (discv4) on/off (`--discovery`).
+    discovery: bool = true,
+    /// Write `enode://…@ip:port` of the listener here (e.g. for hive's enode.sh).
+    enode_file: ?[]const u8 = null,
 };
 
 // --- signals -------------------------------------------------------------------------------
@@ -268,7 +282,7 @@ pub fn open(gpa: Allocator, io: Io, cfg: *const Config, o: *Opened) !void {
     o.fresh = (try o.db.getHead()) == null;
     if (o.fresh) {
         const base = cfg.chain.base orelse {
-            L.err("empty datadir and no way to create the chain base (snap sync is not implemented)", .{ .chain = cfg.chain.name });
+            L.err("empty datadir and no way to create the chain base (mainnet: snap-sync a store with zest-snap-sync --chain mainnet; the node does not run snap itself yet)", .{ .chain = cfg.chain.name });
             return error.NoBaseState;
         };
         const h0 = try base.load(base.ctx, gpa, o.base_arena.allocator(), &o.st);
@@ -304,6 +318,83 @@ pub fn closeOpened(o: *Opened) void {
     o.st.deinit();
     o.db.close();
     o.base_arena.deinit();
+}
+
+/// `enode://<pubkey hex>@<listen ip>:<port>` + newline into `path` (hive's enode.sh reads it;
+/// a wildcard listen address is written as is — the reader substitutes its own IP).
+fn writeEnode(io: Io, path: []const u8, pk: *const p2p.secp.PublicKey, la: Io.net.IpAddress, port: u16) void {
+    var ip_buf: [64]u8 = undefined;
+    const full = std.fmt.bufPrint(&ip_buf, "{f}", .{la}) catch return;
+    const host = if (std.mem.lastIndexOfScalar(u8, full, ':')) |c| full[0..c] else full;
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "enode://{x}@{s}:{d}\n", .{ pk, host, port }) catch return;
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = line }) catch |e|
+        log.warn("cannot write --p2p.enode-file", .{ .path = path, .err = e });
+}
+
+/// What `importFiles` did.
+pub const ImportStats = struct { imported: u64 = 0, known: u64 = 0, rejected: u64 = 0, files_failed: u64 = 0 };
+
+/// `zest import`: open (or create) the datadir like `run`, then import the RLP blocks of
+/// every file in order (a file may hold several concatenated blocks, e.g. hive's `chain.rlp`;
+/// each imported block becomes the head). Like geth's `import`, the first block of a file
+/// that is rejected ends that file and the next file is tried (later blocks of a failed file
+/// would only have an unknown parent). The store is closed cleanly afterwards. Returns the
+/// stats; `error` only for store / IO failures.
+pub fn importFiles(gpa: Allocator, io: Io, cfg: *const Config, paths: []const []const u8) !ImportStats {
+    const L = logm.scoped("import");
+    var o: Opened = undefined;
+    try open(gpa, io, cfg, &o);
+    defer closeOpened(&o);
+    const node = o.node;
+    var stats: ImportStats = .{};
+    for (paths) |p| {
+        const data = Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(4 << 30)) catch |e| {
+            L.err("cannot read", .{ .path = p, .err = e });
+            stats.files_failed += 1;
+            continue;
+        };
+        defer gpa.free(data);
+        var off: usize = 0;
+        var n_in_file: u64 = 0;
+        while (off < data.len) {
+            const pre = zest.rlp.decodePrefix(data[off..]) catch {
+                L.err("bad RLP item", .{ .path = p, .offset = off });
+                stats.files_failed += 1;
+                break;
+            };
+            if (pre.item.kind != .list) {
+                L.err("bad RLP block", .{ .path = p, .offset = off });
+                stats.files_failed += 1;
+                break;
+            }
+            const raw = pre.item.raw;
+            off += raw.len;
+            node.enter();
+            const r = node.importBlockRlp(raw);
+            node.freePrunedArenas();
+            node.leave();
+            switch (try r) {
+                .imported => |num| {
+                    stats.imported += 1;
+                    n_in_file += 1;
+                    L.debug("imported", .{ .number = num });
+                },
+                .known => stats.known += 1,
+                .rejected => |e| {
+                    stats.rejected += 1;
+                    L.warn("block rejected", .{ .path = p, .index = n_in_file, .err = e });
+                    stats.files_failed += 1;
+                    break;
+                },
+            }
+        }
+    }
+    node.enter();
+    const h = node.tree.header(node.tree.head).?;
+    L.info("import done", .{ .imported = stats.imported, .known = stats.known, .rejected = stats.rejected, .head = h.number, .hash = h.hash, .state_root = h.state_root });
+    node.leave();
+    return stats;
 }
 
 fn readOrCreateJwt(gpa: Allocator, io: Io, cfg: *const Config) !zest.rpc.jwt.Secret {
@@ -466,6 +557,7 @@ pub const NodeTxPool = struct {
         const cfg = n.spec.configAt(head.timestamp) orelse return .{ .result = .rejected, .reason = "fork of the head not supported" };
         n.tree.checkout(n.tree.head) catch return .{ .result = .rejected, .reason = "state unavailable" };
         const r = p2p.txpool.outcome(n.pool.add(n.st, &cfg, &head, raw));
+        if (r.result == .rejected) logm.scoped("txpool").debug("gossiped tx rejected", .{ .reason = r.reason, .fault = r.fault, .breach = r.breach, .size = raw.len });
         if (r.result == .added) {
             n.stats.txs_added += 1;
             n.subs.pendingTx(r.hash);
@@ -515,6 +607,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
     node.user_opts.apis = cfg.http_api;
     node.client.commit = cfg.client_commit;
 
+    node.pool.opts.max_per_sender = cfg.txpool_per_sender;
     var publ: Published = .{ .io = io, .gpa = gpa, .db = &o.db };
     node.enter();
     node.on_leave = .{ .ctx = &publ, .f = Published.onLeave };
@@ -557,29 +650,48 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
         log.info("WebSocket RPC listening", .{ .addr = a, .port = ws_srv.?.port, .debug = cfg.ws_api.debug });
     }
 
-    // devp2p: dials out; listens only with --p2p.listen.
+    // devp2p: dials out; listens only with --p2p.listen (before discovery, so the ENR has the port).
     var mgr: ?*peers.Manager = null;
     var disc_state: ?discovery.Discovery = null;
     var ntp: NodeTxPool = .{ .node = node };
     var snap_srv: p2p.snapserve.DiskServer = .{ .db = &o.db };
-    const p2p_on = cfg.p2p and cfg.chain.net != null;
-    if (cfg.p2p and cfg.chain.net == null) log.warn("p2p off: no devp2p network known for this chain", .{ .chain = cfg.chain.name });
+    // A chain without a built-in network (genesis file) gets one from --networkid: fork id
+    // from its spec, genesis hash = the base block's.
+    var gen_sched: p2p.forkid.Schedule = undefined;
+    var gen_times: []u64 = &.{};
+    defer gpa.free(gen_times);
+    var chain_net: ?p2p.session.Network = cfg.chain.net;
+    if (chain_net == null) if (cfg.network_id) |nid| {
+        node.enter();
+        const base_hash = node.earliestHash();
+        const bh = node.headerOf(base_hash).?.*;
+        node.leave();
+        if (bh.number == 0) {
+            gen_times = try gpa.alloc(u64, node.spec.forks.len);
+            for (gen_times, node.spec.forks) |*t, f| t.* = f.time;
+            gen_sched = .{ .genesis = base_hash, .genesis_time = bh.timestamp, .blocks = node.spec.block_forks, .times = gen_times };
+            chain_net = .{ .network_id = nid, .schedule = &gen_sched, .genesis_td = bh.difficulty };
+        } else log.warn("--networkid: the store's base is not a genesis block (no fork id)", .{ .base = bh.number });
+    };
+    const p2p_on = cfg.p2p and chain_net != null;
+    if (cfg.p2p and chain_net == null) log.warn("p2p off: no devp2p network known for this chain (genesis file: pass --networkid)", .{ .chain = cfg.chain.name });
     if (p2p_on) {
         const sk = try p2p.secp.generateSecretKey(io);
         const head_n = (publ.get().head orelse unreachable).number;
         mgr = peers.Manager.init(gpa, io, .{
-            .net = cfg.chain.net.?,
+            .net = chain_net.?,
             .sk = sk,
             .client_id = "zest/v0.5.0",
             .max_dialing = cfg.max_dialing,
             .max_peers = cfg.max_peers,
             .max_dial_attempts = cfg.max_dials,
+            .allow_private_inbound = cfg.p2p_allow_private_inbound,
+            .max_per_ip = cfg.p2p_max_per_ip,
             .need_from = head_n + 1,
             .need_to = head_n + 1,
             .provider = if (cfg.serve) publ.provider() else null,
             .snap = cfg.serve,
             .snap_server = if (cfg.serve) snap_srv.server() else null,
-            .listen = cfg.p2p_listen,
             .txpool = if (cfg.tx_gossip) ntp.iface() else null,
         }) catch |e| {
             log.err("p2p start failed", .{ .listen = cfg.p2p_listen, .err = e });
@@ -599,26 +711,35 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
             };
             if (text) |t| {
                 defer gpa.free(t);
-                log.info("ENR list", .{ .path = path, .added = discovery.addEnrs(mgr.?, cfg.chain.net.?.schedule, t) });
+                log.info("ENR list", .{ .path = path, .added = discovery.addEnrs(mgr.?, chain_net.?.schedule, t) });
             }
         }
-        disc_state = .{ .gpa = gpa, .io = io, .sk = sk, .mgr = mgr.?, .schedule = cfg.chain.net.?.schedule, .bootnodes = cfg.chain.bootnodes };
         if (cfg.p2p_listen) |la| {
-            // discv4 on the same port (UDP), advertising it + the TCP port in the ENR.
-            var ua = la;
-            ua.setPort(mgr.?.listen_port);
-            disc_state.?.bind = ua;
-            disc_state.?.listen_tcp = mgr.?.listen_port;
-            const h = publ.get().head.?;
-            disc_state.?.enr_eth = p2p.forkid.forkId(cfg.chain.net.?.schedule, h.number, h.time);
+            const port = mgr.?.listen(la) catch |e| {
+                log.err("cannot listen (devp2p)", .{ .addr = la, .err = e });
+                return 1;
+            };
+            const pk = try p2p.secp.publicKey(&sk);
+            log.info("devp2p listening", .{ .addr = la, .port = port, .max_inbound = mgr.?.maxInbound(), .max_outbound = mgr.?.maxOutbound() });
+            if (cfg.enode_file) |ef| writeEnode(io, ef, &pk, la, port);
         }
-        try disc_state.?.start();
-        if (cfg.p2p_listen != null) {
-            log.info("p2p started", .{ .max_peers = cfg.max_peers, .max_inbound = mgr.?.maxInbound(), .max_dials = cfg.max_dials, .serve = cfg.serve, .tx_gossip = cfg.tx_gossip, .listen_port = mgr.?.listen_port });
-        } else log.info("p2p started", .{ .max_peers = cfg.max_peers, .max_dials = cfg.max_dials, .serve = cfg.serve, .tx_gossip = cfg.tx_gossip, .listen = "none (outbound only)" });
+        if (cfg.discovery) {
+            disc_state = .{ .gpa = gpa, .io = io, .sk = sk, .mgr = mgr.?, .schedule = chain_net.?.schedule, .bootnodes = cfg.chain.bootnodes };
+            if (cfg.p2p_listen) |la| {
+                // discv4 on the same port (UDP), advertising it + the TCP port in the ENR.
+                var ua = la;
+                ua.setPort(mgr.?.listen_port);
+                disc_state.?.bind = ua;
+                disc_state.?.listen_tcp = mgr.?.listen_port;
+                const h = publ.get().head.?;
+                disc_state.?.enr_eth = p2p.forkid.forkId(chain_net.?.schedule, h.number, h.time);
+            }
+            try disc_state.?.start();
+        }
+        log.info("p2p started", .{ .max_peers = cfg.max_peers, .max_dials = cfg.max_dials, .serve = cfg.serve, .tx_gossip = cfg.tx_gossip, .discovery = cfg.discovery, .listen_port = mgr.?.listen_port });
     } else {
         // The driver still needs a manager to wait on: one with no candidates never dials.
-        mgr = try peers.Manager.init(gpa, io, .{ .net = cfg.chain.net orelse .{ .network_id = 0, .schedule = &p2p.hoodi.schedule, .genesis_td = 0 }, .sk = @splat(1), .max_dial_attempts = 0 });
+        mgr = try peers.Manager.init(gpa, io, .{ .net = chain_net orelse .{ .network_id = 0, .schedule = &p2p.hoodi.schedule, .genesis_td = 0 }, .sk = @splat(1), .max_dial_attempts = 0 });
     }
     defer {
         mgr.?.stop();
@@ -756,14 +877,16 @@ pub fn hoodiChain() Chain {
 }
 
 /// Mainnet: the spec and devp2p network; no base state (zest cannot execute pre-Shanghai
-/// blocks, and snap sync is not implemented): only an existing datadir can be opened.
+/// blocks, and the node does not run snap sync itself: `zest-snap-sync --chain mainnet`): only an
+/// existing datadir can be opened.
 pub fn mainnetChain() Chain {
     return .{
         .name = "mainnet",
         .spec = spec_mod.mainnet,
         .genesis_hash = spec_mod.mainnet_genesis_hash,
         .base = null,
-        .net = .{ .network_id = p2p.forkid.mainnet_network_id, .schedule = &p2p.forkid.mainnet, .genesis_td = p2p.forkid.mainnet_genesis_td },
+        .net = p2p.chains.mainnet_chain.net(),
+        .bootnodes = &p2p.mainnet.bootnodes,
     };
 }
 

@@ -54,13 +54,17 @@ mainnet last, and mainnet only as a non-validating follower.
       p99 7.0 s) until a real 1-block Hoodi reorg orphaned our head; reorgs ≤ 64 deep are now followed (fork-point
       search + `Pipeline.rewind`; run 2 recovered from that very orphan in ~20 s).
       Open: fork choice from a consensus client (the follower's head = what two peers serve), reorgs > 64 blocks
+- [x] Chain as a parameter of the p2p/sync tools (Hoodi | mainnet: `p2p/chains.zig`, `--chain`), mainnet bootnodes + DNS
+      list from go-ethereum, store bound to its chain; pivot rules that survive a real network (robust head, header age
+      vs wall clock, stuck peers dismissed), pipelined snap requests, distinct-node dial budget (11-08, agent 37, HANDOFF 7f)
 - [~] Serving peers: ✅ GetBlockHeaders/Bodies/Receipts from the chain DB (eth/69 receipts, 1024 items / 2 MiB), Status = our head, eth/69 BlockRangeUpdate (agent 26, `p2p/serve.zig`);
       ✅ inbound listener (`--p2p.listen`, off by default: inbound ≤ ⌊2·max_peers/3⌋, per-IP / pending / throttle caps,
       handshake timeout, bans; discv4 answers + advertises tcp/udp in the ENR only when listening), ✅ eth/68 tx gossip
       (announce / fetch / broadcast to √n / serve, per-peer known sets, every tx through `Pool.add` before it is passed on,
       blob txs fetched in network form + KZG-verified, penalties), ✅ snap/1 serving from the disk store (head state only)
-      — 11-09, agent 41, HANDOFF 7f. Open: a real inbound port (Sam's approval: router dst-nat + UFW), snap serving of the
-      last ~128 states (changeset overlay), Hive devp2p eth/snap suites against this code
+      — 11-09, agent 41, HANDOFF 7g. Open: a real inbound port (Sam's approval: router dst-nat + UFW), snap serving of the
+      last ~128 states (changeset overlay). Hive devp2p (ethtest of geth aa1f2fcf): eth 18 / 19, snap 3 / 5 — the misses are
+      a v1 sidecar on a Prague chain and two older-root snap requests (HANDOFF 7g)
 
 ## P4 — Engine API
 - [x] HTTP + JWT, newPayloadV4, forkchoiceUpdatedV3, getBlobs (no pool), capabilities, client version
@@ -112,15 +116,26 @@ mainnet last, and mainnet only as a non-validating follower.
       size caps, proof key cap (user port, 11-08); open: peer limits audit, tx pool caps by price, per-IP rate limits
 
 ## P7 — Conformance + live trials (need Sam's OK: they run Docker / extra services on this host)
-- [ ] Hive simulators (engine, rpc-compat, devp2p, consensus) — Hive runs clients in Docker
+- [~] Hive simulators — 11-09 agent 39: client definition `hive/clients/zest/` + `zest import` + inbound devp2p
+      (`--p2p.listen`, `--networkid`) + fcU V2 / getPayload V2–V3; EEST v21.0.2 consume-engine 2,805 / 2,805 (sampled: all Osaka EIP tests,
+      Shanghai, Cancun/Prague EIP subsets, BPO1/2, transitions), consume-rlp 550 / 550, devp2p eth 13 / 13 block-serving
+      tests, engine-cancun 122 / 150 first run (+ fixes); 5 zest bugs fixed (blobsBundle, BlockRangeUpdate, re-sent
+      payload, invalid-tx latestValidHash, genesis extraData)
+      (HANDOFF "Hive (P7)"). Open: consume-enginex at scale, devp2p tx/blob gossip, snap/1 serving,
+      Engine API V1 (Paris), an EEST exception mapper for zest; rpc-compat needs pre-merge execution
 - [ ] zest + a Hoodi consensus client, following head for ≥ 7 days (no validator keys)
-- [ ] Mainnet non-validating follower (after snap sync), side by side with reth
+- [~] Mainnet non-validating follower (after snap sync), side by side with reth — stage 1 (11-08, agent 37, HANDOFF 7f):
+      snap-sync the mainnet state from mainnet peers, hand-off, follow the head without a CL. Reached in the 10 h budget: the
+      whole state downloaded (431 M accounts, 1.58 B slots, 2.88 M codes) + records built, healing resumable but not
+      converged (whole storage tries healed node by node) → root check, hand-off and following still open; DB
+      `/mnt/data6/zest-mainnet/db` (197 GB). Open: storage-range re-download during healing, then hand-off + follow,
+      pairing with a CL (no validator keys), the comparison with reth
 
 ## P8 — Hardening
 - [x] Fuzz every network-facing decoder (11-08: 12 `zest-fuzz` targets — Snappy, RLPx handshake + frames,
       discv4, ENR, p2p/eth messages, ForkID, JSON-RPC, JWT, HTTP, newPayload, block RLP; 2 pre-auth HTTP crashes,
       Snappy over-allocation, BlockBodies padding, ForkID rule 1a fixed; HANDOFF "Network-facing decoders")
-- [x] eth/68 tx gossip decoders + the gossip state machine + snap/1 requests fuzzed (11-09, agent 41: `zest-fuzz txgossip`; HANDOFF 7f)
+- [x] eth/68 tx gossip decoders + the gossip state machine + snap/1 requests fuzzed (11-09, agent 41: `zest-fuzz txgossip`; HANDOFF 7g)
 - [x] WebSocket frame decoder + handshake fuzzed (11-09, agent 40: `zest-fuzz ws`, 8.1 M inputs, 0 failures; HANDOFF 5h)
 - [ ] External-style security review of p2p/RPC/engine attack surface; JSON-RPC batch-size / nesting caps;
       re-fuzz decoders the peer manager / downloader / user RPC add (snap/1, receipts, tx gossip)

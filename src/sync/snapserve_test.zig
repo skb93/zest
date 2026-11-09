@@ -242,9 +242,26 @@ test "snap serving: GetTrieNodes from the disk store returns every node of the a
         defer gpa.free(a2.payload);
         try testing.expectEqual(@as(usize, 0), (try snapw.decodeBytesResponse(ar, a2.payload)).items.len);
         try testing.expectEqual(@as(u64, 1), ds.stats.unknown_root.load(.monotonic));
-        // Malformed: a storage path set whose account is not 32 bytes.
-        const bad_sets = [_][]const []const u8{&.{ "abc", root_path }};
-        const q3 = try snapw.encodeRequest(ar, 9, .{ .trie_nodes = .{ .root = head.state_root, .paths = &bad_sets, .bytes = 1 << 20 } });
-        try testing.expectError(error.BadRequest, ds.answer(gpa, snapw.Code.get_trie_nodes, q3));
+        // geth semantics (hive devp2p snap): one entry per path, empty where no node starts —
+        // a 56-byte path, an absent 64-nibble one — in request order; a storage set of an
+        // unknown (short, left-padded) account gives no entries; the big trie's root by path.
+        var long_path: [56]u8 = @splat(0x12);
+        long_path[0] = 0x00;
+        const absent = try snapw.compactPath(ar, &nib);
+        const big_path_set = [_][]const u8{ big, root_path };
+        const sets3 = [_][]const []const u8{ &.{&long_path}, &.{ "abc", root_path }, &.{absent}, &big_path_set, &.{root_path} };
+        const q3 = try snapw.encodeRequest(ar, 9, .{ .trie_nodes = .{ .root = head.state_root, .paths = &sets3, .bytes = 1 << 20 } });
+        const a3 = (try ds.answer(gpa, snapw.Code.get_trie_nodes, q3)).?;
+        defer gpa.free(a3.payload);
+        const d3 = try snapw.decodeBytesResponse(ar, a3.payload);
+        try testing.expectEqual(@as(usize, 4), d3.items.len);
+        try testing.expectEqual(@as(usize, 0), d3.items[0].len);
+        try testing.expectEqual(@as(usize, 0), d3.items[1].len);
+        try testing.expectEqual(sr, keccak(d3.items[2]));
+        try testing.expectEqual(head.state_root, keccak(d3.items[3]));
+        // Malformed: an empty path set.
+        const bad_sets = [_][]const []const u8{ &.{}, &.{root_path} };
+        const q4 = try snapw.encodeRequest(ar, 10, .{ .trie_nodes = .{ .root = head.state_root, .paths = &bad_sets, .bytes = 1 << 20 } });
+        try testing.expectError(error.BadRequest, ds.answer(gpa, snapw.Code.get_trie_nodes, q4));
     }
 }

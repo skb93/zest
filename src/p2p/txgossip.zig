@@ -236,6 +236,9 @@ pub const AddOutcome = struct {
     hash: Hash = @splat(0),
     /// Rejected for something that is the sender's fault (encoding, signature, sidecar).
     fault: bool = false,
+    /// A blob tx without its sidecar or with a sidecar that does not match / verify: the
+    /// deliverer is disconnected and the tx fetched from another announcer (geth).
+    breach: bool = false,
     reason: []const u8 = "",
 };
 
@@ -360,9 +363,19 @@ const Tracked = struct {
     size: u32,
     first_ms: i64,
     announcers: [max_announcers]PeerRef = undefined,
+    /// Each announcer's own claim (type, size): a delivery is checked against the claim of
+    /// the peer that delivers it (geth keeps announcement metadata per peer).
+    ann_ty: [max_announcers]u8 = undefined,
+    ann_size: [max_announcers]u32 = undefined,
     n_ann: u8 = 0,
     /// Peer asked for it (null: waiting).
     fetching: ?PeerRef = null,
+
+    /// The (type, size) `p` announced, if it is an announcer.
+    fn claimOf(t: *const Tracked, p: PeerRef) ?struct { ty: u8, size: u32 } {
+        for (t.announcers[0..t.n_ann], 0..) |a, i| if (a.slot == p.slot and a.gen == p.gen) return .{ .ty = t.ann_ty[i], .size = t.ann_size[i] };
+        return null;
+    }
 
     fn hasAnnouncer(t: *const Tracked, p: PeerRef) bool {
         for (t.announcers[0..t.n_ann]) |a| if (a.slot == p.slot and a.gen == p.gen) return true;
@@ -373,6 +386,8 @@ const Tracked = struct {
         while (i < t.n_ann) {
             if (t.announcers[i].slot == p.slot and t.announcers[i].gen == p.gen) {
                 t.announcers[i] = t.announcers[t.n_ann - 1];
+                t.ann_ty[i] = t.ann_ty[t.n_ann - 1];
+                t.ann_size[i] = t.ann_size[t.n_ann - 1];
                 t.n_ann -= 1;
             } else i += 1;
         }
@@ -562,8 +577,9 @@ pub const Gossip = struct {
             if (pooled or g.recent.contains(h)) continue;
             if (g.tracked.getPtr(h.*)) |t| {
                 if (!t.hasAnnouncer(me) and t.n_ann < max_announcers and ps.tracked < g.opts.max_peer_announces) {
-                    if (t.ty != ty or t.size != size) continue; // a different claim: ignore this announcer
                     t.announcers[t.n_ann] = me;
+                    t.ann_ty[t.n_ann] = ty;
+                    t.ann_size[t.n_ann] = size;
                     t.n_ann += 1;
                     ps.tracked += 1;
                 }
@@ -575,6 +591,8 @@ pub const Gossip = struct {
             }
             var t: Tracked = .{ .ty = ty, .size = size, .first_ms = now };
             t.announcers[0] = me;
+            t.ann_ty[0] = ty;
+            t.ann_size[0] = size;
             t.n_ann = 1;
             g.tracked.put(g.gpa, h.*, t) catch continue;
             ps.tracked += 1;
@@ -666,7 +684,7 @@ pub const Gossip = struct {
                     return .breach; // delivered twice
                 }
                 got[idx] = true;
-                if (g.tracked.getPtr(id.hash)) |t| if (t.ty != id.ty or t.size != raw.len) {
+                if (g.tracked.getPtr(id.hash)) |t| if (t.claimOf(me)) |c| if (c.ty != id.ty or c.size != raw.len) {
                     g.stats.mismatched += 1;
                     g.stats.breaches += 1;
                     return .breach;
@@ -678,11 +696,7 @@ pub const Gossip = struct {
             // Requested but not delivered: this peer no longer counts as having it.
             for (f.hashes, got) |*h, ok| {
                 const t = g.tracked.getPtr(h.*) orelse continue;
-                if (ok) {
-                    g.untrack(h);
-                    g.recent.add(h);
-                    continue;
-                }
+                if (ok) continue; // settled after the pool has seen it (below)
                 g.stats.not_delivered += 1;
                 t.fetching = null;
                 g.dropAnnouncer(t, me);
@@ -692,7 +706,20 @@ pub const Gossip = struct {
         var fault: Fault = .none;
         for (oks.items) |o| {
             const f = g.addAndPropagate(slot, gen, o.raw);
-            if (f != .none) fault = f;
+            if (f != .none and fault != .breach) fault = f;
+            g.lock();
+            defer g.unlock();
+            if (g.tracked.getPtr(o.hash)) |t| {
+                if (f == .breach) {
+                    // A bad sidecar: forget this announcer, ask the next one.
+                    t.fetching = null;
+                    g.dropAnnouncer(t, me);
+                    if (t.n_ann == 0) g.untrack(&o.hash);
+                } else {
+                    g.untrack(&o.hash);
+                    g.recent.add(&o.hash);
+                }
+            }
         }
         return fault;
     }
@@ -717,7 +744,7 @@ pub const Gossip = struct {
         const r = g.pool.add(raw);
         g.lock();
         defer g.unlock();
-        g.recent.add(&r.hash);
+        if (!r.breach) g.recent.add(&r.hash);
         switch (r.result) {
             .added => {
                 g.stats.added += 1;
@@ -733,6 +760,10 @@ pub const Gossip = struct {
         if (r.result == .added or (g.opts.unsafe_skip_validation and r.result == .rejected)) {
             const id = txIdent(raw) catch return .none;
             g.propagateLocked(.{ .hash = id.hash, .ty = id.ty, .size = @intCast(@min(raw.len, std.math.maxInt(u32))) }, .{ .slot = slot, .gen = gen });
+        }
+        if (r.result == .rejected and r.breach) {
+            g.stats.breaches += 1;
+            return .breach;
         }
         return if (r.result == .rejected and r.fault) .bad_tx else .none;
     }
@@ -915,11 +946,22 @@ pub const Gossip = struct {
             defer arena.deinit();
             var txs: std.ArrayList([]const u8) = .empty;
             var bytes: usize = 0;
+            var used: usize = 0;
             for (full_hashes.items) |*h| {
-                const raw = g.pool.get(arena.allocator(), h) orelse continue;
+                const raw = g.pool.get(arena.allocator(), h) orelse {
+                    used += 1;
+                    continue;
+                };
                 if (bytes + raw.len > max_tx_packet and txs.items.len > 0) break;
                 txs.append(arena.allocator(), raw) catch break;
                 bytes += raw.len;
+                used += 1;
+            }
+            if (used < full_hashes.items.len) {
+                // Over one packet: the rest goes out in the next round (front of the queue).
+                g.lock();
+                if (g.peerOf(me)) |ps| ps.q_full.insertSlice(g.gpa, 0, full_hashes.items[used..]) catch {};
+                g.unlock();
             }
             if (txs.items.len > 0) {
                 out.txs = encodeTxs(g.gpa, txs.items) catch null;
@@ -1046,6 +1088,55 @@ const YesPool = struct {
         return 0;
     }
 };
+
+/// Rejects the first delivery with a sidecar breach, accepts the next (blob tx refetch test).
+const SidecarPool = struct {
+    calls: u32 = 0,
+    fn iface(self: *SidecarPool) TxPool {
+        return .{ .ptr = self, .vt = &.{ .has = YesPool.has, .add = add, .get = YesPool.get, .pending = YesPool.pending } };
+    }
+    fn add(ptr: *anyopaque, raw: []const u8) AddOutcome {
+        const self: *SidecarPool = @ptrCast(@alignCast(ptr));
+        self.calls += 1;
+        const h = (txIdent(raw) catch return .{ .result = .rejected }).hash;
+        if (self.calls == 1) return .{ .result = .rejected, .hash = h, .fault = true, .breach = true, .reason = "BlobSidecarMissing" };
+        return .{ .result = .added, .hash = h };
+    }
+};
+
+test "txgossip: a blob tx delivered without a valid sidecar → breach, fetched again from another announcer" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    // The same tx (same hash) twice: canonical (no sidecar, as the bad peer announces and
+    // sends it) and in network form (the good peer's claim: another size).
+    const tx = [_]u8{ 0x03, 0xc3, 0x01, 0x02, 0x03 };
+    const net = [_]u8{ 0x03, 0xc7, 0xc3, 0x01, 0x02, 0x03, 0xc0, 0xc0, 0xc0 };
+    const h = (try txIdent(&tx)).hash;
+    try testing.expectEqual(h, (try txIdent(&net)).hash);
+    var sp: SidecarPool = .{};
+    const g = try Gossip.init(gpa, io, sp.iface(), 2, .{ .arrive_ms = 0, .sync_on_connect = false });
+    defer g.deinit();
+    try g.peerUp(0, 1, @splat(1));
+    try g.peerUp(1, 1, @splat(2));
+    _ = g.onAnnounce(0, 1, try encodeAnnounce(ar, &.{3}, &.{tx.len}, &.{h}));
+    _ = g.onAnnounce(1, 1, try encodeAnnounce(ar, &.{3}, &.{net.len}, &.{h}));
+    var o0 = g.outbound(0, 1);
+    defer o0.free(gpa);
+    const q0 = try decodeGetPooled(ar, o0.request.?);
+    try testing.expectEqual(Fault.breach, g.onPooled(0, 1, try encodePooled(ar, q0.id, &.{&tx})));
+    try testing.expectEqual(@as(usize, 1), g.trackedCount()); // still wanted
+    var o1 = g.outbound(1, 1);
+    defer o1.free(gpa);
+    const q1 = try decodeGetPooled(ar, o1.request.?);
+    try testing.expectEqualSlices(Hash, &.{h}, q1.hashes);
+    try testing.expectEqual(Fault.none, g.onPooled(1, 1, try encodePooled(ar, q1.id, &.{&net})));
+    try testing.expectEqual(@as(u64, 1), g.stats.added);
+    try testing.expectEqual(@as(u64, 0), g.stats.mismatched); // each delivery matched its own claim
+    try testing.expectEqual(@as(usize, 0), g.trackedCount());
+}
 
 test "txgossip: mismatched type / size, unrequested and duplicate deliveries are breaches; not delivered → the next announcer" {
     const gpa = testing.allocator;

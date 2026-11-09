@@ -26,10 +26,22 @@ pub fn isFault(e: pool_mod.AddError) bool {
     };
 }
 
+/// A blob tx whose sidecar is missing, malformed or does not verify (geth disconnects the
+/// peer that delivered it and fetches the tx elsewhere). A sidecar of the other version for the
+/// fork (`SidecarVersionNotActive`) is not counted: around Osaka an honest peer may still send
+/// the old one (geth calls it a format error; on its post-Osaka-only pool that never differs).
+pub fn isSidecarFault(e: pool_mod.AddError) bool {
+    return switch (e) {
+        error.BlobSidecarMissing, error.NotNetworkForm, error.InvalidSidecarItem, error.MalformedBlob, error.UnsupportedWrapperVersion => true,
+        error.SidecarCountMismatch, error.VersionedHashMismatch, error.InvalidBlobProof, error.BlobTxNoBlobs, error.InvalidVersionedHash => true,
+        else => false,
+    };
+}
+
 pub fn outcome(r: pool_mod.AddError!Hash) txgossip.AddOutcome {
     const h = r catch |e| return switch (e) {
         error.AlreadyKnown => .{ .result = .known, .reason = pool_mod.reason(e) },
-        else => .{ .result = .rejected, .fault = isFault(e), .reason = @errorName(e) },
+        else => .{ .result = .rejected, .fault = isFault(e), .breach = isSidecarFault(e), .reason = @errorName(e) },
     };
     return .{ .result = .added, .hash = h };
 }

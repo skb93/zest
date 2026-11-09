@@ -7,17 +7,21 @@
 //!        [--ws] [--ws.addr 127.0.0.1] [--ws.port 8546] [--ws.api eth,net,web3[,debug]]
 //!        [--metrics] [--metrics.addr 127.0.0.1] [--metrics.port 6060]
 //!        [--p2p on|off] [--maxpeers 10] [--maxdials 600] [--maxdialing 8] [--enrs FILE]
-//!        [--bootnodes enode://…,enode://…] [--serve on|off] [--p2p.listen ADDR:PORT] [--txgossip on|off]
+//!        [--bootnodes enode://…,enode://…] [--serve on|off] [--txgossip on|off]
+//!        [--p2p.allow-private-inbound] [--p2p.max-per-ip 2] [--txpool.accountslots 64]
 //!        [--sync-target cl|latest] [--sync-max-block N]
 //!        [--db.sync overlap|full|none] [--db.map-gb 64] [--history full|postmerge|keep-last:N|since:N]
 //!        [--log.level error|warn|info|debug|trace] [--cores 18,22] [--status-secs 30]
 //!        [--gas-limit 60000000] [--extra-data HEX] [--allow-non-loopback] [--exit-after S]
+//!        [--p2p.listen IP:PORT] [--p2p.enode-file FILE] [--networkid N] [--discovery on|off]
+//!   zest import --datadir DIR (--genesis FILE | …) [--db.sync …] FILE.rlp…   (import, then exit)
 //!   zest version
 //!
 //! Defaults: Engine API on 127.0.0.1:8551 (JWT secret `<datadir>/jwt.hex`, created if
 //! missing), user RPC, WebSocket RPC and metrics off (on: 127.0.0.1:8545 / 127.0.0.1:8546 / 127.0.0.1:6060), p2p on (outbound
-//! only: no TCP listener, discovery from an ephemeral UDP port; `--p2p.listen` adds the TCP listener and
-//! discv4 on the same UDP port, announced in the ENR), eth/68 tx gossip on, sync target `cl` (follow the
+//! only unless `--p2p.listen`, which adds the TCP listener and discv4 on the same UDP port, announced
+//! in the ENR; a `--genesis` chain needs `--networkid` to have a devp2p network at all), eth/68 tx
+//! gossip on, sync target `cl` (follow the
 //! consensus client's forkchoiceUpdated; `latest` follows the peers' best without a CL).
 //! Every listener must be loopback unless `--allow-non-loopback`. `--fixture` (an EEST
 //! blockchain_tests_engine file; the first runnable case or `--case`) is for tests: its
@@ -41,11 +45,13 @@ fn usage() noreturn {
         \\            [--ws] [--ws.addr A] [--ws.port P] [--ws.api eth,net,web3[,debug]]
         \\            [--metrics] [--metrics.addr A] [--metrics.port P]
         \\            [--p2p on|off] [--maxpeers N] [--maxdials N] [--maxdialing N] [--enrs FILE] [--bootnodes LIST] [--serve on|off]
-        \\            [--p2p.listen ADDR:PORT] [--txgossip on|off]
+        \\            [--txgossip on|off] [--p2p.allow-private-inbound] [--p2p.max-per-ip N] [--txpool.accountslots N]
         \\            [--sync-target cl|latest] [--sync-max-block N] [--db.sync overlap|full|none] [--db.map-gb N]
         \\            [--history full|postmerge|keep-last:N|since:N]
         \\            [--log.level LEVEL] [--cores LIST] [--status-secs N] [--gas-limit N] [--extra-data HEX]
         \\            [--allow-non-loopback] [--exit-after S]
+        \\            [--p2p.listen IP:PORT] [--p2p.enode-file FILE] [--networkid N] [--discovery on|off]
+        \\       zest import --datadir DIR (--genesis FILE | --network N) [--db.sync MODE] FILE.rlp…
         \\       zest version
         \\
     , .{});
@@ -99,11 +105,14 @@ pub fn main(init: std.process.Init) !u8 {
     var cores: ?[]const u8 = null;
     var level: zest.node.log.Level = .info;
     var bootnodes: std.ArrayList(zest.p2p.discv4.Node) = .empty;
-    var p2p_listen: ?[]const u8 = null;
     var cfg: node.node.Config = .{ .datadir = undefined, .chain = undefined };
     var map_gb: usize = 64;
+    // `zest import [flags] FILE…`: import RLP blocks into the datadir, then exit.
+    const import_mode = args.len >= 2 and std.mem.eql(u8, args[1], "import");
+    var import_files: std.ArrayList([]const u8) = .empty;
+    var p2p_listen: ?struct { []const u8, u16 } = null;
 
-    var i: usize = 1;
+    var i: usize = if (import_mode) 2 else 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         const val = struct {
@@ -150,7 +159,11 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (eql(a, "--metrics.port")) {
             met = true;
             met_port = std.fmt.parseInt(u16, val(args, &i), 10) catch usage();
-        } else if (eql(a, "--p2p.listen")) p2p_listen = val(args, &i) else if (eql(a, "--txgossip")) cfg.tx_gossip = onOff(val(args, &i)) else if (eql(a, "--p2p")) cfg.p2p = onOff(val(args, &i)) else if (eql(a, "--serve")) cfg.serve = onOff(val(args, &i)) else if (eql(a, "--maxpeers")) {
+        } else if (eql(a, "--txgossip")) cfg.tx_gossip = onOff(val(args, &i)) else if (eql(a, "--p2p.allow-private-inbound")) cfg.p2p_allow_private_inbound = true else if (eql(a, "--txpool.accountslots")) {
+            cfg.txpool_per_sender = @max(1, @min(std.fmt.parseInt(usize, val(args, &i), 10) catch usage(), 4096));
+        } else if (eql(a, "--p2p.max-per-ip")) {
+            cfg.p2p_max_per_ip = @max(1, @min(std.fmt.parseInt(u32, val(args, &i), 10) catch usage(), 64));
+        } else if (eql(a, "--p2p")) cfg.p2p = onOff(val(args, &i)) else if (eql(a, "--serve")) cfg.serve = onOff(val(args, &i)) else if (eql(a, "--maxpeers")) {
             cfg.max_peers = @max(1, @min(std.fmt.parseInt(u32, val(args, &i), 10) catch usage(), 50));
         } else if (eql(a, "--maxdials")) {
             cfg.max_dials = std.fmt.parseInt(u32, val(args, &i), 10) catch usage();
@@ -195,6 +208,16 @@ pub fn main(init: std.process.Init) !u8 {
             cfg.build.extra_data = std.fmt.hexToBytes(buf, h) catch usage();
         } else if (eql(a, "--allow-non-loopback")) cfg.allow_non_loopback = true else if (eql(a, "--exit-after")) {
             cfg.exit_after_s = std.fmt.parseInt(u64, val(args, &i), 10) catch usage();
+        } else if (eql(a, "--p2p.listen")) {
+            const v = val(args, &i);
+            const c = std.mem.lastIndexOfScalar(u8, v, ':') orelse usage();
+            p2p_listen = .{ v[0..c], std.fmt.parseInt(u16, v[c + 1 ..], 10) catch usage() };
+        } else if (eql(a, "--networkid")) {
+            cfg.network_id = std.fmt.parseInt(u64, val(args, &i), 10) catch usage();
+        } else if (eql(a, "--discovery")) cfg.discovery = onOff(val(args, &i)) else if (eql(a, "--p2p.enode-file")) {
+            cfg.enode_file = val(args, &i);
+        } else if (import_mode and !std.mem.startsWith(u8, a, "--")) {
+            try import_files.append(arena, a);
         } else usage();
     }
     cfg.datadir = datadir orelse usage();
@@ -220,14 +243,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (http) cfg.http = parse(http_addr, http_port);
     if (ws_on) cfg.ws = parse(ws_addr, ws_port);
     if (met) cfg.metrics = parse(met_addr, met_port);
-    if (p2p_listen) |pl| {
-        const colon = std.mem.lastIndexOfScalar(u8, pl, ':') orelse {
-            std.debug.print("zest: --p2p.listen wants ADDR:PORT\n", .{});
-            return 2;
-        };
-        const port = std.fmt.parseInt(u16, pl[colon + 1 ..], 10) catch usage();
-        cfg.p2p_listen = parse(pl[0..colon], port);
-    }
+    if (p2p_listen) |pl| cfg.p2p_listen = parse(pl[0], pl[1]);
     for ([_]?Io.net.IpAddress{ cfg.authrpc, cfg.http, cfg.ws, cfg.metrics, cfg.p2p_listen }) |maybe| if (maybe) |ad| {
         if (!cfg.allow_non_loopback and !zest.rpc.server.isLoopback(ad)) {
             L.err("refusing a non-loopback listener (pass --allow-non-loopback)", .{ .addr = ad });
@@ -270,6 +286,15 @@ pub fn main(init: std.process.Init) !u8 {
             return 1;
         };
         cfg.chain = .{ .name = found[0], .spec = found[1], .base = .{ .ctx = &fbase, .load = FixtureBase.load } };
+    }
+    if (import_mode) {
+        const st = node.node.importFiles(gpa, io, &cfg, import_files.items) catch |e| {
+            L.err("import failed", .{ .err = e });
+            return 1;
+        };
+        // Rejected blocks are not a failure of the command (hive imports blocks meant to fail);
+        // exit 1 only when no file could be read at all.
+        return if (import_files.items.len > 0 and st.files_failed == import_files.items.len and st.imported + st.known + st.rejected == 0) 1 else 0;
     }
     L.info("zest starting", .{ .version = version, .chain = cfg.chain.name, .chain_id = @as(u64, @intCast(cfg.chain.spec.chain_id)), .datadir = cfg.datadir, .sync = cfg.sync_mode, .p2p = cfg.p2p, .db_sync = cfg.db_sync });
     node.node.installSignals();

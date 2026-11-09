@@ -21,7 +21,8 @@
 //!     account without storage (geth); a proof only when the last list is cut or `origin` ≠ 0;
 //!   * ByteCodes: ≤ 1,024 hashes looked at, unknown ones skipped, the empty code hash → "";
 //!   * TrieNodes: ≤ 1,024 nodes looked up, path sets `[path]` (account trie) or
-//!     `[account-hash, path…]` (a storage trie), unknown paths skipped, budget as above.
+//!     `[account-hash, path…]` (a storage trie); one entry per path, empty where no node
+//!     starts there; a set whose account is unknown gives no entries; an empty set = bad request.
 //! A malformed request is `error.BadRequest` (the session disconnects with protocol_breach).
 
 const std = @import("std");
@@ -262,31 +263,32 @@ pub const DiskServer = struct {
         var out: std.ArrayList([]const u8) = .empty;
         var size: u64 = 0;
         var loads: usize = 0;
+        // geth `ServiceGetTrieNodesQuery`: one entry per requested path — the node, or an
+        // empty item when no node starts there (also for a path too long to be one); a storage
+        // path set whose account we do not have is skipped (no entries); only an empty path
+        // set is a bad request.
         outer: for (r.paths) |set| {
             if (set.len == 0) return error.BadRequest;
-            var pb: [64]u8 = undefined;
             if (set.len == 1) {
                 loads += 1;
-                const path = snap.decodeCompactPath(&pb, set[0]) catch return error.BadRequest;
-                if (try self.db.nodeAtTxn(t, ar, null, path)) |n| {
-                    try out.append(ar, n);
-                    size += n.len;
-                }
+                const n = try nodeAtCompact(self.db, t, ar, null, set[0]);
+                try out.append(ar, n);
+                size += n.len;
                 if (size > limit_bytes or loads >= snap.max_trie_node_lookups) break;
                 continue;
             }
-            if (set[0].len != 32) return error.BadRequest;
-            const akey: *const Hash = set[0][0..32];
-            const acct = if (try t.get(self.db.acct, akey)) |v| try statedb.decodeAccount(v) else null;
+            // The account as geth's `common.BytesToHash`: the last 32 bytes, left-padded.
+            var akey: Hash = @splat(0);
+            const ab = set[0][set[0].len -| 32..];
+            @memcpy(akey[32 - ab.len ..], ab);
+            loads += 1;
+            const acct = if (try t.get(self.db.acct, &akey)) |v| try statedb.decodeAccount(v) else continue;
+            const has_storage = !std.mem.eql(u8, &acct.storage_root, &trie.empty_root);
             for (set[1..]) |p| {
                 loads += 1;
-                const path = snap.decodeCompactPath(&pb, p) catch return error.BadRequest;
-                if (acct != null and !std.mem.eql(u8, &acct.?.storage_root, &trie.empty_root)) {
-                    if (try self.db.nodeAtTxn(t, ar, akey, path)) |n| {
-                        try out.append(ar, n);
-                        size += n.len;
-                    }
-                }
+                const n: []const u8 = if (has_storage) try nodeAtCompact(self.db, t, ar, &akey, p) else "";
+                try out.append(ar, n);
+                size += n.len;
                 if (size > limit_bytes or loads >= snap.max_trie_node_lookups) break :outer;
             }
         }
@@ -294,6 +296,13 @@ pub const DiskServer = struct {
         return snap.encodeBytesResponse(gpa, id, out.items);
     }
 };
+
+/// The node at compact path `cpath` ("" when there is none or the path cannot name a node).
+fn nodeAtCompact(db: *statedb.Db, t: lmdb.Txn, ar: Allocator, storage: ?*const Hash, cpath: []const u8) ![]const u8 {
+    var pb: [64]u8 = undefined;
+    const path = snap.decodeCompactPath(&pb, cpath) catch return "";
+    return (try db.nodeAtTxn(t, ar, storage, path)) orelse "";
+}
 
 fn beInt(b: []const u8) u256 {
     var v: u256 = 0;
