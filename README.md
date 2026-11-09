@@ -413,6 +413,8 @@ zest --network hoodi --datadir /data/zest-hoodi --authrpc.jwtsecret /data/jwt.he
 zest --network hoodi --datadir /data/zest-hoodi --sync-target latest --enrs enrs.txt --http --metrics
 # a geth-style genesis.json, or (tests) an EEST engine fixture's genesis + pre-state
 zest --genesis genesis.json --datadir DIR …        zest --fixture case.json [--case NAME] --datadir DIR --p2p off
+# import RLP blocks (chain.rlp: concatenated blocks; each becomes the head) into DIR, then exit
+zest import --datadir DIR --genesis genesis.json chain.rlp blocks/0001.rlp …
 ```
 
 | flag | default | |
@@ -425,7 +427,9 @@ zest --genesis genesis.json --datadir DIR …        zest --fixture case.json [-
 | `--ws.api eth,net,web3[,debug]` | eth,net,web3 | namespaces of the WebSocket port |
 | `--http.api eth,net,web3[,debug]` | eth,net,web3 | namespaces of the user port; `debug` adds `debug_traceTransaction`, `debug_traceBlockByNumber/Hash`, `debug_traceCall` (struct logger, callTracer, prestateTracer; 5 s / 1 M entries / 128 MiB per request; never on the Engine API port). Disk mode: proofs and traces at the head's state only (`traceCall`, `getProof` at latest); historical → -32000 "historical state not available" |
 | `--metrics`, `--metrics.addr / .port` | off; 127.0.0.1:6060 | `GET /metrics`, loopback only |
-| `--p2p on\|off`, `--maxpeers`, `--maxdialing`, `--maxdials` | on, 10, 8, 600 | outbound only (no TCP listener); discv4 + `--enrs FILE` (EIP-1459 list from `tools/enrtree-fetch.py`), `--bootnodes enode://…` |
+| `--p2p on\|off`, `--maxpeers`, `--maxdialing`, `--maxdials` | on, 10, 8, 600 | outbound; discv4 (`--discovery on\|off`) + `--enrs FILE` (EIP-1459 list from `tools/enrtree-fetch.py`), `--bootnodes enode://…` |
+| `--p2p.listen IP:PORT`, `--p2p.enode-file FILE` | off | inbound devp2p sessions (RLPx listen side, same Status checks and slots as dialled peers; serves blocks); the file gets `enode://…@IP:PORT` |
+| `--networkid N` | — | a `--genesis` chain has no devp2p network otherwise; with it: fork id from the genesis config + genesis hash |
 | `--sync-target cl\|latest`, `--sync-max-block N` | cl | `cl`: the CL's forkchoiceUpdated / newPayload set the target (SYNCING + backfill from peers); `latest`: the peers' best |
 | `--db.sync overlap\|full\|none`, `--db.map-gb` | overlap, 64 | overlap = fsync in the background (a crash may lose the last commit, never more) |
 | `--log.level`, `--cores 18,22`, `--status-secs` | info, all, 30 | `key=value` lines on stderr; `--cores` pins every thread |
@@ -435,6 +439,17 @@ the block in execution is committed, p2p disconnects, the store is closed so the
 signal exits at once). Sync state machine: `src/node/sync.zig`; wiring and shutdown order: `src/node/node.zig`; tests:
 `zest-nodetest` (the binary over HTTP + JWT with SIGTERM / SIGKILL restarts) and the unit test "sync: CL targets …"
 (scripted peers). HANDOFF item 5e has the details and measurements.
+
+### Hive
+
+`hive/clients/zest/` is an [ethereum/hive](https://github.com/ethereum/hive) client definition (copy it to
+`<hive>/clients/zest/`): `zest.sh` maps the `HIVE_*` variables to a geth-style genesis config (`mapper.jq`, the
+reth/ethrex mapper), imports `/chain.rlp` and `/blocks/*.rlp` with `zest import`, then starts the node with the
+Engine API (8551, hive's JWT secret) and user RPC (8545) on 0.0.0.0 *inside the container* (`--allow-non-loopback`);
+with `HIVE_NETWORK_ID` set (devp2p / sync simulators) also `--networkid` + `--p2p.listen 0.0.0.0:30303`
+(`enode.sh` reads `--p2p.enode-file`). `Dockerfile.local` copies a prebuilt `zig-out/bin/zest` (built for the host CPU,
+needs glibc ≥ 2.38: Ubuntu 26.04 base); `Dockerfile` builds from a local source copy. Select it with a hive
+`--config` file (`- client: zest` / `dockerfile: local`). Results and how to run each simulator: HANDOFF "Hive (P7)".
 
 ## Build / test
 

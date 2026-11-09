@@ -137,6 +137,8 @@ pub const Candidate = struct {
     next_dial_ms: i64 = 0,
     last: ?DialOutcome = null,
     sessions: u32 = 0,
+    /// Created by an inbound session (no dialable endpoint): removed when it ends.
+    inbound: bool = false,
 };
 
 pub const Request = union(enum) {
@@ -276,6 +278,12 @@ pub const Manager = struct {
     last_dial_start: i64 = std.math.minInt(i64) / 2,
     stats: Stats = .{},
     clients: std.StringArrayHashMapUnmanaged(ClientStat) = .empty,
+    /// Inbound devp2p (`listen`; off unless called).
+    listener: ?Io.net.Server = null,
+    listen_port: u16 = 0,
+    accept_thread: ?std.Thread = null,
+    inbound_total: u32 = 0,
+    inbound_rejected: u32 = 0,
 
     pub fn init(gpa: Allocator, io: Io, cfg: Config) !*Manager {
         const m = try gpa.create(Manager);
@@ -496,6 +504,157 @@ pub const Manager = struct {
             return .{ .fail = .no_snap };
         }
         return .{ .peer = peer };
+    }
+
+    // --- inbound sessions (off by default) ---------------------------------------------
+    //
+    // `listen` opens the node's devp2p TCP port. Each accepted connection runs the listen
+    // side of the RLPx handshake, Hello and Status (same checks as a dial: network, fork id,
+    // eth version; the eth/69 range filter `need_from`/`need_to` is for peers we pick and is
+    // not applied), then takes a free slot and runs the normal `sessionLoop` (it serves our
+    // provider's blocks and can be used by the downloader). Over `max_peers` → TooManyPeers.
+
+    /// Start accepting on `addr` (the caller enforces loopback / non-loopback policy).
+    /// Returns the bound port.
+    pub fn listen(self: *Manager, addr: Io.net.IpAddress) !u16 {
+        std.debug.assert(self.listener == null);
+        var l = try addr.listen(self.io, .{ .reuse_address = true });
+        errdefer l.deinit(self.io);
+        self.listen_port = l.socket.address.getPort();
+        self.listener = l;
+        self.accept_thread = std.Thread.spawn(.{}, acceptMain, .{self}) catch |e| {
+            self.listener = null;
+            return e;
+        };
+        return self.listen_port;
+    }
+
+    fn acceptMain(self: *Manager) void {
+        while (true) {
+            const stream = self.listener.?.accept(self.io) catch |e| {
+                self.lock();
+                const stop_now = self.stopping;
+                self.unlock();
+                if (stop_now) return;
+                self.log("accept: {t}", .{e});
+                // A persistent error (e.g. EMFILE): do not spin.
+                self.io.sleep(.fromMilliseconds(100), .awake) catch {};
+                continue;
+            };
+            self.lock();
+            const refuse = self.stopping;
+            if (!refuse) self.threads += 1;
+            self.unlock();
+            if (refuse) {
+                stream.close(self.io);
+                return;
+            }
+            const t = std.Thread.spawn(.{}, inboundMain, .{ self, stream }) catch {
+                stream.close(self.io);
+                self.lock();
+                self.threads -= 1;
+                self.cond.broadcast(self.io);
+                self.unlock();
+                continue;
+            };
+            t.detach();
+        }
+    }
+
+    fn inboundHandshake(self: *Manager, stream: Io.net.Stream) ?*session.Peer {
+        const peer = session.Peer.accepted(self.gpa, self.io, stream, self.cfg.sk, self.cfg.dial_timeout_ms) catch {
+            stream.close(self.io);
+            return null;
+        };
+        peer.want_snap = self.cfg.snap;
+        peer.hello(self.cfg.client_id, self.pubkey) catch {
+            self.finishPeer(peer);
+            return null;
+        };
+        const now_s: u64 = @intCast(@divFloor(Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_s));
+        const ours: ?serve.Head = if (self.cfg.provider) |p| p.head() else null;
+        const verdict = peer.exchangeStatusAt(self.cfg.net, now_s, ours) catch |e| {
+            if (e == error.WrongNetwork or e == error.WrongGenesis) peer.disconnect(.useless_peer);
+            self.finishPeer(peer);
+            return null;
+        };
+        if (verdict != .ok and !(self.cfg.accept_chain_forks and forkid.isChainHash(self.cfg.net.schedule, peer.status.fork_id.hash))) {
+            peer.disconnect(.useless_peer);
+            self.finishPeer(peer);
+            return null;
+        }
+        return peer;
+    }
+
+    fn inboundMain(self: *Manager, stream: Io.net.Stream) void {
+        defer {
+            self.lock();
+            self.threads -= 1;
+            self.cond.broadcast(self.io);
+            self.unlock();
+        }
+        const remote_addr = stream.socket.address;
+        const peer = self.inboundHandshake(stream) orelse {
+            self.lock();
+            self.inbound_rejected += 1;
+            self.unlock();
+            return;
+        };
+        const id: Id = keccak(&peer.remote);
+        var slot_i: ?u32 = null;
+        var reason: proto.DisconnectReason = .too_many_peers;
+        {
+            self.lock();
+            defer self.unlock();
+            const now = self.nowMs();
+            const existing = self.cands.getPtr(id);
+            if (existing) |c| if (c.state == .connected or c.state == .dialing) {
+                reason = .already_connected;
+            };
+            if (id_eq(&id, &self.self_id)) reason = .connected_to_self;
+            const free = !self.stopping and self.established < self.cfg.max_peers and
+                (existing == null or (existing.?.state != .connected and existing.?.state != .dialing)) and !id_eq(&id, &self.self_id);
+            if (free) {
+                const gop = self.cands.getOrPut(self.gpa, id) catch null;
+                if (gop) |g| {
+                    if (!g.found_existing) g.value_ptr.* = .{ .node = .{ .ip = v4.Ip.fromAddress(remote_addr), .udp = 0, .tcp = 0, .id = peer.remote }, .inbound = true };
+                    const c = g.value_ptr;
+                    const si = for (self.slots, 0..) |s, i| {
+                        if (!s.used) break i;
+                    } else unreachable;
+                    const s = &self.slots[si];
+                    const gen = s.gen +% 1;
+                    s.* = .{ .used = true, .gen = gen, .key = id, .node = c.node, .eth_version = peer.eth_version, .snap = peer.snap_version != 0, .connected_ms = now };
+                    s.client_len = @min(peer.client_id.len, s.client_buf.len);
+                    @memcpy(s.client_buf[0..s.client_len], peer.client_id[0..s.client_len]);
+                    if (peer.eth_version >= 69) {
+                        s.earliest = peer.status.earliest;
+                        s.latest = peer.status.latest;
+                    } else {
+                        s.earliest = 0;
+                        s.latest = std.math.maxInt(u64);
+                    }
+                    self.stats.established_total += 1;
+                    self.established += 1;
+                    self.inbound_total += 1;
+                    c.state = .connected;
+                    c.sessions += 1;
+                    slot_i = @intCast(si);
+                    self.log("inbound peer \"{s}\" eth/{d}", .{ peer.client_id, peer.eth_version });
+                }
+            }
+            if (slot_i == null) self.inbound_rejected += 1;
+        }
+        if (slot_i) |si| {
+            self.sessionLoop(si, peer);
+        } else {
+            peer.disconnect(reason);
+            self.finishPeer(peer);
+        }
+    }
+
+    fn id_eq(a: *const Id, b: *const Id) bool {
+        return std.mem.eql(u8, a, b);
     }
 
     fn countDc(self: *Manager, arr: *[256]u32, r: proto.DisconnectReason) void {
@@ -802,12 +961,20 @@ pub const Manager = struct {
                 continue;
             }
             if (code == eth.Code.block_range_update) {
-                if (parseRange(m.payload)) |r| {
+                // eth/69: a malformed range or earliest > latest is a protocol breach (disconnect).
+                const r = parseRange(m.payload) orelse [2]u64{ 1, 0 };
+                if (r[0] > r[1]) {
                     self.lock();
-                    s.earliest = r[0];
-                    s.latest = r[1];
+                    s.ban = true;
                     self.unlock();
+                    sent_reason = .protocol_breach;
+                    end = .quit;
+                    break :loop;
                 }
+                self.lock();
+                s.earliest = r[0];
+                s.latest = r[1];
+                self.unlock();
                 continue;
             }
             self.lock();
@@ -838,7 +1005,10 @@ pub const Manager = struct {
         self.freeJobs(s);
         const c = self.cands.getPtr(s.key).?;
         const now = self.nowMs();
-        if (s.ban) {
+        if (c.inbound) {
+            // An inbound-only identity has no endpoint to redial.
+            _ = self.cands.swapRemove(s.key);
+        } else if (s.ban) {
             c.state = .banned;
             self.stats.bans += 1;
         } else {
@@ -1016,8 +1186,19 @@ pub const Manager = struct {
     /// Disconnect everyone, wait for every thread (dials finish within their timeouts).
     pub fn stop(self: *Manager) void {
         self.lock();
-        defer self.unlock();
         self.stopping = true;
+        self.unlock();
+        if (self.listener) |*l| {
+            // shutdown() wakes the blocked accept.
+            const ls: Io.net.Stream = .{ .socket = l.socket };
+            ls.shutdown(self.io, .both) catch {};
+            if (self.accept_thread) |t| t.join();
+            self.accept_thread = null;
+            l.deinit(self.io);
+            self.listener = null;
+        }
+        self.lock();
+        defer self.unlock();
         for (self.slots) |*s| if (s.used) self.quitSlot(s, .client_quitting, false);
         while (self.threads > 0) {
             const to: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
@@ -1124,6 +1305,80 @@ test "manager: too_many_peers backoff and redial, ping keepalive, empty answers 
     while (!good.stats().got_disconnect and m.nowMs() - t1 < 2000) try io.sleep(.fromMilliseconds(10), .awake);
     try testing.expect(good.stats().got_disconnect);
     try testing.expect(good.stats().empty_answers >= 1);
+}
+
+test "manager: inbound listener — handshake, Status, served headers, slot freed; full → too_many_peers" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var chain = try testpeer.Chain.init(gpa, 20);
+    defer chain.deinit();
+    var mc = serve.MemChain.init(gpa);
+    defer mc.deinit();
+    for (chain.headers, chain.bodies) |h, b| try mc.add(h.raw, b, "\xc0", true);
+    var cfg0 = testConfig(@splat(0x71));
+    cfg0.net = chain.network();
+    cfg0.provider = mc.provider();
+    cfg0.max_peers = 1;
+    const m = try Manager.init(gpa, io, cfg0);
+    defer m.deinit();
+    const port = try m.listen(try Io.net.IpAddress.parse("127.0.0.1", 0));
+    try testing.expect(port != 0);
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+
+    // A dialler (the role hive's devp2p test tool plays).
+    const dsk: secp.SecretKey = @splat(0x72);
+    const d = try session.Peer.dial(gpa, io, addr, m.pubkey, dsk, 2000);
+    try d.hello("tester/v1", try secp.publicKey(&dsk));
+    try testing.expect((try d.exchangeStatus(chain.network(), 0)) == .ok);
+    if (d.eth_version >= 69) try testing.expectEqual(@as(u64, 19), d.status.latest);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const hs = try d.getHeaders(arena.allocator(), .{ .origin = .{ .number = 3 }, .limit = 4 });
+    try testing.expectEqual(@as(usize, 4), hs.len);
+    try testing.expectEqualSlices(u8, &chain.headers[6].hash, &hs[3].hash);
+    var t0 = m.nowMs();
+    while (m.counts().established != 1 and m.nowMs() - t0 < 2000) try io.sleep(.fromMilliseconds(10), .awake);
+    try testing.expectEqual(@as(u32, 1), m.counts().established);
+
+    // max_peers = 1: a second inbound session is refused with TooManyPeers.
+    const esk: secp.SecretKey = @splat(0x73);
+    const e = try session.Peer.dial(gpa, io, addr, m.pubkey, esk, 2000);
+    try e.hello("tester/v1", try secp.publicKey(&esk));
+    // Refused after the Status exchange: the next message is the Disconnect.
+    if (e.exchangeStatus(chain.network(), 0)) |_| {
+        const msg = try e.readMsg(2000);
+        try testing.expectEqual(proto.MsgId.disconnect, msg.code);
+        try testing.expectEqual(proto.DisconnectReason.too_many_peers, try proto.decodeDisconnect(msg.payload));
+    } else |err| {
+        try testing.expectEqual(error.Disconnected, err);
+        try testing.expectEqual(proto.DisconnectReason.too_many_peers, e.disconnect_reason.?);
+    }
+    e.close();
+
+    // The first one sends an invalid eth/69 BlockRangeUpdate (earliest > latest): disconnected
+    // (protocol breach); its slot and its inbound-only candidate entry are freed.
+    try testing.expect(d.eth_version >= 69);
+    var ru: std.ArrayList(u8) = .empty;
+    defer ru.deinit(gpa);
+    const ml = try rlp.beginList(&ru, gpa);
+    try rlp.appendUint(&ru, gpa, @as(u64, 10));
+    try rlp.appendUint(&ru, gpa, @as(u64, 8));
+    try rlp.appendBytes(&ru, gpa, &chain.headers[8].hash);
+    rlp.endList(&ru, ml);
+    try d.sendEth(eth.Code.block_range_update, ru.items);
+    while (true) {
+        const msg = try d.readMsg(2000);
+        if (msg.code != proto.MsgId.disconnect) continue; // e.g. a ping
+        try testing.expectEqual(proto.DisconnectReason.protocol_breach, try proto.decodeDisconnect(msg.payload));
+        break;
+    }
+    d.close();
+    t0 = m.nowMs();
+    while (m.counts().established != 0 and m.nowMs() - t0 < 3000) try io.sleep(.fromMilliseconds(10), .awake);
+    try testing.expectEqual(@as(u32, 0), m.counts().established);
+    try testing.expect(m.candidate(keccak(&try secp.publicKey(&dsk))) == null);
+    try testing.expectEqual(@as(u32, 1), m.inbound_total);
+    m.stop(); // closes the listener and joins the accept thread
 }
 
 test "manager: a peer whose eth/69 range misses what we need is disconnected and banned" {

@@ -61,7 +61,8 @@ pub fn parse(ar: Allocator, src: []const u8) !Genesis {
     h.gas_used = try optNum(u64, g.get("gasUsed"), 0);
     h.timestamp = try optNum(u64, g.get("timestamp"), 0);
     h.extra_data = if (g.get("extraData")) |v| try hexData(ar, try string(v)) else "";
-    if (h.extra_data.len > 32) return error.InvalidGenesis;
+    // No 32-byte limit on the genesis block (geth `ToBlock` has none; clique-era genesis files,
+    // e.g. hive's engine simulator, carry 97 bytes): only blocks after it are checked.
     h.prev_randao = try optFixed(32, g.get("mixHash") orelse g.get("mixhash"));
     std.mem.writeInt(u64, &h.nonce, try optNum(u64, g.get("nonce"), 0), .big);
     h.base_fee = try optNum(u256, g.get("baseFeePerGas"), 1_000_000_000);
@@ -216,6 +217,11 @@ test "genesis: header fields per fork at genesis, numbers in every geth form" {
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0x12, 0x34 }, &t.nonce);
     try testing.expectEqualSlices(u8, &trie.empty_root, &t.withdrawals_root);
     try testing.expectEqualSlices(u8, "\xab", t.extra_data);
+    // A long (clique-style, > 32 bytes) genesis extraData is accepted.
+    const long_src =
+        \\{"config":{"chainId":7,"shanghaiTime":0},"alloc":{},"extraData":"0x0000000000000000000000000000000000000000000000000000000000000000658bdf435d810c91414ec09147daa6db624063790000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"}
+    ;
+    try testing.expectEqual(@as(usize, 117), (try parse(ar, long_src)).template.extra_data.len);
 
     var st = State.init(testing.allocator);
     defer st.deinit();

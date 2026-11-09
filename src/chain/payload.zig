@@ -396,7 +396,12 @@ pub fn newPayloadIn(gpa: Allocator, block_ar: Allocator, ar: Allocator, cfg: *co
 
     const built = toBlock(block_ar, np, cfg.chain_id) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .status = .invalid, .err = e },
+        // A wrong blockHash or versioned-hash list: latestValidHash null (paris.md / cancun.md).
+        error.InvalidBlockHash, error.InvalidVersionedHashes => return .{ .status = .invalid, .err = e },
+        // A transaction that does not decode (or has another chain id) in a payload whose hash
+        // is right and whose parent we have: the parent is the latest valid block (like geth;
+        // hive "Invalid NewPayload, Transaction ChainID").
+        else => return .{ .status = .invalid, .err = e, .on_parent = true },
     };
     const b = &built.block;
     if (!std.mem.eql(u8, &b.header.parent_hash, &parent.hash)) return .{ .status = .syncing, .err = error.UnknownParent };

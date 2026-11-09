@@ -1,6 +1,6 @@
 # zest — handoff notes
 
-State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
+State as of 2026-11-09 (commit after this file lands). Read `README.md` first.
 
 ## Where things are
 | path | what |
@@ -21,6 +21,7 @@ State as of 2026-11-08 (commit after this file lands). Read `README.md` first.
 | `src/node/` | the `zest` node (item 5e): `node.zig` (datadir, servers, p2p, lifecycle, `/metrics` content), `sync.zig` (CL-driven sync driver), `log.zig`, `metrics.zig`, `discovery.zig`, `synctest.zig`; `tools/zest.zig` = the CLI, `tools/nodetest.zig` = `zest-nodetest` |
 | `src/sync/` | `download.zig` (header/body downloader over the peer manager, two-peer confirmation), `store.zig` (`Store` interface, append-only `FileStore`, `MemStore`), `pipeline.zig` (download → execute → commit into the chain DB, serving provider), `rangeproof.zig` (snap range proofs), `snap.zig` (snap/1 state sync driver), `handoff.zig` (snap → full-sync hand-off at the pivot; tests in `handoff_test.zig`); `download.zig` follow mode (head polling) — known gaps 7c, 7d, 7e |
 | `tools/` | `zest-p2p-probe`, `zest-p2p-crawl` (Hoodi discovery + dial + download), `zest-p2p-sync` (Hoodi blocks 0..N over the peer manager + downloader; `--db DIR --follow 1` = snap hand-off + head following), `enrtree-fetch.py` (EIP-1459 DNS node list), `zest-statetest`, `zest-blocktest`, `zest-enginetest`, `zest-bench`, `zest-import`, `zest-kzgtest` (c-kzg / consensus-spec KZG vectors), `zest-engine` (the server), `zest-rpcreplay` (engine fixtures over HTTP), `zest-rpctest` (user JSON-RPC over HTTP, item 5d), `zest-sync-rpc` (Hoodi from genesis over public JSON-RPC, item 8), `fetch-hoodi-genesis.sh`, `zest-snap-sync` (snap/1 state sync, item 7e), `zest-tracetest` (geth tracer goldens, item 5f); `fixture.zig` = shared runner pieces (`caseSpec`, hex, pre-state, genesis header, totals) |
+| `hive/clients/zest/` | ethereum/hive client definition (`zest.sh`, `mapper.jq`, `enode.sh`, `Dockerfile.local` / `Dockerfile`, `hive.yaml`) — section "Hive (P7)" |
 | `vendor/` | c-kzg-4844 v2.1.8 sources, blst v0.3.17 headers, libsecp256k1 v0.6.0 (see VENDORED.md in each) |
 
 ## How to verify (all must stay green)
@@ -1703,7 +1704,92 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    * Not done: the RPC server (`src/rpc`, other owner) has no `engine_newPayloadV2` route (nor V3) and prints the
      blob fields + requestsHash for every header (`eth_getBlockBy*` of a Shanghai block must omit
      blobGasUsed/excessBlobGas/parentBeaconBlockRoot); `src/p2p/eth.zig` `parseHeader` already takes 15–21 fields.
-     Block building (`builder.zig`) still assumes Cancun+ (no getPayloadV2).
+     Block building (`builder.zig`) still assumes Cancun+ (no getPayloadV2). → Done in item 10 (builder Shanghai /
+     Cancun, fcU V2, getPayload V2 / V3; the newPayloadV2 / V3 routes exist since 5e).
+10. ✅ **Hive conformance (P7, 11-09, agent 39)** — see the section "Hive (P7)" below.
+
+## Hive (P7, 11-09, agent 39)
+**Tooling** (all on data6): Go 1.27.3 at `/home/eth/.local/go` (go.dev tarball, sha256 checked against go.dev/dl
+JSON); hive master `71234e3f` (2026-11-05) cloned to `/home/eth/zest-vectors/hive/src` (`GOPATH`/`GOCACHE` next to
+it), built with `go build -o hive .`. **Local hive patch** (not upstreamable, host safety): `internal/libdocker/
+container.go` gives every container hive creates `HostConfig{CpusetCpus "26,34", NanoCpus 2e9, Memory 8 GiB}` and
+`builder.go` the same cpuset / quota / memory for image builds (classic builder) — so no watcher race; a watcher
+(`docker update` on `label=hive.instance` containers) ran too and logged every container it saw as pinned. hive runs
+under `nice -n 19 taskset -c 26,34`; containers sit on the default bridge, no port is published.
+`simulators/devp2p/Dockerfile.zest` (local) pins geth to `854fbb8c` (2026-09-15): the newest ethtest chain without
+Amsterdam (600 blocks, Shanghai at 0, Cancun 60, Prague 120, Osaka 180; geth master's chain has Amsterdam from
+block 36, which zest cannot import). Driver script + result parsers: agent 39 scratch dir (`run-sim.sh`: checks Vero
+"no active or pending validators" and ≥ 20 % free on /home before each run, starts the watcher, runs hive in a
+user systemd unit; `runlog.py` = per-test results from hive's log, `results.py` = from the result JSON).
+
+**Client** (`hive/clients/zest/`, README "Hive"): `zest.sh` + `mapper.jq` (same mapper as reth / ethrex) + `enode.sh`
++ `Dockerfile.local` (prebuilt binary, `ubuntu:26.04`: the binary needs GLIBC_2.38) / `Dockerfile` (source copy +
+Zig 0.17.1; not exercised here). Use `- client: zest` / `dockerfile: local` in a hive `--config` file.
+EEST simulators: `--sim.buildarg tag=v21.0.2` (zest's fixture release) and `--sim.buildarg
+disable_strict_exception_matching=zest` — EEST has no exception mapper for zest, so strict matching fails every
+invalid-block test on the error *string* ("UndefinedExceptionMapper"; the status and latestValidHash are still
+checked); an upstream mapper (zest's `validationError` = the Zig error name, e.g. `InvalidTransaction`) is open.
+`--sim.limit` for the EELS simulators is a Python regex *matched at the start* of the test id: prefix `.*`.
+
+**Features added for hive** (all with unit tests):
+* `zest import --datadir D --genesis G FILE…` (`node.importFiles` → `engine.Node.importBlockRlp`): concatenated RLP
+  blocks per file, decode → header check against the parent → execute → `commitBlock(.make_head)`; the first
+  rejected block ends its file (geth semantics), known blocks are skipped. hive's devp2p chain (600 blocks, 4 forks)
+  imports in 3.3 s (Debug) with the head = `headblock.json`.
+* Inbound devp2p (`peers.Manager.listen`, `session.Peer.accepted`; `--p2p.listen IP:PORT`, off by default, loopback
+  unless `--allow-non-loopback`): listen side of RLPx, Hello, Status (same network / fork-id checks as a dial; the
+  eth/69 range filter is not applied to inbound peers), then a normal slot + `sessionLoop` (serves the provider's
+  headers / bodies / receipts, usable by the downloader); full → TooManyPeers; an inbound-only identity is dropped
+  from the candidate table when its session ends (never redialled); `stop` shuts the listener and joins the accept
+  thread. `--networkid N` gives a `--genesis` chain a devp2p network (fork id from its config + the genesis hash);
+  `--discovery on|off`; `--p2p.enode-file`.
+* `engine_forkchoiceUpdatedV2` (Shanghai) and V3 for Cancun (was Prague+ only), `engine_getPayloadV2` / `V3`;
+  `builder.zig` builds Shanghai (17-field header, no beacon root / blob fields) and Cancun (20 fields, no requests,
+  no EIP-2935 call) blocks — the version rules: V2 ⇔ Shanghai, V3 ⇔ Cancun+, attributes of the other version →
+  -38003, wrong fork → -38005.
+* Bug fixes found by hive: (1) **getPayload always sent an empty `blobsBundle`** although the builder includes pooled
+  blob txs (the blob pool was wired after the JSON writer was written): a CL could not have published such a block;
+  now the bundle carries the commitments / proofs / blobs (unit test over V2–V5). (2) **eth/69 BlockRangeUpdate with
+  earliest > latest was accepted** — now a protocol breach (disconnect; devp2p `BlockRangeUpdateInvalid`).
+  (3) consume-engine Shanghai fixtures use `engine_forkchoiceUpdatedV2` (missing → -32601 → 3 failures, fixed above).
+  (4) **Genesis `extraData` > 32 bytes was rejected** (`InvalidGenesis`); geth's `ToBlock` has no limit and hive's
+  engine simulator genesis carries a clique-style one → every engine test failed at start; the limit is gone for the
+  genesis block only. (5) **A re-sent payload of a finalized block (below the tree's root, in the chain DB) was
+  SYNCING** and made its parent a sync target; now VALID (`newPayload`: `known` also checks `headerOf`, disk mode;
+  hive "Re-Execute Payload"; mutation-checked in "sync: CL targets …"). (6) **A tx that does not decode (e.g. another
+  chain id) in a payload with a correct blockHash and a known parent was INVALID with `latestValidHash: null`**;
+  now the parent (only a wrong blockHash / versioned-hash list keeps null), like geth; unit test + mutation. (7) fcU
+  attributes of the other version (V3 without `parentBeaconBlockRoot`, V2 with one) → −38003 (first version said
+  −32602; hive expects −38003).
+
+**Results** (hive master 71234e3f, EEST tests@v21.0.2, `--sim.parallelism 1`; ~1 s per consume test):
+| simulator (scope) | result | failures |
+|---|---|---|
+| `ethereum/eels/consume-engine` A: `tests/osaka/*` @Osaka + Shanghai + every implemented `…AtTime15k` | **1,531 / 1,531** Osaka 1,329, CancunToPrague 87, PragueToOsaka 66, OsakaToBPO1 25, BPO1ToBPO2 24 | 3 Shanghai: `engine_forkchoiceUpdatedV2` missing (−32601, ~30 s retries each) → run stopped, fixed, re-run in A2; ShanghaiToCancun (60) not reached (consume-rlp covers it) |
+| consume-engine A2: Shanghai + `cancun/(eip1153\|4788\|5656\|6780\|7516)` @Cancun + `prague/(eip2935\|6110\|7002\|7251\|7685\|7691)` @Prague + BPO1/BPO2 | **1,274 / 1,274** (Shanghai 122, Cancun 521, Prague 251, BPO1 190, BPO2 190) | — |
+| `ethereum/eels/consume-rlp` (`zest import` of `/blocks`): `osaka/(eip7825\|7934\|7918\|7594\|7823)` @Osaka + Shanghai + all transitions | **550 / 550** (Osaka 166, Shanghai 122, ShanghaiToCancun 60, CancunToPrague 87, PragueToOsaka 66, OsakaToBPO1 25, BPO1ToBPO2 24); 60 of them import a rejected block | — |
+| `devp2p` eth (geth 854fbb8c ethtest, eth/69 negotiated) | **13 / 13** of the block-serving tests: Status, MaliciousHandshake, BlockRangeUpdate{Expired,Future,Invalid}, GetBlockHeaders, GetNonexistentBlockHeaders, SimultaneousRequests, SameRequestID, ZeroRequestID, GetBlockBodies, GetReceipts, GetLargeReceipts | BlockRangeUpdateInvalid failed on the first run (fix 2 above). Not supported (first run): LargeTxRequest, Transaction, InvalidTxs, NewPooledTxs, BlobViolations — zest has no tx gossip over devp2p (Transactions / NewPooledTransactionHashes / GetPooledTransactions are not handled); GetBlockAccessLists = eth/71 (Amsterdam); the blob-sidecar tests after BlobViolations hang the tool (it waits for a GetPooledTransactions that never comes) → excluded |
+| devp2p snap | 0 / 5 | zest offers no snap/1 server (`could not negotiate snap protocol`): snap client only |
+| `ethereum/engine` engine-cancun (35-min cap; 150 of the suite's tests ran) | **122 / 150** first run; re-run of the fcU / getPayload version tests + Re-Execute + Transaction ChainID on the final binary: **15 / 15** | fixed after the first run (fixes 5–7 + `"parentBeaconBlockRoot": null` in V2, which the −38003 change had broken for the CL mocker's own V2 calls): fcU attribute-structure errors want −38003 (3), Re-Execute Payload (1; a re-sent finalized payload was SYNCING), Transaction ChainID with known parent (2 + 2 Syncing=True; LVH null → parent). Not supported: Blob Transaction Ordering Multiple Clients, Request Blob Pooled Transactions Single / Multiple (tx gossip / GetPooledTransactions), 14 × "Invalid Missing Ancestor Syncing ReOrg" (a second client must sync the side chain from the first over devp2p; timed out — not investigated), Inconsistent Head (the alternative head's fork point is below finalization, zest pruned it → SYNCING instead of −38002) |
+| engine-exchange-capabilities | 0 / 4 | by design: the expected sets include the Paris V1 methods (newPayloadV1, fcU V1, getPayloadV1), which zest does not implement; the "Not active" variants have a Paris genesis |
+| engine-auth | 0 / 7 | by design: every test has a Paris (pre-Shanghai) genesis → `UnsupportedGenesis` at start |
+| `ethereum/rpc-compat` | 0 / 1 (client launch) | by design: hive's test chain starts at Frontier (PoW 1–35, Amsterdam from 570) → `UnsupportedGenesis`; see 5d for the per-method comparison done instead |
+| `consume-enginex` (one client per pre-alloc group; `fork_(Prague\|Cancun\|Osaka)`, stopped after 8 min) | **199 / 213** (Osaka, one client) | all 14: `engine_forkchoiceUpdated` back to genesis → **−38006 Too deep reorg**: a test with a > 128-block chain (`test_genesis_hash_available[256_empty_blocks]`) leaves the head deeper than the store's changeset history (`statedb` `Options.history` = 128, not a CLI option), so the next test's fcU(genesis) cannot unwind; a failed test leaves the head there, so it cascades. Fix: a `--db.history N` flag (hive client: large) — not done here |
+
+Out of scope (fail by design): anything with a pre-Shanghai genesis (Paris engine tests, withdrawals suite's
+Paris→Shanghai transition, auth, rpc-compat, Frontier…London EEST forks, ParisToShanghai), Amsterdam (EEST
+`for_amsterdam*`, ethtest chains after geth 854fbb8c), Engine API V1, snap serving, tx gossip.
+**Gates at 96c77bc** (taskset 26,34, nice 19): 0 zmm; unit tests (+ RLP/Trie vectors) rc 0; blocktest Osaka
+`--verify-root --witness` 21,667 / 21,667; enginetest Osaka `--verify-root --negative` 21,686 / 21,686 (49,768
+negative copies); buildtest 21,686; rpcreplay 21,686 (+ `zest-engine` 20 cases); zest-nodetest SIGKILL 6 / 6;
+zest-import mainnet-50 ok 50; no listeners left.
+**After merging main ddcb123** (one builder implementation: main's, plus this branch's Shanghai/Cancun builder test;
+fcU V2 / getPayload V2–V3 / re-send / LVH fixes next to main's getBlobs V1–V3, poolForkchoice, debug + ws): unit
+243 / 243; blocktest witness 21,667; enginetest negative 21,686; buildtest `--synthetic-blobs` 21,686; rpcreplay 21,686;
+nodetest SIGKILL 6 / 6 (port base 49450); rpctest 21,686 (port base 49400); zest-subtest rc 0 (22,889 forkchoice updates, newHeads 22,889, logs 1,951 = the expected sequences and = eth_getFilterChanges); import ok 50; 0 zmm.
+How to rerun: `run-sim.sh NAME --sim <sim> --config zest-local.yaml --client zest --sim.parallelism 1 --sim.limit …`
+(EELS: `--sim.buildarg tag=v21.0.2 --sim.buildarg disable_strict_exception_matching=zest`; devp2p: the config
+file also has `- simulator: devp2p` / `dockerfile: zest`).
 
 ## Differential fuzzing (`zig build fuzz` → `zig-out/bin/zest-fuzz`, 11-07)
 Zig 0.17.1's built-in `zig build test --fuzz` fails here ("corrupted coverage file: pcs_len was zero"), so

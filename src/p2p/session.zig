@@ -166,7 +166,21 @@ pub const Peer = struct {
         return self;
     }
 
+    /// Listen side: the RLPx handshake on an accepted stream (owned by the peer from here
+    /// on); the remote identity is the one its auth message proves.
+    pub fn accepted(gpa: Allocator, io: Io, stream: Io.net.Stream, sk: secp.SecretKey, timeout_ms: i64) !*Peer {
+        const self = try gpa.create(Peer);
+        errdefer gpa.destroy(self);
+        try self.begin2(gpa, io, stream, null, sk, timeout_ms);
+        return self;
+    }
+
     fn begin(self: *Peer, gpa: Allocator, io: Io, stream: Io.net.Stream, remote: secp.PublicKey, sk: secp.SecretKey, timeout_ms: i64) !void {
+        return self.begin2(gpa, io, stream, remote, sk, timeout_ms);
+    }
+
+    /// `remote` null = we accepted the connection.
+    fn begin2(self: *Peer, gpa: Allocator, io: Io, stream: Io.net.Stream, remote: ?secp.PublicKey, sk: secp.SecretKey, timeout_ms: i64) !void {
         var seed: [8]u8 = undefined;
         io.random(&seed); // request ids only (not secret)
         self.* = .{
@@ -176,14 +190,19 @@ pub const Peer = struct {
             .tr = undefined,
             .sw = undefined,
             .conn = undefined,
-            .remote = remote,
+            .remote = remote orelse undefined,
             .next_id = std.mem.readInt(u64, &seed, .little) >> 16,
             .timeout_ms = timeout_ms,
         };
         self.tr = .init(io, self.stream, &self.rbuf);
         self.sw = self.stream.writer(io, &self.wbuf);
         self.tr.setTimeout(timeout_ms);
-        self.conn = try Conn.initiate(gpa, io, &self.tr.interface, &self.sw.interface, sk, remote);
+        if (remote) |r| {
+            self.conn = try Conn.initiate(gpa, io, &self.tr.interface, &self.sw.interface, sk, r);
+        } else {
+            self.conn = try Conn.accept(gpa, io, &self.tr.interface, &self.sw.interface, sk);
+            self.remote = self.conn.remote_pub;
+        }
     }
 
     /// Bytes received / sent on the TCP stream so far.
