@@ -52,7 +52,7 @@ const Opts = struct {
     record_min: u64 = 64,
     /// Heal rounds before giving up (each ends when the pivot goes stale; mainnet needs more
     /// than Hoodi's one round — the deadline is the real bound).
-    max_heal_rounds: u32 = 64,
+    max_heal_rounds: u32 = 10_000,
     verbose: bool = false,
     /// Offline: build the branch records of what is stored (no network), print the local root
     /// next to the saved pivot's; 1 = then abort the transaction (the store stays as

@@ -79,6 +79,9 @@ pub const Options = struct {
     /// Move the pivot once this many distinct peers answered its root with nothing.
     stale_peers: u32 = 2,
     max_heal_rounds: u32 = 12,
+    /// End a heal round (apply + commit, then continue from the root) after this many healed
+    /// slots / deletes, so a round's changes stay well inside the memory cap.
+    heal_round_items: u64 = 3_000_000,
     max_ms: i64 = 3600_000,
     verbose: bool = false,
     /// Stop request (e.g. SIGTERM): checked wherever the deadline is; the phase returns
@@ -1068,11 +1071,16 @@ pub const Syncer = struct {
         s.heal_codes.clearRetainingCapacity();
         const p = s.pivot.?;
         try s.heal_queue.append(s.gpa, .{ .storage = null, .path = "", .ref = .{ .hash = p.root } });
+        const round_start = s.st.heal_slots + s.st.heal_deletes;
         var pend: std.ArrayList(HealReq) = .empty;
         defer pend.deinit(s.gpa);
         while (s.heal_queue.items.len > 0 or pend.items.len > 0 or s.inflight.count() > 0 or s.codes.items.len > 0) {
             if (s.over(deadline)) return if (s.cancelled()) error.Interrupted else error.Timeout;
             if (s.pivotStale()) break; // apply what we have; the next round uses a new pivot
+            // Bounded rounds: the changes of one round are held in memory and applied in one go
+            // (mainnet 11-08: a 13.5 M-slot round was OOM-killed under the 24 GB cap while
+            // applying); stop, apply and commit, and continue in the next round.
+            if (s.st.heal_slots + s.st.heal_deletes - round_start >= s.opts.heal_round_items) break;
             // Compare queued items locally (embedded nodes are processed right away).
             var budget: usize = 4096;
             while (s.heal_queue.items.len > 0 and budget > 0 and pend.items.len < 8 * s.opts.trie_batch) : (budget -= 1) {
@@ -1906,9 +1914,13 @@ test "snap sync: pipelined requests (3 per peer): root exact, then a pivot move 
     try testing.expectEqual(@as(u64, 0), st1.bad);
     const b = try TState.mutate(a, ar, prng.random());
     const st2 = try runSyncPipelined(gpa, &.{ a, b }, 20, o, true, 3, false);
-    // Records built offline after the download (snap/built), then healing in the same store.
-    const st4 = try runSyncPipelined(gpa, &.{ a, b }, 20, o, true, 2, true);
-    try testing.expect(st4.heal_rounds >= 1);
+    // Records built offline after the download (snap/built), then healing in small committed
+    // rounds (`heal_round_items`): many rounds, each durable, root exact at the end.
+    var o4 = o;
+    o4.heal_round_items = 40;
+    o4.max_heal_rounds = 500;
+    const st4 = try runSyncPipelined(gpa, &.{ a, b }, 20, o4, true, 2, true);
+    try testing.expect(st4.heal_rounds >= 3 and st4.heal_commits >= 3);
     try testing.expect(st2.pivots >= 2 and st2.max_pipelined >= 2);
     // Depth 1 never has two out at one peer.
     const st3 = try runSync(gpa, &.{a}, std.math.maxInt(u32), o, false);
