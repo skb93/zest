@@ -91,7 +91,13 @@ mainnet last, and mainnet only as a non-validating follower.
 - [ ] Resource limits / DoS: request size, peer limits, tx pool caps, RPC timeouts
 
 ## P7 — Conformance + live trials (need Sam's OK: they run Docker / extra services on this host)
-- [ ] Hive simulators (engine, rpc-compat, devp2p, consensus) — Hive runs clients in Docker
+- [~] Hive simulators — 11-09 agent 39: client definition `hive/clients/zest/` + `zest import` + inbound devp2p
+      (`--p2p.listen`, `--networkid`) + fcU V2 / getPayload V2–V3; EEST v21.0.2 consume-engine 2,805 / 2,805 (sampled: all Osaka EIP tests,
+      Shanghai, Cancun/Prague EIP subsets, BPO1/2, transitions), consume-rlp 550 / 550, devp2p eth 13 / 13 block-serving
+      tests, engine-cancun 122 / 150 first run (+ fixes); 5 zest bugs fixed (blobsBundle, BlockRangeUpdate, re-sent
+      payload, invalid-tx latestValidHash, genesis extraData)
+      (HANDOFF "Hive (P7)"). Open: consume-enginex at scale, devp2p tx/blob gossip, snap/1 serving,
+      Engine API V1 (Paris), an EEST exception mapper for zest; rpc-compat needs pre-merge execution
 - [ ] zest + a Hoodi consensus client, following head for ≥ 7 days (no validator keys)
 - [ ] Mainnet non-validating follower (after snap sync), side by side with reth
 
