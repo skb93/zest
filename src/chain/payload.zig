@@ -412,7 +412,12 @@ pub fn newPayloadIn(gpa: Allocator, block_ar: Allocator, ar: Allocator, cfg: *co
                 st.rollbackBlock() catch {};
                 return error.OutOfMemory;
             },
-            error.StateStore => return error.StateStore,
+            error.StateStore => {
+                // Not a verdict (disk: a bytecode missing from the store; witness: an
+                // unprovable read): leave the state as it was before the block.
+                st.rollbackBlock() catch {};
+                return error.StateStore;
+            },
             else => {},
         }
         st.rollbackBlock() catch |re| {

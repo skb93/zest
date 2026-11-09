@@ -248,6 +248,31 @@ test "sync: CL targets beyond our chain — SYNCING, backfill from peers (hash w
     try testing.expectEqualStrings("0x12d", (try call(ar, h, "eth_blockNumber", "[]")).string);
     try testing.expectEqual(sync.State.synced, drv.getState());
 
+    // A CL behind us (checkpoint-synced to an older block, or restarted): fcU to a canonical
+    // ancestor in the tree (299) and to one below the tree's root (3) — VALID, nothing moves
+    // (no unwind: the state stays at 301, no sync job), like geth. Then our head again: VALID.
+    {
+        n.enter();
+        const base_number = n.tree.header(n.tree.base).?.number;
+        const in_tree = n.tree.get(c.blocks[299].header.hash) != null;
+        n.leave();
+        try testing.expect(in_tree and base_number > 3 and base_number < 299);
+    }
+    try testing.expectEqualStrings("VALID", try fcu(ar, h, c.blocks[299].header.hash));
+    try testing.expectEqualStrings("VALID", try fcu(ar, h, c.blocks[3].header.hash));
+    try testing.expectEqual(@as(usize, 2), n.stats.old_head);
+    try testing.expectEqualStrings("0x12d", (try call(ar, h, "eth_blockNumber", "[]")).string);
+    {
+        n.enter();
+        defer n.leave();
+        try testing.expectEqualSlices(u8, &c.blocks[301].header.hash, &n.tree.head);
+        try testing.expectEqualSlices(u8, &c.blocks[301].header.hash, &n.tree.at);
+    }
+    try testing.expect(drv.job == null);
+    try testing.expectEqual(@as(u64, 2), drv.stats.jobs_done);
+    try testing.expectEqualStrings("VALID", try fcu(ar, h, c.blocks[301].header.hash));
+    try testing.expectEqual(@as(usize, 2), n.stats.old_head);
+
     // A block below the tree's root (pruned from memory by the pipeline's finalization) is
     // served from the chain DB.
     const b3 = try call(ar, h, "eth_getBlockByNumber", "[\"0x3\",false]");
@@ -276,4 +301,162 @@ test "sync: CL targets beyond our chain — SYNCING, backfill from peers (hash w
     // eth_getBlockByNumber for a block below the tree's root (pruned by the pipeline's
     // finalization) comes from the chain DB.
     try testing.expect(n.tree.get(c.blocks[3].header.hash) == null);
+}
+
+/// A snap/1 peer that serves one bytecode (when `serve` is set; else empty answers).
+const CodePeer = struct {
+    code: []const u8,
+    serve: std.atomic.Value(bool) = .init(false),
+    asked: std.atomic.Value(u32) = .init(0),
+
+    fn handler(self: *CodePeer) testpeer.SnapHandler {
+        return .{ .ctx = self, .f = handle };
+    }
+
+    fn handle(ctx: *anyopaque, ar: std.mem.Allocator, code: u64, payload: []const u8) anyerror!?testpeer.SnapAnswer {
+        const self: *CodePeer = @ptrCast(@alignCast(ctx));
+        const q = try p2p.snap.decodeRequest(ar, code, payload);
+        switch (q.req) {
+            .byte_codes => |r| {
+                _ = self.asked.fetchAdd(1, .monotonic);
+                var out: std.ArrayList([]const u8) = .empty;
+                const h = P.keccak(self.code);
+                if (self.serve.load(.acquire)) for (r.hashes) |x| if (std.mem.eql(u8, &x, &h)) try out.append(ar, self.code);
+                return .{ .code = p2p.snap.Code.byte_codes, .payload = try p2p.snap.encodeBytesResponse(ar, q.id, out.items) };
+            },
+            else => return null,
+        }
+    }
+};
+
+/// Under the node lock: delete bytecode `h` from the store and forget the state's caches.
+fn deleteCode(n: *engine.Node, db: *statedb.Db, st: *State, h: *const Hash) !void {
+    n.enter();
+    defer n.leave();
+    const t = try db.writeTxn();
+    _ = try t.del(db.code, h, null);
+    try db.commitWrites();
+    st.dropCaches();
+}
+
+fn waitTree(n: *engine.Node, hash: Hash) !void {
+    const deadline = nowMs() + 60_000;
+    while (nowMs() < deadline) {
+        n.enter();
+        const have = n.tree.get(hash) != null;
+        n.leave();
+        if (have) return;
+        try testing.io.sleep(.fromMilliseconds(20), .awake);
+    }
+    return error.Timeout;
+}
+
+test "sync: a store missing a bytecode — SYNCING (never INVALID), fetched by GetByteCodes, then VALID (Engine API and pipeline)" {
+    // Mainnet 11-09: the snap-synced store lacked a bytecode and the node panicked in
+    // State.loadCode on EXTCODESIZE. The two request contracts' code (0x00) is deleted from
+    // the store; every block's system calls need it.
+    const gpa = testing.allocator;
+    @import("log.zig").setLevel(.err);
+    defer @import("log.zig").setLevel(.info);
+    var c = try TestChain.init(30);
+    defer c.deinit();
+    var pchain = try testpeer.Chain.fromBlocks(gpa, c.rlps[0..31]);
+    defer pchain.deinit();
+    var cp: CodePeer = .{ .code = &.{0x00} };
+    const code_hash = P.keccak(cp.code);
+    var servers: [2]*testpeer.Server = undefined;
+    for (&servers, 0..) |*s, i| s.* = try testpeer.Server.start(gpa, testing.io, &pchain, .{ .snap = cp.handler() }, @intCast(0xc0 + i));
+    defer for (servers) |s| s.stop();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    var db = try statedb.Db.open(gpa, path, .{ .record_min = 2, .ref_min = 2, .threads = 1, .lmdb = .{ .no_sync = true, .map_size = 1 << 30 } });
+    defer db.close();
+    {
+        var st0 = State.init(gpa);
+        defer st0.deinit();
+        st0.attach(&db);
+        try st0.enableTracking();
+        try addRequestContracts(&st0);
+        try testing.expectEqualSlices(u8, &c.blocks[0].header.state_root, &(try st0.commitRoot()));
+        try Tree.commitBase(&st0, &c.blocks[0].header);
+    }
+    {
+        const t = try db.writeTxn();
+        try testing.expect(try t.del(db.code, &code_hash, null));
+        try db.commitWrites();
+    }
+    var st = State.init(gpa);
+    defer st.deinit();
+    st.attach(&db);
+    try st.enableTracking();
+    const n = try engine.Node.openDisk(gpa, testing.io, test_spec, &st, .{});
+    defer n.destroy();
+    const h = n.handler();
+    const pl = try pipeline.Pipeline.init(gpa, testing.io, &n.spec, &n.tree, .{ .queue_blocks = 16, .finalize_every = 32, .finalize_lag = 8, .chunk_blocks = 16, .lock = node_mod.pipelineLock(n), .code_hook = node_mod.pipelineCodeHook(n), .code_poll_ms = 20 });
+    defer pl.deinit();
+    try pl.start();
+    const m = try peers.Manager.init(gpa, testing.io, .{
+        .net = pchain.network(),
+        .sk = @splat(0x73),
+        .allow_private = true,
+        .dial_interval_ms = 0,
+        .dial_timeout_ms = 2000,
+        .redial_min_ms = 200,
+        .request_timeout_ms = 2000,
+        .ping_interval_ms = 1000,
+        .snap = true,
+    });
+    defer m.deinit();
+    defer m.stop();
+    for (servers) |s| _ = m.addCandidate(s.node(), 1);
+    var drv = sync.Driver.init(gpa, testing.io, n, m, pl, .{ .genesis_hash = c.blocks[0].header.hash, .skeleton_max = 150, .header_batch = 32, .body_batch = 16, .lookahead = 64, .avoid_ms = 100 });
+    drv.attach();
+    try drv.start();
+    defer drv.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+
+    // 1. Engine API: newPayload(1) needs the missing code → SYNCING (kept, the code wanted);
+    //    again → SYNCING. Once a peer serves the code: imported → VALID.
+    const np1 = try c.payloadParams(ar, 1);
+    try testing.expectEqualStrings("SYNCING", (try call(ar, h, "engine_newPayloadV4", np1)).object.get("status").?.string);
+    try testing.expectEqualStrings("SYNCING", (try call(ar, h, "engine_newPayloadV4", np1)).object.get("status").?.string);
+    try testing.expectEqual(@as(usize, 1), n.stats.codes_missing);
+    try testing.expectEqual(@as(usize, 0), n.stats.invalid);
+    try testing.expect(n.tree.get(c.blocks[1].header.hash) == null);
+    cp.serve.store(true, .release);
+    try waitTree(n, c.blocks[1].header.hash);
+    try testing.expectEqualStrings("VALID", (try call(ar, h, "engine_newPayloadV4", np1)).object.get("status").?.string);
+    try testing.expectEqualStrings("VALID", try fcu(ar, h, c.blocks[1].header.hash));
+    try testing.expectEqual(@as(usize, 1), n.stats.codes_fetched);
+    try testing.expect(cp.asked.load(.monotonic) >= 1);
+
+    // 2. Pipeline (backfill from peers): the code gone again; fcU(20) → the driver walks and
+    //    feeds 2..20; block 2 waits for the code (no failure), then the rest executes.
+    cp.serve.store(false, .release);
+    try deleteCode(n, &db, &st, &code_hash);
+    try testing.expectEqualStrings("SYNCING", try fcu(ar, h, c.blocks[20].header.hash));
+    {
+        const deadline = nowMs() + 30_000;
+        while (pl.snapshot().stats.code_waits == 0 and nowMs() < deadline) try testing.io.sleep(.fromMilliseconds(20), .awake);
+        if (pl.snapshot().stats.code_waits == 0) std.debug.print("no code wait: driver {t} stats {any}, pipeline head {d} blocks {d} failure {any}\n", .{ drv.getState(), drv.stats, pl.snapshot().head.number, pl.snapshot().stats.blocks, pl.failure() });
+        try testing.expect(pl.snapshot().stats.code_waits >= 1);
+    }
+    try testing.expect(pl.failure() == null);
+    cp.serve.store(true, .release);
+    try waitFor(n, &drv, c.blocks[20].header.hash);
+    try testing.expectEqualStrings("VALID", try fcu(ar, h, c.blocks[20].header.hash));
+    try testing.expectEqual(@as(usize, 2), n.stats.codes_fetched);
+    try testing.expectEqual(@as(usize, 0), n.stats.invalid);
+    drv.stop();
+    pl.stop();
+    n.enter();
+    defer n.leave();
+    try testing.expectEqualSlices(u8, &c.blocks[20].header.hash, &n.tree.head);
+    try testing.expectEqualSlices(u8, &c.blocks[20].header.state_root, &(try st.commitRoot()));
+    try testing.expect((try db.getCode(&code_hash)) != null);
 }

@@ -130,6 +130,17 @@ mainnet last, and mainnet only as a non-validating follower.
       converged (whole storage tries healed node by node) → root check, hand-off and following still open; DB
       `/mnt/data6/zest-mainnet/db` (197 GB). Open: storage-range re-download during healing, then hand-off + follow,
       pairing with a CL (no validator keys), the comparison with reth
+      — stage 2 (11-09): healing converged (VERIFIED at pivot 26,375,656), hand-off + follower (agent 42); then
+      (agent 43, HANDOFF 7h) the **`zest` node on that store driven by its own Lighthouse v8.3.3** (checkpoint-synced,
+      no VC / keys, outbound only): 978 blocks all VALID, zest's head = the CL's at every 5-min sample, reth
+      cross-checks (block hash, state root, WETH balance) all match; two Engine API fixes found live (fcU to an
+      ancestor unwound the state; the CL's 1-s liveness probes queued behind newPayload). Then a crash on a bytecode
+      the snapped store lacked (131 of 2.97 M code hashes; snap resume skipped saved code tasks, heal codes were not
+      persisted) → fixed: missing code = SYNCING + GetByteCodes + retry, snap fixes, `--check-codes`/`--repair`;
+      a pipeline backfill after Engine API imports hung (`resync` left the decoder cursor) → fixed. Multi-day soak running
+      (`zest-node` + `zest-cl` + `zest-soak` units; logs `/mnt/data6/zest-mainnet/soak/`). Open: newPayload p50
+      ~0.8 s / p99 ~4.5 s on two shared cores (zest CPU only ~15 %: likely cold LMDB reads), fcU about as slow
+      (suspected: `Pool.onNewHead`'s nonce read per pooled sender under the node lock — not measured), days-long results
 
 ## P8 — Hardening
 - [x] Fuzz every network-facing decoder (11-08: 12 `zest-fuzz` targets — Snappy, RLPx handshake + frames,

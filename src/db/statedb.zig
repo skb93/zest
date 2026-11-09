@@ -627,6 +627,19 @@ pub const Db = struct {
         return (try db.tx()).get(db.code, code_hash);
     }
 
+    /// Store bytecodes the state references but the store lacks (fetched from peers;
+    /// `codes[i]` must hash to `hashes[i]` — the caller checked). One committed transaction
+    /// with nothing else in it: no block, no changeset (an unwind never deletes them). Call
+    /// between blocks (no applied changes open).
+    pub fn putMissingCodes(db: *Db, hashes: []const Hash, codes: []const []const u8) !void {
+        const t = try db.writeTxn();
+        for (hashes, codes) |*h, c| t.put(db.code, h, c, lmdb.flags.nooverwrite) catch |e| switch (e) {
+            error.LmdbKeyExist => {},
+            else => return e,
+        };
+        try db.commitWrites();
+    }
+
     // ------------------------------------------------------------------
     // Merkle proofs (EIP-1186) from the flat state + branch records
     // ------------------------------------------------------------------

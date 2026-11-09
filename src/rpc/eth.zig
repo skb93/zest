@@ -419,10 +419,14 @@ pub fn eql(a: Hash, b: Hash) bool {
 }
 
 fn syncing(n: *Node, ar: Allocator) !Outcome {
-    const head = n.tree.header(n.tree.head).?.number;
-    const highest = n.sync_highest.load(.monotonic);
+    return syncingAt(ar, n.tree.header(n.tree.head).?.number, n.sync_start.load(.monotonic), n.sync_highest.load(.monotonic));
+}
+
+/// `eth_syncing` from a head number and the sync driver's start / highest block (also
+/// answered without the node lock: `engine.Node.lockFree`).
+pub fn syncingAt(ar: Allocator, head: u64, start: u64, highest: u64) Allocator.Error!Outcome {
     if (highest <= head) return .{ .result = "false" };
-    return .{ .result = try std.fmt.allocPrint(ar, "{{\"startingBlock\":\"0x{x}\",\"currentBlock\":\"0x{x}\",\"highestBlock\":\"0x{x}\"}}", .{ @min(n.sync_start.load(.monotonic), head), head, highest }) };
+    return .{ .result = try std.fmt.allocPrint(ar, "{{\"startingBlock\":\"0x{x}\",\"currentBlock\":\"0x{x}\",\"highestBlock\":\"0x{x}\"}}", .{ @min(start, head), head, highest }) };
 }
 
 fn web3Sha3(ar: Allocator, params: []const json.Value) !Outcome {

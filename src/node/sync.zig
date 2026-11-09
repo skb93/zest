@@ -88,6 +88,8 @@ pub const Stats = struct {
     bad: u64 = 0,
     empty: u64 = 0,
     timeouts: u64 = 0,
+    code_reqs: u64 = 0,
+    codes: u64 = 0,
 };
 
 const Target = struct { hash: Hash, number: ?u64 };
@@ -95,7 +97,7 @@ const Target = struct { hash: Hash, number: ?u64 };
 const tag_base: u64 = 1 << 62; // the forward downloader's tags start at 1
 
 const Req = struct {
-    kind: union(enum) { headers: Hash, bodies: []u32 },
+    kind: union(enum) { headers: Hash, bodies: []u32, codes: []Hash },
     slot: u32,
     gen: u32,
     key: peers.Id,
@@ -188,7 +190,11 @@ pub const Driver = struct {
         if (self.job) |*j| self.freeJob(j);
         if (self.dl) |*d| d.deinit();
         var it = self.inflight.valueIterator();
-        while (it.next()) |r| if (r.kind == .bodies) self.gpa.free(r.kind.bodies);
+        while (it.next()) |r| switch (r.kind) {
+            .bodies => |x| self.gpa.free(x),
+            .codes => |x| self.gpa.free(x),
+            .headers => {},
+        };
         self.inflight.deinit(self.gpa);
         self.avoid.deinit(self.gpa);
         self.done_buf.deinit(self.gpa);
@@ -248,6 +254,7 @@ pub const Driver = struct {
     // --- latest mode ---------------------------------------------------------------------
 
     fn latestStep(self: *Driver) !void {
+        try self.codeStep();
         if (self.pl.failure()) |f| {
             if (!self.fail_logged) log.err("pipeline stopped", .{ .number = f.number, .hash = f.hash, .stage = f.stage, .err = f.err });
             self.fail_logged = true;
@@ -285,6 +292,7 @@ pub const Driver = struct {
 
     fn clStep(self: *Driver) !void {
         self.mgr.tick();
+        try self.codeStep();
         const cur = self.currentTarget();
         if (self.job == null) {
             const ct = cur orelse {
@@ -349,6 +357,63 @@ pub const Driver = struct {
                 self.pl.waitDrained(50);
                 try self.drain(20);
             },
+        }
+    }
+
+    // --- bytecodes missing from the store -----------------------------------------------------
+
+    /// A snap-synced store can lack bytecodes (mainnet 11-09: a heal-round code never fetched);
+    /// a block that needs one is kept (Engine API) or waits (pipeline) while the node lists the
+    /// hash (`Node.wantCode`). Ask a snap peer for them (GetByteCodes, one request at a time);
+    /// `Node.codesArrived` checks each code against a wanted hash, stores it and imports
+    /// what waited. Unanswered hashes stay wanted and go to the next peer.
+    fn codeStep(self: *Driver) !void {
+        var it = self.inflight.valueIterator();
+        while (it.next()) |r| if (r.kind == .codes) return;
+        var want: [64]Hash = undefined;
+        self.node.enter();
+        const hs = self.node.takeMissingCodes(&want);
+        self.node.leave();
+        if (hs.len == 0) return;
+        var buf: [64]peers.PeerInfo = undefined;
+        const now = self.nowMs();
+        for (self.mgr.idlePeers(&buf)) |p| {
+            if (!p.snap or self.avoided(&p.key, now)) continue;
+            const tag = self.next_tag;
+            self.next_tag += 1;
+            const owned = try self.gpa.dupe(Hash, hs);
+            if (!self.mgr.submit(p.slot, p.gen, tag, .{ .snap = .{ .byte_codes = .{ .hashes = owned, .bytes = 2 << 20 } } })) {
+                self.gpa.free(owned);
+                continue;
+            }
+            try self.inflight.put(self.gpa, tag, .{ .kind = .{ .codes = owned }, .slot = p.slot, .gen = p.gen, .key = p.key, .started = now });
+            self.stats.code_reqs += 1;
+            return;
+        }
+    }
+
+    fn onCodes(self: *Driver, r: Req, payload: []const u8) !void {
+        defer self.gpa.free(r.kind.codes);
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const resp = p2p.snap.decodeBytesResponse(arena.allocator(), payload) catch {
+            self.stats.bad += 1;
+            self.mgr.report(r.slot, r.gen, .bad, 0);
+            return;
+        };
+        self.node.enter();
+        const n = self.node.codesArrived(resp.items) catch |e| blk: {
+            log.err("storing fetched bytecodes", .{ .err = e });
+            break :blk 0;
+        };
+        self.node.leave();
+        self.stats.codes += n;
+        if (n > 0) {
+            log.info("bytecodes fetched", .{ .stored = n, .asked = r.kind.codes.len });
+            self.mgr.report(r.slot, r.gen, .good, 0);
+        } else {
+            self.stats.empty += 1;
+            try self.avoid.put(self.gpa, r.key, self.nowMs() + self.opts.avoid_ms);
         }
     }
 
@@ -433,6 +498,7 @@ pub const Driver = struct {
                 if (self.job) |*j| if (j.phase == .bodies) return j.retry.append(self.gpa, idxs);
                 self.gpa.free(idxs);
             },
+            .codes => |hs| self.gpa.free(hs), // still wanted: asked again by `codeStep`
         }
     }
 
@@ -448,6 +514,7 @@ pub const Driver = struct {
                 return self.requeue(r);
             },
             .ok => |ok| {
+                if (r.kind == .codes) return self.onCodes(r, ok.payload);
                 const j = if (self.job) |*jj| jj else return self.requeue(r);
                 switch (r.kind) {
                     .headers => |cursor| {
@@ -461,6 +528,7 @@ pub const Driver = struct {
                         }
                         try self.onBodies(j, r, idxs, ok.payload, ok.latency_ms);
                     },
+                    .codes => unreachable,
                 }
             },
         }

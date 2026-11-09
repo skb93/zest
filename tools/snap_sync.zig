@@ -12,6 +12,14 @@
 //! our own external address; peers come from `--enrs` (EIP-1459 list, `tools/enrtree-fetch.py`)
 //! and discv4 (from the chain's bootnodes: `p2p/chains.zig`). A store remembers its chain
 //! (meta `net/genesis`): resuming with another `--chain` is refused.
+//!
+//!   zest-snap-sync --db DBDIR --chain mainnet --check-codes 1 [--repair 1 --enrs FILE --max-secs S …]
+//!
+//! Bytecode completeness of a store (the state root commits to code hashes only, so a
+//! VERIFIED store can lack bodies — mainnet 11-09): one pass over every account, the distinct
+//! code hashes without a body are counted and listed (no network). With `--repair 1` they are
+//! then fetched from snap peers (GetByteCodes, each body checked against its hash), committed,
+//! and checked again. Run it on a store no other process has open.
 
 const std = @import("std");
 const zest = @import("zest");
@@ -59,6 +67,10 @@ const Opts = struct {
     /// downloaded), 2 = commit them with the `snap/built` marker (only once every range is
     /// downloaded: the next run goes straight to healing, and the build costs no network time).
     build_only: u8 = 0,
+    /// `--check-codes 1`: list the code hashes without a body (no network); `--repair 1`: then
+    /// fetch and commit them.
+    check_codes: u8 = 0,
+    repair: u8 = 0,
 };
 
 fn buildOnly(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, db_dir: []const u8, record_min: u64, keep: bool) !void {
@@ -92,7 +104,7 @@ fn buildOnly(gpa: std.mem.Allocator, io: Io, arena: std.mem.Allocator, db_dir: [
 }
 
 fn usage() noreturn {
-    std.debug.print("usage: zest-snap-sync --db DBDIR [--chain hoodi|mainnet] [--enrs FILE] [--max-secs S ≤ 36000] [--max-dials N ≤ 1500] [--max-peers N ≤ 10] [--max-dialing N ≤ 8] [--max-nodes N] [--verbose 0|1]\n", .{});
+    std.debug.print("usage: zest-snap-sync --db DBDIR [--chain hoodi|mainnet] [--enrs FILE] [--max-secs S ≤ 36000] [--max-dials N ≤ 1500] [--max-peers N ≤ 10] [--max-dialing N ≤ 8] [--max-nodes N] [--verbose 0|1] [--check-codes 1 [--repair 1]] [--build-only 1|2]\n", .{});
     std.process.exit(2);
 }
 
@@ -159,6 +171,10 @@ pub fn main(init: std.process.Init) !void {
             o.max_heal_rounds = try std.fmt.parseInt(u32, v, 10);
         } else if (std.mem.eql(u8, a, "--record-min")) {
             o.record_min = try std.fmt.parseInt(u64, v, 10);
+        } else if (std.mem.eql(u8, a, "--check-codes")) {
+            o.check_codes = try std.fmt.parseInt(u8, v, 10);
+        } else if (std.mem.eql(u8, a, "--repair")) {
+            o.repair = try std.fmt.parseInt(u8, v, 10);
         } else if (std.mem.eql(u8, a, "--build-only")) {
             o.build_only = try std.fmt.parseInt(u8, v, 10);
         } else if (std.mem.eql(u8, a, "--verbose")) {
@@ -167,6 +183,25 @@ pub fn main(init: std.process.Init) !void {
     }
     const db_dir = o.db orelse usage();
     if (o.build_only != 0) return buildOnly(gpa, io, arena, db_dir, o.record_min, o.build_only == 2);
+    var missing: std.ArrayList(statedb.Hash) = .empty;
+    defer missing.deinit(gpa);
+    if (o.check_codes != 0) {
+        const dbz = try arena.dupeSentinel(u8, db_dir, 0);
+        var db = try statedb.Db.open(gpa, dbz, .{ .record_min = o.record_min });
+        defer db.close();
+        const t0 = nowMs(io);
+        const cc = try snap.missingCodes(&db, gpa, &missing, 10_000_000);
+        db.abort();
+        std.debug.print("check-codes: {d} accounts, {d} with code, {d} distinct code hashes, {d} without a body ({d} ms)\n", .{ cc.accounts, cc.with_code, cc.distinct, cc.missing, nowMs(io) - t0 });
+        for (missing.items, 0..) |h, k| {
+            if (k == 50) {
+                std.debug.print("  … {d} more\n", .{missing.items.len - 50});
+                break;
+            }
+            std.debug.print("  missing 0x{x}\n", .{&h});
+        }
+        if (o.repair == 0 or missing.items.len == 0) return;
+    }
     // Budgets of this host's live-network rules.
     if (o.max_attempts == 0) o.max_attempts = o.max_dials;
     if (o.max_secs > 36000 or o.max_dials > 1500 or o.max_attempts > 20_000 or o.max_attempts < o.max_dials or o.max_peers > 10 or o.max_dialing > 8 or o.dial_ms < 100 or o.redial_ms < 30_000) usage();
@@ -222,6 +257,7 @@ pub fn main(init: std.process.Init) !void {
     var s = snap.Syncer.init(gpa, io, m, &db, .{ .verbose = true, .cancel = &stop_signal, .max_heal_rounds = o.max_heal_rounds, .max_pivot_age_s = 900, .max_behind = 1024 });
     defer s.deinit();
     s.t0 = s.nowMs();
+    if (o.repair != 0) return repairCodes(&s, &db, gpa, missing.items, s.nowMs() + o.max_secs * 1000, &d, dt, m, out);
     const resumed = try s.loadProgress();
     if (!resumed) s.initTasks();
     try out.print("progress  {s}\n", .{if (resumed) "resumed from the store" else "fresh start"});
@@ -262,6 +298,25 @@ pub fn main(init: std.process.Init) !void {
     var it = m.clients.iterator();
     while (it.next()) |e| try out.print("          client {s}: sessions {d}, served {d}, bad {d}, timeouts {d}\n", .{ e.key_ptr.*, e.value_ptr.dials_ok, e.value_ptr.served, e.value_ptr.bad, e.value_ptr.timeouts });
     try out.flush();
+}
+
+/// `--repair 1`: fetch the bytecodes `missing` lists (GetByteCodes from snap peers, each body
+/// checked against its hash by the syncer), commit them, check the hashes again.
+fn repairCodes(s: *snap.Syncer, db: *statedb.Db, gpa: std.mem.Allocator, missing: []const statedb.Hash, deadline: i64, d: *Discovery, dt: std.Thread, m: *peers.Manager, out: *Io.Writer) !void {
+    try s.codes.appendSlice(gpa, missing);
+    const r = s.drainCodes(deadline);
+    s.w.commit() catch |e| std.debug.print("repair: commit failed: {s}\n", .{@errorName(e)});
+    d.stop.store(true, .release);
+    dt.join();
+    m.stop();
+    var still: usize = 0;
+    for (missing) |*h| if ((try db.getCode(h)) == null) {
+        still += 1;
+    };
+    db.abort();
+    try out.print("repair    {s}: {d} of {d} bytecodes fetched + committed, {d} still missing; {d} GetByteCodes requests, {d} bytes; empty {d}, timeouts {d}, bad {d}; dials {d}, sessions {d}\n", .{ if (r) |_| "done" else |e| @errorName(e), missing.len - still, missing.len, still, s.st.code_reqs, s.st.code_bytes, s.st.empty, s.st.timeouts, s.st.bad, m.stats.attempts, m.stats.established_total });
+    try out.flush();
+    if (still != 0) return error.CodesStillMissing;
 }
 
 // --- discovery thread --------------------------------------------------------------------

@@ -71,6 +71,19 @@ pub const Options = struct {
     /// the executor thread; `leave` must close the store's write transaction (it is bound to
     /// the thread). Without it the executor owns `tree` / `db` between `start` and `stop`.
     lock: ?Lock = null,
+    /// A block whose execution needs a bytecode the store lacks (`State.missingCode`: a
+    /// snap-synced store missing a body): instead of failing, the executor reports the hash
+    /// (`want`, called without the lock) and executes the same block again once `have` says
+    /// the code is there (polled every `code_poll_ms`; the `zest` node: its sync driver
+    /// fetches it). Without it such a block is a failure like any other.
+    code_hook: ?CodeHook = null,
+    code_poll_ms: u64 = 250,
+};
+
+pub const CodeHook = struct {
+    ctx: *anyopaque,
+    want: *const fn (ctx: *anyopaque, hash: [32]u8) void,
+    have: *const fn (ctx: *anyopaque, hash: [32]u8) bool,
 };
 
 pub const Lock = struct {
@@ -85,6 +98,8 @@ pub const Failure = struct { number: u64, hash: Hash, stage: Stage, err: anyerro
 
 pub const Stats = struct {
     blocks: u64 = 0,
+    /// Blocks that waited for a bytecode missing from the store (`Options.code_hook`).
+    code_waits: u64 = 0,
     txs: u64 = 0,
     gas: u64 = 0,
     /// Decoder thread (overlaps the executor).
@@ -152,6 +167,8 @@ pub const Pipeline = struct {
     scratch: std.heap.ArenaAllocator,
     since_fc: u64 = 0,
     stage: Stage = .decode,
+    /// Executor thread: the bytecode the last failed block lacked (`State.missingCode`).
+    missing_code: ?[32]u8 = null,
 
     /// `tree` is open on the disk store (`Tree.init` after `commitBase`, or `Tree.open`), its
     /// state at the head. Heap-allocated (threads keep a pointer).
@@ -310,6 +327,9 @@ pub const Pipeline = struct {
         if (self.queue.items.len != self.qhead or self.failed != null) return false;
         self.put_next = h.number + 1;
         self.put_hash = h.hash;
+        // The decoder too (as `rewind`): left at the old head + 1 it waited forever for a block
+        // the queue no longer starts with — a backfill after Engine API imports never ran.
+        self.dec_next = h.number + 1;
         self.exec = .{ .earliest = self.exec.earliest, .number = h.number, .hash = h.hash, .time = h.timestamp };
         return true;
     }
@@ -418,10 +438,21 @@ pub const Pipeline = struct {
             self.cond.broadcast(self.io);
             self.unlock();
             defer self.gpa.free(it.raw);
-            if (self.opts.lock) |l| l.enter(l.ctx);
-            const res = self.execOne(it);
-            if (res) |_| {} else |_| self.db.abort(); // the failed block's writes (state was rolled back already)
-            if (self.opts.lock) |l| l.leave(l.ctx);
+            var res = self.execLocked(it);
+            // A bytecode missing from the store: wait for it (the node fetches it), then again.
+            while (self.opts.code_hook != null and (if (res) |_| false else |e| e == error.StateStore)) {
+                const h = self.missing_code orelse break;
+                const hk = self.opts.code_hook.?;
+                hk.want(hk.ctx, h);
+                self.lock();
+                self.stats.code_waits += 1;
+                self.unlock();
+                while (!hk.have(hk.ctx, h)) {
+                    if (self.isStopping()) return;
+                    self.io.sleep(.fromMilliseconds(@intCast(self.opts.code_poll_ms)), .awake) catch {};
+                }
+                res = self.execLocked(it);
+            }
             res catch |e| {
                 self.lock();
                 if (self.failed == null) self.failed = .{ .number = it.number, .hash = it.hash, .stage = self.stage, .err = e };
@@ -496,6 +527,26 @@ pub const Pipeline = struct {
         errdefer self.gpa.destroy(a);
         try self.chunks.append(self.gpa, .{ .first = n, .last = n, .arena = a });
         return a.allocator();
+    }
+
+    /// `execOne` under the shared lock (if any); a failed block's writes are discarded (the
+    /// state was rolled back already).
+    fn execLocked(self: *Pipeline, it: Item) !void {
+        if (self.opts.lock) |l| l.enter(l.ctx);
+        defer if (self.opts.lock) |l| l.leave(l.ctx);
+        const res = self.execOne(it);
+        self.missing_code = null;
+        if (res) |_| {} else |_| {
+            self.db.abort();
+            self.missing_code = self.tree.st.missingCode(); // read under the lock
+        }
+        return res;
+    }
+
+    fn isStopping(self: *Pipeline) bool {
+        self.lock();
+        defer self.unlock();
+        return self.stopping;
     }
 
     fn execOne(self: *Pipeline, it: Item) !void {

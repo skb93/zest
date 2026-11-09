@@ -244,6 +244,26 @@ pub fn pipelineLock(n: *engine.Node) pipeline.Lock {
     return .{ .ctx = n, .enter = nodeEnter, .leave = nodeLeave };
 }
 
+/// The pipeline's missing-bytecode hook: the hash goes to the node's wanted list (the sync
+/// driver fetches it); the executor polls until the store has it.
+pub fn pipelineCodeHook(n: *engine.Node) pipeline.CodeHook {
+    return .{ .ctx = n, .want = codeWant, .have = codeHave };
+}
+
+fn codeWant(ctx: *anyopaque, h: [32]u8) void {
+    const n: *engine.Node = @ptrCast(@alignCast(ctx));
+    n.enter();
+    defer n.leave();
+    n.wantCode(h) catch |e| log.err("queueing a missing bytecode", .{ .err = e });
+}
+
+fn codeHave(ctx: *anyopaque, h: [32]u8) bool {
+    const n: *engine.Node = @ptrCast(@alignCast(ctx));
+    n.enter();
+    defer n.leave();
+    return n.haveCode(h);
+}
+
 // --- the node ----------------------------------------------------------------------------
 
 pub const Opened = struct {
@@ -493,6 +513,10 @@ const MetricsCtx = struct {
         const n = m.o.node;
         try metrics.counter(w, "zest_engine_new_payload_total", "engine_newPayload calls.", n.stats.new_payload);
         try metrics.counter(w, "zest_engine_forkchoice_updated_total", "engine_forkchoiceUpdated calls.", n.stats.fcu);
+        try metrics.counter(w, "zest_engine_codes_missing_total", "Bytecodes blocks needed that the store lacked.", n.stats.codes_missing);
+        try metrics.counter(w, "zest_engine_codes_fetched_total", "Missing bytecodes fetched from peers (GetByteCodes) and stored.", n.stats.codes_fetched);
+        try metrics.gauge(w, "zest_engine_codes_wanted", "Missing bytecodes still wanted.", n.missing_codes.count());
+        try metrics.counter(w, "zest_engine_forkchoice_old_head_total", "forkchoiceUpdated to a canonical ancestor of the head: VALID, nothing changed.", n.stats.old_head);
         try w.writeAll("# HELP zest_engine_payload_status_total PayloadStatus answers.\n# TYPE zest_engine_payload_status_total counter\n");
         try w.print("zest_engine_payload_status_total{{status=\"VALID\"}} {d}\nzest_engine_payload_status_total{{status=\"INVALID\"}} {d}\nzest_engine_payload_status_total{{status=\"SYNCING\"}} {d}\nzest_engine_payload_status_total{{status=\"ACCEPTED\"}} {d}\n", .{ n.stats.valid, n.stats.invalid, n.stats.syncing, n.stats.accepted });
         try w.writeAll("# HELP zest_rpc_requests_total JSON-RPC calls by method (Engine API + user port).\n# TYPE zest_rpc_requests_total counter\n");
@@ -614,7 +638,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
     node.leave(); // publishes the head
 
     // Pipeline (executor thread) on the shared tree.
-    const pl = try pipeline.Pipeline.init(gpa, io, &node.spec, &node.tree, .{ .lock = pipelineLock(node) });
+    const pl = try pipeline.Pipeline.init(gpa, io, &node.spec, &node.tree, .{ .lock = pipelineLock(node), .code_hook = pipelineCodeHook(node) });
     defer pl.deinit();
     try pl.start();
 
@@ -690,7 +714,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
             .need_from = head_n + 1,
             .need_to = head_n + 1,
             .provider = if (cfg.serve) publ.provider() else null,
-            .snap = cfg.serve,
+            .snap = true, // GetByteCodes for bytecodes the store lacks; serving only with --serve
             .snap_server = if (cfg.serve) snap_srv.server() else null,
             .txpool = if (cfg.tx_gossip) ntp.iface() else null,
         }) catch |e| {

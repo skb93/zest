@@ -341,7 +341,9 @@ pub const Syncer = struct {
         for (&s.tasks, 0..) |*tk, i| tk.* = .{ .lo = tv[i * 65 ..][0..32].*, .hi = tv[i * 65 + 32 ..][0..32].*, .done = tv[i * 65 + 64] != 0 };
         const c = try t.cursor(s.db.meta);
         defer c.close();
-        var it = try c.get(.set_range, meta_st, null);
+        // From "snap/": "snap/code/…" sorts before "snap/st/…" — starting at meta_st (as before
+        // 11-09) skipped every saved code task, so a resumed run never fetched them.
+        var it = try c.get(.set_range, "snap/", null);
         while (it) |kv| : (it = try c.get(.next, null, null)) {
             if (std.mem.startsWith(u8, kv.key, meta_st) and kv.key.len == 72 and kv.val.len == 97) {
                 try s.storage.append(s.gpa, .{ .acct = kv.key[8..40].*, .lo = kv.key[40..72].*, .sroot = kv.val[0..32].*, .from = kv.val[32..64].*, .hi = kv.val[64..96].*, .whole = kv.val[96] != 0 });
@@ -1042,6 +1044,11 @@ pub const Syncer = struct {
             root = try s.healRound(deadline);
             if (!std.mem.eql(u8, &root, &s.pivot.?.root) and s.db.pending.active) try s.persistHealRound(root);
         }
+        // The root matches; bytecodes may still be queued (a round that ended early, requests
+        // in flight at its end, tasks of an earlier run): fetch them before the base commit
+        // clears the progress keys — the trie commits to code hashes only, so the root check
+        // cannot see a missing body.
+        try s.drainCodes(deadline);
         const p = s.pivot.?;
         try s.clearProgress();
         if (s.db.pending.active) try s.db.commitBase(p.number, p.hash) else try s.db.snapCommitBase(p.number, p.hash, p.root);
@@ -1138,6 +1145,39 @@ pub const Syncer = struct {
         }
         s.inflight.clearRetainingCapacity();
         return s.applyHeal();
+    }
+
+    /// Fetch every queued bytecode (`codes`, GetByteCodes, each checked against its hash by
+    /// `onCodes`) and wait for the code requests in flight. The end of `finish`, and
+    /// `zest-snap-sync --check-codes 1 --repair 1`.
+    pub fn drainCodes(s: *Syncer, deadline: i64) !void {
+        while (s.codes.items.len > 0 or s.inflight.count() > 0) {
+            if (s.over(deadline)) return if (s.cancelled()) error.Interrupted else error.Timeout;
+            s.mgr.tick();
+            var buf: [16]peers.PeerInfo = undefined;
+            for (s.mgr.idlePeers(&buf)) |pi| {
+                if (s.codes.items.len == 0) break;
+                if (!pi.snap or s.busyPeer(pi.slot)) continue;
+                const n = @min(s.codes.items.len, s.opts.code_batch);
+                const hs = try s.gpa.dupe(Hash, s.codes.items[s.codes.items.len - n ..]);
+                s.codes.shrinkRetainingCapacity(s.codes.items.len - n);
+                var f: Inflight = .{ .slot = pi.slot, .gen = pi.gen, .key = pi.key, .root = if (s.pivot) |p| p.root else @splat(0), .sent_ms = s.nowMs(), .kind = .{ .codes = hs } };
+                if (!s.mgr.submit(pi.slot, pi.gen, s.next_tag, .{ .snap = .{ .byte_codes = .{ .hashes = hs, .bytes = s.opts.code_bytes } } })) {
+                    s.requeue(&f);
+                    s.freeKind(&f);
+                    continue;
+                }
+                s.st.code_reqs += 1;
+                try s.inflight.put(s.gpa, s.next_tag, f);
+                s.next_tag += 1;
+            }
+            s.done_buf.clearRetainingCapacity();
+            try s.done_buf.appendSlice(s.gpa, s.backlog.items);
+            s.backlog.clearRetainingCapacity();
+            try s.mgr.waitCompletions(&s.done_buf, 100);
+            for (s.done_buf.items) |c| try s.handle(c);
+            s.expire();
+        }
     }
 
     fn pathSets(ar: Allocator, rs: []const HealReq) ![]const []const []const u8 {
@@ -1282,9 +1322,11 @@ pub const Syncer = struct {
                             try s.deleteUnder(key, "", null, null);
                         } else try s.heal_queue.append(s.gpa, .{ .storage = key, .path = "", .ref = .{ .hash = acc.storage_root } });
                     }
-                    if (!std.mem.eql(u8, &acc.code_hash, &snapw.empty_code_hash)) {
-                        if (!(try s.w.hasCode(&acc.code_hash))) try s.codes.append(s.gpa, acc.code_hash);
-                    }
+                    // Persisted with the round (`snap/code/` task, same transaction as the healed
+                    // account): a code only queued in memory was lost when a run stopped after a
+                    // committed round, or when the last round ended (item cap, pivot move) with it
+                    // still queued — mainnet 11-09: the node then met an account without its code.
+                    try s.wantCode(&acc.code_hash);
                 }
             },
         }
@@ -1345,6 +1387,47 @@ pub fn buildAndMark(db: *statedb.Db, gpa: Allocator, bs: *snapshot.BuildStats) !
     try t.put(db.meta, meta_built, &r, 0);
     try db.commitWrites();
     return r;
+}
+
+pub const CodeCheck = struct {
+    accounts: u64 = 0,
+    /// Accounts with a code hash ≠ keccak("").
+    with_code: u64 = 0,
+    /// Distinct code hashes looked up.
+    distinct: u64 = 0,
+    /// Distinct code hashes without a body in the store (appended to `out`).
+    missing: u64 = 0,
+};
+
+/// Every account of the store whose code hash has no body in the code table: the distinct
+/// hashes go to `out` (`zest-snap-sync --check-codes`). The state root commits to code
+/// hashes only, so a VERIFIED snap store can still lack bodies (mainnet 11-09). One read
+/// pass over the account table (a cursor; memory: the set of distinct code hashes seen —
+/// mainnet ≈ 2.9 M). `progress_every` accounts: a progress line on stderr (0 = none).
+pub fn missingCodes(db: *statedb.Db, gpa: Allocator, out: *std.ArrayList(Hash), progress_every: u64) !CodeCheck {
+    var st: CodeCheck = .{};
+    var seen: std.AutoHashMapUnmanaged(Hash, void) = .empty;
+    defer seen.deinit(gpa);
+    const t = try db.tx();
+    const c = try t.cursor(db.acct);
+    defer c.close();
+    var it = try c.get(.first, null, null);
+    while (it) |kv| : (it = try c.get(.next, null, null)) {
+        st.accounts += 1;
+        if (progress_every != 0 and st.accounts % progress_every == 0)
+            std.debug.print("check-codes: {d} accounts, {d} with code, {d} distinct code hashes, {d} missing\n", .{ st.accounts, st.with_code, st.distinct, st.missing });
+        const a = try statedb.decodeAccount(kv.val);
+        if (std.mem.eql(u8, &a.code_hash, &snapw.empty_code_hash)) continue;
+        st.with_code += 1;
+        const g = try seen.getOrPut(gpa, a.code_hash);
+        if (g.found_existing) continue;
+        st.distinct += 1;
+        if ((try t.get(db.code, &a.code_hash)) == null) {
+            st.missing += 1;
+            try out.append(gpa, a.code_hash);
+        }
+    }
+    return st;
 }
 
 pub fn localRootOf(db: *statedb.Db, gpa: Allocator) !Hash {
@@ -1654,6 +1737,8 @@ pub const TServer = struct {
     trie_reqs: std.atomic.Value(u32) = .init(0),
     /// After this many AccountRange answers, switch to serving only the last state.
     switch_after: u32 = std.math.maxInt(u32),
+    /// Answer GetByteCodes empty (a peer that lacks the codes).
+    no_codes: std.atomic.Value(bool) = .init(false),
 
     pub fn handler(self: *TServer) testpeer.SnapHandler {
         return .{ .ctx = self, .f = handle };
@@ -1730,11 +1815,13 @@ pub const TServer = struct {
             },
             .byte_codes => |r| {
                 var out: std.ArrayList([]const u8) = .empty;
-                for (r.hashes) |h| {
-                    for (self.states) |st| if (st.codes.get(h)) |c| {
-                        try out.append(ar, c);
-                        break;
-                    };
+                if (!self.no_codes.load(.acquire)) {
+                    for (r.hashes) |h| {
+                        for (self.states) |st| if (st.codes.get(h)) |c| {
+                            try out.append(ar, c);
+                            break;
+                        };
+                    }
                 }
                 return .{ .code = snapw.Code.byte_codes, .payload = try snapw.encodeBytesResponse(ar, q.id, out.items) };
             },
@@ -1938,6 +2025,144 @@ test "snap sync: the pivot moves mid-download, healing converges on the new root
     const st = try runSync(gpa, &.{ a, b }, 20, .{ .account_bytes = 6000, .storage_bytes = 4000, .code_batch = 16, .storage_batch = 16, .stale_peers = 1 }, true);
     try testing.expect(st.pivots >= 2);
     try testing.expect(st.heal_accounts > 0);
+}
+
+test "snap sync: bytecodes found while healing survive a stopped run and are all fetched before the base commit" {
+    // Mainnet 11-09: a VERIFIED store lacked a bytecode (the node panicked on EXTCODESIZE):
+    // codes of healed accounts were only queued in memory — lost when a run stopped after a
+    // committed round, or when the last round ended early with them queued. Here: the pivot
+    // moves (new contracts arrive by healing, in committed 40-item rounds) while the peers
+    // answer GetByteCodes empty; the first run must not finish (codes outstanding) — it stops
+    // at its deadline — and a second run on the store must end with every code present.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(34);
+    const a = try TState.random(ar, prng.random(), 1500, 3000);
+    const b = try TState.mutate(a, ar, prng.random());
+    const states = [_]*const TState{ a, b };
+
+    var chain = try testpeer.Chain.init(gpa, 20);
+    defer chain.deinit();
+    var srv: TServer = .{ .states = &states, .switch_after = 20 };
+    var servers: [2]*testpeer.Server = undefined;
+    for (&servers, 0..) |*sv, i| sv.* = try testpeer.Server.start(gpa, io, &chain, .{ .snap = srv.handler() }, @intCast(0x91 + i));
+    defer for (servers) |sv| sv.stop();
+    var cfg: peers.Config = .{ .net = chain.network(), .sk = @splat(0x6b), .allow_private = true, .dial_interval_ms = 0, .dial_timeout_ms = 2000, .request_timeout_ms = 2000, .snap = true, .require_snap = true };
+    cfg.redial_min_ms = 300;
+    const m = try peers.Manager.init(gpa, io, cfg);
+    defer m.deinit();
+    defer m.stop();
+    for (servers) |sv| _ = m.addCandidate(sv.node(), 1);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [256]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0) catch unreachable;
+    var db = try statedb.Db.open(gpa, path, .{ .record_min = 8, .threads = 1 });
+    defer db.close();
+    var pivots: [2]Pivot = undefined;
+    for (&states, 0..) |st, i| pivots[i] = .{ .number = 100 + i * 50, .hash = @splat(@intCast(0xb0 + i)), .root = st.root };
+    var seq: PivotSeq = .{ .pivots = &pivots, .server = &srv };
+    const o: Options = .{ .account_bytes = 6000, .storage_bytes = 4000, .code_batch = 16, .storage_batch = 16, .stale_peers = 1, .heal_round_items = 40, .max_heal_rounds = 500, .pivot_fn = .{ .ctx = &seq, .f = PivotSeq.f } };
+
+    // Run 1: download (codes served), then heal with the codes withheld.
+    {
+        var s = Syncer.init(gpa, io, m, &db, o);
+        defer s.deinit();
+        s.t0 = s.nowMs();
+        s.initTasks();
+        try s.download(s.nowMs() + 60_000);
+        srv.no_codes.store(true, .release);
+        try testing.expectError(error.Timeout, s.finish(s.nowMs() + 4_000));
+        try testing.expect(s.st.heal_commits >= 1);
+        db.abort(); // the round in progress is not durable
+    }
+    // Run 2 (a restart): resumes from the store; the codes are served again.
+    srv.no_codes.store(false, .release);
+    var s = Syncer.init(gpa, io, m, &db, o);
+    defer s.deinit();
+    s.t0 = s.nowMs();
+    try testing.expect(try s.loadProgress());
+    const deadline = s.nowMs() + 60_000;
+    try s.download(deadline);
+    const p = try s.finish(deadline);
+    try testing.expectEqual(b.root, p.root);
+    try testing.expectEqual(b.root, (try db.getHead()).?.state_root);
+    var n_code: usize = 0;
+    for (b.accounts) |acc| {
+        if (std.mem.eql(u8, &acc.code_hash, &snapw.empty_code_hash)) continue;
+        n_code += 1;
+        try testing.expect((try db.getCode(&acc.code_hash)) != null);
+    }
+    try testing.expect(n_code > 0);
+    // The store-wide check agrees: nothing missing.
+    var miss: std.ArrayList(Hash) = .empty;
+    defer miss.deinit(gpa);
+    const cc = try missingCodes(&db, gpa, &miss, 0);
+    try testing.expectEqual(@as(u64, 0), cc.missing);
+    try testing.expect(cc.with_code >= n_code);
+
+    // Repair (`zest-snap-sync --check-codes 1 --repair 1`): two bodies deleted from the finished
+    // store are found by `missingCodes`, fetched by `drainCodes`, committed.
+    {
+        const t = try db.writeTxn();
+        var k: usize = 0;
+        for (b.accounts) |acc| {
+            if (k == 2) break;
+            if (std.mem.eql(u8, &acc.code_hash, &snapw.empty_code_hash)) continue;
+            if (try t.del(db.code, &acc.code_hash, null)) k += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), k);
+        try db.commitWrites();
+    }
+    miss.clearRetainingCapacity();
+    try testing.expectEqual(@as(u64, 2), (try missingCodes(&db, gpa, &miss, 0)).missing);
+    var r = Syncer.init(gpa, io, m, &db, o);
+    defer r.deinit();
+    r.t0 = r.nowMs();
+    try r.codes.appendSlice(gpa, miss.items);
+    try r.drainCodes(r.nowMs() + 30_000);
+    try r.w.commit();
+    miss.clearRetainingCapacity();
+    try testing.expectEqual(@as(u64, 0), (try missingCodes(&db, gpa, &miss, 0)).missing);
+    try testing.expectEqual(@as(u64, 2), r.st.codes);
+}
+
+test "snap: missingCodes finds the accounts' code hashes without a body" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [256]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0) catch unreachable;
+    var db = try statedb.Db.open(gpa, path, .{ .record_min = 8, .threads = 1 });
+    defer db.close();
+    const have = "present code";
+    const h_have = keccak(have);
+    const h_gone = keccak("absent code");
+    var changes: [4]statedb.AccountChange = undefined;
+    for (&changes, 0..) |*ch, i| {
+        var k: Hash = @splat(0);
+        k[0] = @intCast(i + 1);
+        ch.* = .{ .key = k, .account = .{ .nonce = 1, .balance = 1, .code_hash = switch (i) {
+            0 => snapw.empty_code_hash,
+            1, 2 => h_gone, // two accounts, one missing hash
+            else => h_have,
+        } } };
+    }
+    changes[3].code = have;
+    _ = try db.apply(&changes);
+    try db.commit();
+    var miss: std.ArrayList(Hash) = .empty;
+    defer miss.deinit(gpa);
+    const cc = try missingCodes(&db, gpa, &miss, 0);
+    try testing.expectEqual(@as(u64, 4), cc.accounts);
+    try testing.expectEqual(@as(u64, 3), cc.with_code);
+    try testing.expectEqual(@as(u64, 2), cc.distinct);
+    try testing.expectEqual(@as(u64, 1), cc.missing);
+    try testing.expectEqualSlices(u8, &h_gone, &miss.items[0]);
 }
 
 test {
