@@ -1694,6 +1694,10 @@ Paris→Shanghai transition, auth, rpc-compat, Frontier…London EEST forks, Par
 `--verify-root --witness` 21,667 / 21,667; enginetest Osaka `--verify-root --negative` 21,686 / 21,686 (49,768
 negative copies); buildtest 21,686; rpcreplay 21,686 (+ `zest-engine` 20 cases); zest-nodetest SIGKILL 6 / 6;
 zest-import mainnet-50 ok 50; no listeners left.
+**After merging main ddcb123** (one builder implementation: main's, plus this branch's Shanghai/Cancun builder test;
+fcU V2 / getPayload V2–V3 / re-send / LVH fixes next to main's getBlobs V1–V3, poolForkchoice, debug + ws): unit
+243 / 243; blocktest witness 21,667; enginetest negative 21,686; buildtest `--synthetic-blobs` 21,686; rpcreplay 21,686;
+nodetest SIGKILL 6 / 6 (port base 49450); rpctest 21,686 (port base 49400); zest-subtest rc 0 (22,889 forkchoice updates, newHeads 22,889, logs 1,951 = the expected sequences and = eth_getFilterChanges); import ok 50; 0 zmm.
 How to rerun: `run-sim.sh NAME --sim <sim> --config zest-local.yaml --client zest --sim.parallelism 1 --sim.limit …`
 (EELS: `--sim.buildarg tag=v21.0.2 --sim.buildarg disable_strict_exception_matching=zest`; devp2p: the config
 file also has `- simulator: devp2p` / `dockerfile: zest`).
