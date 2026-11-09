@@ -808,7 +808,8 @@ pub const Node = struct {
             // The attributes structure of the other version (V3 without parentBeaconBlockRoot,
             // V2 with one) is invalid payload attributes, -38003, before the fork check (what
             // hive's engine-cancun suite expects, like geth).
-            if (version < 3 and params[1] == .object and params[1].object.get("parentBeaconBlockRoot") != null)
+            // (`"parentBeaconBlockRoot": null` counts as absent: hive's CL mocker sends V2 that way.)
+            if (version < 3 and params[1] == .object) if (params[1].object.get("parentBeaconBlockRoot")) |br| if (br != .null)
                 return .fail(rpc.invalid_payload_attributes);
             const a = parseAttributes(ar, params[1], version >= 3) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1293,6 +1294,12 @@ test "engine: Shanghai (fcU V2 → getPayloadV2 → newPayloadV2) and Cancun (V3
         // The other version with its own structure: wrong fork; with the other structure: -38003.
         try testing.expectEqual(@as(i64, -38005), try S.code(ar, h, bad_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, if (fork == .shanghai) a3 else a2 })));
         try testing.expectEqual(@as(i64, -38003), try S.code(ar, h, good_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, if (fork == .shanghai) a3 else a2 })));
+        if (fork == .shanghai) {
+            // V2 with `"parentBeaconBlockRoot": null` (hive's CL mocker) is the V2 structure.
+            const a2null = "{\"timestamp\":\"0x3f5\",\"prevRandao\":\"" ++ z ++ "\",\"suggestedFeeRecipient\":\"0x00000000000000000000000000000000000000fe\",\"withdrawals\":[],\"parentBeaconBlockRoot\":null}";
+            const rn = try S.call(ar, h, good_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, a2null }));
+            try testing.expect(rn.object.get("payloadId").? == .string);
+        }
         const r = try S.call(ar, h, good_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, good_a }));
         const idp = try std.fmt.allocPrint(ar, "[\"{s}\"]", .{r.object.get("payloadId").?.string});
         const gp_v: []const u8 = if (fork == .shanghai) "engine_getPayloadV2" else "engine_getPayloadV3";
