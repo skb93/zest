@@ -312,6 +312,20 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    mainnet-glam now 199 / 199).
    Unit test "CALL reads its target only after …" (both mutations — old order, delegate charged after
    its read — fail it). Other account-reading ops (BALANCE, EXTCODE*, SELFDESTRUCT) already charge first.
+   **Transient-storage revert (11-09, mainnet 26375986, CONSENSUS bug in every mode):** the journal unwind
+   of a TSTORE did `transient.getPtr(slot).?.* = prev`, but an entry of the same slot unwound before it with
+   `prev == 0` had already *removed* the slot. tx 0 (0x Settler, 0xaddc26a3…): parent holds lock k = A, a
+   reverted self-call writes k = 0, k = B, k = 0; unwinding the third put B back, the second removed k, the
+   first unwrapped a null `getPtr` — in ReleaseFast A was written into another slot (the re-entrancy key
+   0xcd1e95…), the parent's next TLOAD saw its own address there and reverted → tx 0 failed (944,266 gas vs
+   2,299,490 ok) → `InvalidGasUsed`. Now `put`. UB, so the outcome depends on the hash map's layout: the
+   disk-mode follower happened to accept the block (head 26375985 → 26375986 in `follow-a42.log`), the
+   fresh witness state did not. Unit test "revert: a transient slot set to 0, re-set, …" (old code: null-
+   unwrap panic in Debug). Debug aid: `zest-import --tx-gas` (per-tx gas/status/logs to stderr, diff against
+   `eth_getBlockReceipts`) and `--trace-tx <i> call|struct <out.json>` (diff against reth's
+   `debug_traceBlockByNumber` callTracer; reth's `debug_traceTransaction` answers "transaction not found":
+   its tx-hash index is pruned). Any `getPtr(..).?` in `State.revert` must be backed by an invariant that no
+   later-recorded entry removes the key (`.created` is recorded at insertion, so it is unwound last).
    **5b (open): full-state import** into the disk store, using `State.attach(db)`.
    Needs: a head/genesis bootstrap (no snap yet → start from a small chain or a state export; load it
    with `apply` + `Db.commitBase(number, hash)`, which writes no changesets), cache eviction smarter than

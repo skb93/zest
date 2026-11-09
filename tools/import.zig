@@ -4,7 +4,8 @@
 //! Each block's rules come from the built-in `chain.spec.mainnet` by its
 //! timestamp; `config.json` is only a cross-check of that spec (`checkEthConfig`).
 //!
-//!   zest-import [--verbose] [--repeat N] [--check-preload] <dir-or-file.json>...
+//!   zest-import [--verbose] [--repeat N] [--check-preload] [--tx-gas]
+//!               [--trace-tx <index> call|struct <out.json>] <dir-or-file.json>...
 //!
 //! `--repeat N` executes each block N times, each on a fresh state, and reports
 //! the fastest run (for profiling execution alone). `--check-preload` also
@@ -14,6 +15,10 @@
 //! receipts: `chaindb.putBlock`, one committed transaction per block, fsync
 //! on) in a fresh store there and reports the write time and the bytes per
 //! block of each chain table (the per-block overhead of the chain store).
+//!
+//! `--tx-gas` / `--trace-tx` first replay the block's transactions on a separate
+//! fresh state (per-tx gas to stderr; one transaction's callTracer or struct
+//! log to a file) for diffing against a reference client's receipts / traces.
 //!
 //! For each block: index the witness nodes and bytecode by hash, start a state
 //! whose tries are partial tries at the parent's state root, then run the
@@ -53,6 +58,16 @@ pub fn main(init: std.process.Init) !void {
             repeat = try std.fmt.parseInt(usize, args[ai], 10);
         } else if (std.mem.eql(u8, a, "--check-preload")) {
             check_preload = true;
+        } else if (std.mem.eql(u8, a, "--tx-gas")) {
+            tx_gas = true;
+        } else if (std.mem.eql(u8, a, "--trace-tx")) {
+            ai += 1;
+            trace_tx = try std.fmt.parseInt(usize, args[ai], 10);
+            ai += 1;
+            trace_struct = std.mem.eql(u8, args[ai], "struct");
+            if (!trace_struct and !std.mem.eql(u8, args[ai], "call")) return error.BadTracer;
+            ai += 1;
+            trace_out = args[ai];
         } else if (std.mem.eql(u8, a, "--chain-db")) {
             ai += 1;
             const db = try arena.create(zest.db.statedb.Db);
@@ -503,6 +518,54 @@ const SlotWalk = struct {
 /// code, proven-absent accounts and zero slots without error, and a hard read
 /// error exactly where the preload found the key unprovable.
 var check_preload = false;
+/// `--tx-gas`: print every transaction's gas used, cumulative gas, status and log count.
+var tx_gas = false;
+/// `--trace-tx <index> call|struct <out.json>`: write that transaction's callTracer / struct log.
+var trace_tx: ?usize = null;
+var trace_struct = false;
+var trace_out: []const u8 = "";
+
+/// The debug run of `--tx-gas` / `--trace-tx` on its own fresh witness-mode state.
+fn debugTxs(io: std.Io, ar: Allocator, cfg: *const blk.Config, nodes: *const mpt.NodeMap, codes: *const zest.evm.state.CodeMap, root: P.Hash, block: *const blk.Block, hashes: []const P.Hash, lowest: u64) !void {
+    const gpa = std.heap.smp_allocator;
+    var st = State.init(gpa);
+    defer st.deinit();
+    try st.enableWitnessTracking(root, nodes, codes);
+    const env = try zest.chain.trace.blockStart(gpa, ar, cfg, &st, block, hashes, lowest);
+    var cum: u64 = 0;
+    for (block.txs, 0..) |*d, i| {
+        if (trace_tx == i) {
+            var out: std.Io.Writer.Allocating = .init(ar);
+            var sl: zest.evm.tracer.StructLogger = .{ .ar = ar };
+            var ct: zest.evm.tracer.CallTracer = .{ .ar = ar, .cfg = .{ .with_log = true } };
+            const t = if (trace_struct) sl.tracer() else ct.tracer();
+            const o = try zest.evm.transaction.applyTraced(gpa, &st, env, &d.tx, &t);
+            if (trace_struct) try sl.writeJson(&out.writer) else try ct.writeJson(&out.writer);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = trace_out, .data = out.written() });
+            switch (o) {
+                .ok => |r| {
+                    cum += r.gas_used;
+                    if (tx_gas) std.debug.print("tx {d} gas {d} cum {d} status {} (traced)\n", .{ i, r.gas_used, cum, r.status });
+                },
+                .invalid => |e| std.debug.print("tx {d} invalid {any}\n", .{ i, e }),
+            }
+            if (!tx_gas) break;
+            continue;
+        }
+        var logs: std.ArrayList(zest.evm.state.Log) = .empty;
+        switch (try zest.evm.transaction.applyWithLogs(gpa, &st, env, &d.tx, &logs, ar)) {
+            .ok => |r| {
+                cum += r.gas_used;
+                if (tx_gas) std.debug.print("tx {d} gas {d} cum {d} status {} logs {d}\n", .{ i, r.gas_used, cum, r.status, logs.items.len });
+            },
+            .invalid => |e| {
+                std.debug.print("tx {d} invalid {any}\n", .{ i, e });
+                break;
+            },
+        }
+    }
+    if (st.read_error) |re| std.debug.print("read_error: {f}\n", .{re});
+}
 var chain_db: ?*zest.db.statedb.Db = null;
 var chain_blocks: usize = 0;
 var chain_txs: usize = 0;
@@ -703,6 +766,7 @@ fn runBlock(io: std.Io, ar: Allocator, spec: *const zest.chain.spec.ChainSpec, p
         r.err = @errorName(e);
         return r;
     };
+    if (tx_gas or trace_tx != null) try debugTxs(io, ar, cfg, &nodes, &codes, par.state_root, &block, hashes, lowest);
     // Extra timed runs, each on a fresh state (cold caches: every read is
     // proven again); the last run is the checked one.
     var best: u64 = std.math.maxInt(u64);

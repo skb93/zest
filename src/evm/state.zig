@@ -621,9 +621,13 @@ pub const State = struct {
                     s.putSlot(&a.storage, x.key, x.prev) catch @panic("OOM during revert");
                 },
                 .transient => |x| {
+                    // A later entry of the same slot with `prev == 0` (unwound
+                    // first) may have removed it: re-insert, never `getPtr(..).?`
+                    // (mainnet 26375986 tx 0: TSTORE A→0→B→0 in a reverted frame;
+                    // the null unwrap wrote A into another slot in ReleaseFast).
                     if (x.prev == 0) {
                         _ = s.transient.remove(x.slot);
-                    } else s.transient.getPtr(x.slot).?.* = x.prev;
+                    } else s.transient.put(s.gpa, x.slot, x.prev) catch @panic("OOM during revert");
                 },
                 .warm_addr => |addr| _ = s.warm_addrs.remove(addr),
                 .warm_slot => |slot| _ = s.warm_slots.remove(slot),
@@ -1166,6 +1170,40 @@ pub fn logsHash(gpa: Allocator, logs: []const Log) !Hash {
     }
     rlp.endList(&enc, m);
     return P.keccak(enc.items);
+}
+
+test "revert: a transient slot set to 0, re-set, set to 0 again in a reverted frame gets its value back" {
+    // Mainnet 26375986 tx 0 (0x Settler re-entrancy slots): the parent holds
+    // k = A and k2 = V; a reverted child writes k = 0, k = B, k = 0. Unwinding
+    // `k: B → 0` restores B, `k: 0 → B` removes k, then `k: A → 0` must put A
+    // back (it used to unwrap a null `getPtr`; in ReleaseFast A landed in k2).
+    const gpa = std.testing.allocator;
+    var s = State.init(gpa);
+    defer s.deinit();
+    const a: Address = @splat(0xad);
+    const k: u256 = 0xcdccd5c65a7d4860ce3abbe9;
+    const k2: u256 = 0xcd1e9517bb0cb8d0d5cde893;
+    try s.tstore(a, k2, 0x729e2a47);
+    try s.tstore(a, k, 0xa04c36b2);
+    const cp = s.checkpoint();
+    try s.tstore(a, k, 0);
+    try s.tstore(a, k, 0xfa461e33);
+    try s.tstore(a, k, 0);
+    try std.testing.expectEqual(@as(u256, 0), s.tload(a, k));
+    s.revert(cp);
+    try std.testing.expectEqual(@as(u256, 0xa04c36b2), s.tload(a, k));
+    try std.testing.expectEqual(@as(u256, 0x729e2a47), s.tload(a, k2));
+    // The same through two nested checkpoints (the child's own re-entrant callee).
+    const cp1 = s.checkpoint();
+    try s.tstore(a, k, 0);
+    const cp2 = s.checkpoint();
+    try s.tstore(a, k, 7);
+    try s.tstore(a, k, 0);
+    s.revert(cp2);
+    try std.testing.expectEqual(@as(u256, 0), s.tload(a, k));
+    s.revert(cp1);
+    try std.testing.expectEqual(@as(u256, 0xa04c36b2), s.tload(a, k));
+    try std.testing.expectEqual(@as(u256, 0x729e2a47), s.tload(a, k2));
 }
 
 test "syncTries: unchanged keys skipped, rollback after commitRoot restores the root" {
