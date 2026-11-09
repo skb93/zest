@@ -1417,4 +1417,20 @@ test "engine: importBlockRlp (zest import) — a built block imported as the hea
     // Receipts are served like after a newPayload import.
     try testing.expectEqual(@as(usize, 1), (try b.chain.receipts(ar, built.header.hash)).?.len);
     try testing.expectEqual(@as(usize, 1), (try b.chain.txLocations(ar, P.keccak(raw_tx))).len);
+
+    // The same payload on a chain with another chain id: its hash is right, its tx does not
+    // recover (WrongChainId) → INVALID with latestValidHash = the parent (it is known), not null.
+    var cc: builder.Chain = undefined;
+    try builder.testChain(&cc, ar, &.{sender});
+    defer cc.st.deinit();
+    const nc = try Node.create(gpa, testing.io, .{ .chain_id = 2, .forks = &osaka_only }, &cc.st, cc.genesis);
+    defer nc.destroy();
+    var pj: std.Io.Writer.Allocating = .init(ar);
+    try Node.writePayloadV(&pj.writer, &a.jobs.items[0].built, 4);
+    const ep = (try json.parseFromSliceLeaky(json.Value, ar, pj.written(), .{})).object.get("executionPayload").?;
+    const body = try std.fmt.allocPrint(ar, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV4\",\"params\":[{f},[],\"0x{x}\",[]]}}", .{ std.json.fmt(ep, .{}), &attrs.parent_beacon_block_root });
+    const resp = (try json.parseFromSliceLeaky(json.Value, ar, (try rpc.handle(ar, body, nc.handler())).?, .{})).object.get("result").?.object;
+    try testing.expectEqualStrings("INVALID", resp.get("status").?.string);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "0x{x}", .{&cc.genesis.hash}), resp.get("latestValidHash").?.string);
+    try testing.expectEqualStrings("WrongChainId", resp.get("validationError").?.string);
 }
