@@ -1783,6 +1783,55 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    21,686 (22,889 valid payloads, 49,768 negative copies); zest-nodetest 6 / 6 (12 restarts); zest-import mainnet-50
    ok 50; 0 zmm instructions in every binary.
 
+   **Engine API latency (11-09, agent 44; numbers in README Benchmarks).** Before: Lighthouse saw newPayload p50
+   735 ms / p99 3.1 s and fcU about the same. Measured first (no guessing): every newPayload / fcU now logs one
+   `info: engine phases …` line (lock wait, decode, toBlock, exec, store point reads count + time, root, commit,
+   sync wait, prefetch stats, major faults) and sums them in `zest_engine_phase_seconds_total{call,phase}`
+   (`engine.Prof`; `statedb.Db.reads`; `blk.exec_end_ns`, `pl.to_block_ns` thread-locals). Analysis script:
+   `phases.py` style percentiles over those lines. Findings and fixes:
+   (1) **fcU re-executed the block it confirmed.** Between newPayload(N) and fcU(N) the head is still N−1;
+   every gossiped tx (`NodeTxPool.add`, also `eth_sendRawTransaction`) did `tree.checkout(head)` → unwound N from
+   its changeset; the fcU then checked N out again = re-executed and re-committed it (319 ms p50), and that
+   commit's overlapped sync made the fork-choice write wait (155 ms). Now `Node.poolState`: in disk mode a working
+   state on (a descendant of) the head is left alone (pool validation against the pending payload's state: its
+   included nonces are simply "too low"). `eth.enter` serves "latest" by moving to the head only then. Test
+   "engine (disk): pool validation between a newPayload and its fcU keeps the new block …" (mutated: fails at
+   `tree.at` ≠ block). fcU p50 656 → 22 ms.
+   (2) **Fork-choice persistence never waits for a sync** (`Tree.setForkChoiceLazy`): with the previous commit's
+   overlapped `mdb_env_sync` still running (`statedb.Db.syncInFlight`), fcU changes the tree in memory only
+   (`fc_unpersisted`, `fc_prune` when the finalized block moved) and answers; the main loop
+   (`Node.flushForkChoice`, every 100 ms tick) writes it once the sync is done, shutdown flushes with `force`.
+   Crash before the flush = the store's fork choice behind the answered one, the same state as a crash between
+   newPayload and fcU (state head above the fork-choice head), which `Tree.open` already handles (nodetest kills
+   between the two 5× per run). After (1) only ~15 % of fcUs hit it (`zest_engine_forkchoice_deferred_total`).
+   (3) **Prefetch workers** (`src/chain/prefetch.zig`, `--prefetch N`, default 8; `zest-enginetest --db
+   --prefetch N` exercises it on every EEST payload): newPayload's execution was ~75 % store point reads that
+   missed the state cache *and* the page cache (2.3k per block, 0.16 ms each, strictly one at a time). Once the
+   payload is decoded (`pl.before_execute` hook), N SCHED_IDLE threads take txs from a shared counter and execute
+   them speculatively on throwaway `State`s reading the last commit through their own LMDB read txns
+   (`statedb.read_txn` thread-local; sender nonce forced, balance topped up); when the executor is past the txs
+   (`blk.on_txs_done`) they touch the branch-record paths (`Db.touchRecordPath`) of everything they loaded, which
+   the root walks read next; joined right after the root (`Armed.disarm`; p50 0.5 ms, max 385 ms once). Nothing
+   they compute is used. Isolation (same binary, `--prefetch 0`, 18:05–18:29): newPayload p50 593 vs 295 ms on
+   (exec 350 vs 149 ms, cold-read time 262 vs 54 ms, root 193 vs 110 ms): the biggest single newPayload lever.
+   (4) **Root threads 2 → 8** (`--db.threads`, `Config.db_threads`): `getCpuCount` under the 2-core affinity gave
+   2 walkers; the walks are page-fault-bound, not CPU-bound. Not A/B'd alone: root p50 244 → 193 ms with prefetch off, but
+   that window also lacked the replays of (1), so only part of it is the threads.
+   Not done / next: the remaining ~55 ms of cold point reads (prefetch is not always ahead of the executor);
+   prefetching the *next* block from the tx pool between slots; `engine_getBlobs*` still takes the node lock;
+   Lighthouse's measurement runs ~100 ms above zest's own (its HTTP/JSON + both processes on the same 2 cores).
+   Host: the soak monitor stopped zest-node + zest-cl at 15:52 on its "host swap +3 GiB" guard (the validator
+   clients' swap grew; zest has MemorySwapMax=0); restarted 16:15 with the baseline reset (`start-soak.sh 16181`).
+   Running at the end: binary `zest-node-a44` (= `bin/zest-node`, sha256 8266beea…, commit 7bd3771 + docs), defaults
+   (`--prefetch 8`, `--db.threads 8`), restarted 18:29.
+   **Gates (11-09, ReleaseFast, nice 19, cores 26,34):** `zig build test -Dvectors=…` 263 / 263 (needs a 10G cap —
+   see Gotchas); blocktest Osaka `--verify-root --witness` 21,667 / 21,667; blocktest Osaka `--db --cold
+   --verify-root --unwind` 21,667 / 21,667; enginetest Osaka `--verify-root --negative` 21,686 / 21,686; extra:
+   enginetest `--db --cold --verify-root --prefetch 4` 21,686 / 21,686 (prefetch workers on every payload);
+   zest-nodetest 6 / 6 (12 restarts; rerun with the final binary: 6 / 6); zest-import mainnet-50 ok 50 (295 Mgas/s);
+   0 zmm instructions in every binary. (blocktest / enginetest / import binaries predate the one-line `eth.enter`
+   change of 7bd3771, which they do not reach.)
+
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
      checked against execution-specs `forks/cancun` vs `forks/prague` (fork.py, transactions.py, vm/interpreter.py,
@@ -2182,6 +2231,12 @@ mismatches all InvalidBlockHash), block 2.40M (2.28M blocks re-encoded identical
 * DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).
 
 ## Gotchas
+- **Never move the working state off a pending payload for a read-mostly job** (11-09, item 7h): in disk mode a
+  `tree.checkout(head)` between newPayload(N) and fcU(N) unwinds N, and the fcU re-executes it. Use
+  `Node.poolState` (tx pool) and keep new users off the head-checkout pattern. Measure with the `engine phases`
+  log lines (fcU `checkout` must be ~0).
+- **`zig build test` needs ~6 GB peak RSS** (11-09: the snap-serving disk tests): under a 6G scope it is OOM-killed
+  ("run test stderr" + "failed command" is then the only sign); use a 10G cap.
 - **A matching state root does not mean every bytecode is there** (11-09, item 7h): the trie commits to code
   *hashes*. Check a snapped store with `zest-snap-sync --check-codes 1` (mainnet: 13 min for 431 M accounts).
   LMDB keys sort bytewise: `snap/code/…` < `snap/st/…` — a cursor over a key family starts at the common prefix.

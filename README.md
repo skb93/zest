@@ -254,6 +254,41 @@ Mainnet validators **never** point at zest until it has run on Hoodi for an exte
 
 ## Benchmarks
 
+**Live mainnet node: Engine API latency** (2026-11-09, HANDOFF 7h): `zest` on the snap-synced
+198 GB LMDB store (Samsung 980, host page cache shared with a validator ensemble, zest on 2 cores
+with CPUQuota 200 %), driven by its own Lighthouse on the same 2 cores. Lighthouse's
+`execution_layer_request_times` (bucket-interpolated) and zest's own per-call phase log
+(`engine phases …` lines; exact), each over the windows named:
+
+| | before (a43, 15:05–15:43 / zest log 15:43–15:52) | after (a44, Lighthouse 16:57–17:57 / zest log 16:25–16:57) |
+|---|---|---|
+| newPayload, Lighthouse p50 / p90 / p99 | 735 / 1,452 / 3,110 ms (n 189) | 409 / 886 / 1,725 ms (n 302) |
+| newPayload, zest p50 / p90 / p99 | 755 / 1,247 / 1,635 ms (n 41) | 295 / 525 / 758 ms (n 159) |
+| forkchoiceUpdated, Lighthouse p50 / p90 / p99 | 712 / 1,250 / 3,050 ms | 63 / 110 / 267 ms (n 311) |
+| forkchoiceUpdated, zest p50 / p90 / p99 | 656 / 962 / 1,348 ms | 22 / 37 / 92 ms |
+
+Where newPayload's time went (zest, p50, before → after): transaction execution 473 → 149 ms
+(of which store point reads that missed every cache 368 → 54 ms: 2,293 → 800 reads, 0.16 →
+0.07 ms each), state root 244 → 110 ms, tx decode + sender recovery 18 → 19 ms, commit 7 → 5 ms.
+forkchoiceUpdated: 319 ms re-executing the block it confirms (see below) → 0, 208 ms persisting
+the fork choice (of which 155 ms waiting for the payload's overlapped fsync) → 18 ms, lock wait
+84 → 0 ms. The levers, each measured on its own phase:
+
+| lever | phase it moves | effect |
+|---|---|---|
+| tx pool validates on the pending payload's state (`Node.poolState`): before, every gossiped tx between newPayload(N) and fcU(N) moved the state back to N−1 (unwinding N) and the fcU re-executed N | fcU checkout, fcU/np lock wait, fcU persist (the replay's commit started a sync the persist then waited for) | fcU p50 656 → 22 ms almost entirely |
+| deferred fork-choice persistence while a commit's sync runs (`Tree.setForkChoiceLazy`, flushed by the main loop) | fcU persist | rarely needed once the replays were gone: 9 of the first 60 fcUs deferred |
+| prefetch workers (`chain/prefetch.zig`, `--prefetch 8`): the block's txs executed speculatively in 8 SCHED_IDLE threads on read snapshots, then the record paths of what they touched | exec, root | same binary with `--prefetch 0` (18:05–18:29, n 123): newPayload zest p50 / p90 / p99 593 / 969 / 1,290 ms (Lighthouse 609 / 984 / 1,978), exec p50 350 ms (cold reads 262 ms), root 193 ms; on: 295 / 525 / 758, exec 149 (54), root 110. **Prefetch halves newPayload** |
+| state-root threads 2 → 8 (`--db.threads`; the walks are fault-bound) | root | not isolated on its own: with prefetch off the root p50 was 193 ms vs 244 ms before (different hour, 2 → 8 threads *and* no replays competing for the disk); assume part of that, not all |
+
+Caveats: the windows are different hours of mainnet (block mix, host load); the "before" zest-log
+window is only 41 blocks (the soak monitor stopped both processes at 15:52 on its host-swap guard);
+the Lighthouse "after" hour includes 38 min of gate runs on other cores of the same host; Lighthouse
+reads ~100 ms above zest's own timing (its HTTP/JSON side, both processes on the same 2 cores, and
+0.2–0.5 s bucket interpolation). `zest-import` (stateless, CPU only) is unchanged: 295 Mgas/s on
+mainnet-50. The p99 target (well under 1 s) is met by zest's own timing (758 ms) but not yet as
+Lighthouse sees it (1.7 s).
+
 **Mainnet import (stateless, from reth witnesses), 50 consecutive blocks 26,359,721–26,359,770,
 1,517 Mgas**, `taskset -c 42 zest-import --repeat 3`, best of 3 executions per block, original and
 current binaries run alternately (2026-11-07):
