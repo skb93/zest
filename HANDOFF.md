@@ -1502,6 +1502,10 @@ checked); an upstream mapper (zest's `validationError` = the Zig error name, e.g
 Out of scope (fail by design): anything with a pre-Shanghai genesis (Paris engine tests, withdrawals suite's
 Paris→Shanghai transition, auth, rpc-compat, Frontier…London EEST forks, ParisToShanghai), Amsterdam (EEST
 `for_amsterdam*`, ethtest chains after geth 854fbb8c), Engine API V1, snap serving, tx gossip.
+**Gates at 96c77bc** (taskset 26,34, nice 19): 0 zmm; unit tests (+ RLP/Trie vectors) rc 0; blocktest Osaka
+`--verify-root --witness` 21,667 / 21,667; enginetest Osaka `--verify-root --negative` 21,686 / 21,686 (49,768
+negative copies); buildtest 21,686; rpcreplay 21,686 (+ `zest-engine` 20 cases); zest-nodetest SIGKILL 6 / 6;
+zest-import mainnet-50 ok 50; no listeners left.
 How to rerun: `run-sim.sh NAME --sim <sim> --config zest-local.yaml --client zest --sim.parallelism 1 --sim.limit …`
 (EELS: `--sim.buildarg tag=v21.0.2 --sim.buildarg disable_strict_exception_matching=zest`; devp2p: the config
 file also has `- simulator: devp2p` / `dockerfile: zest`).
