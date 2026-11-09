@@ -97,8 +97,11 @@ mainnet last, and mainnet only as a non-validating follower.
 - [ ] Hive simulators (engine, rpc-compat, devp2p, consensus) — Hive runs clients in Docker
 - [ ] zest + a Hoodi consensus client, following head for ≥ 7 days (no validator keys)
 - [~] Mainnet non-validating follower (after snap sync), side by side with reth — stage 1 (11-08, agent 37, HANDOFF 7f):
-      snap-sync the mainnet state from mainnet peers, hand-off, follow the head without a CL; DB `/mnt/data6/zest-mainnet/db`
-      (see 7f for what was reached). Open: pairing with a CL (no validator keys), the comparison with reth
+      snap-sync the mainnet state from mainnet peers, hand-off, follow the head without a CL. Reached in the 10 h budget: the
+      whole state downloaded (431 M accounts, 1.58 B slots, 2.88 M codes) + records built, healing resumable but not
+      converged (whole storage tries healed node by node) → root check, hand-off and following still open; DB
+      `/mnt/data6/zest-mainnet/db` (197 GB). Open: storage-range re-download during healing, then hand-off + follow,
+      pairing with a CL (no validator keys), the comparison with reth
 
 ## P8 — Hardening
 - [x] Fuzz every network-facing decoder (11-08: 12 `zest-fuzz` targets — Snappy, RLPx handshake + frames,

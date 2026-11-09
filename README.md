@@ -217,8 +217,10 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    mainnet bootnodes and DNS list (`all.mainnet.ethdisco.net`), the ENR filter, Status and genesis check per chain; a
    store is bound to its chain (meta `net/genesis`). Mainnet-scale fixes: pivot = second-highest announced head with a
    header ≤ 15 min old (stuck nodes 18 days behind agreed on an old pivot), stuck peers dismissed, only empty account
-   answers move the pivot, 2 pipelined requests per peer, a distinct-node dial budget with redials. **Live mainnet
-   snap sync: HANDOFF 7f.**
+   answers move the pivot, 2 pipelined requests per peer, a distinct-node dial budget with redials, heal rounds
+   bounded + committed. **Live mainnet (11-08): the full state downloaded from mainnet peers in 3.8 h (431 M accounts,
+   1.58 B storage slots, 2.88 M codes; 182 GB), records built offline (77 min); healing resumable but not converged
+   within the 10 h budget — no root check / hand-off / following yet (HANDOFF 7f).**
    Next: fork choice from a consensus client (engine API) instead of "what two peers serve", header skeleton, tx
    gossip, an inbound listener.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).

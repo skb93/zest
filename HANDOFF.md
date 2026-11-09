@@ -1290,8 +1290,8 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    |---|---|
    | `p2p/mainnet.zig` | mainnet devp2p parameters: network id 1, genesis, `forkid.mainnet` schedule, genesis TD 2^34, bootnodes = go-ethereum `params/bootnodes.go` `MainnetBootnodes` (5 EF NodeOps ENRs kept verbatim + decoded, 4 legacy enodes), DNS list `enrtree://AKA3…@all.mainnet.ethdisco.net` (geth `KnownDNSNetwork`); tests: the decoded table = the ENRs (zest's own `enr.decodeText`), genesis-only fork id `0xfc64ec04`/next 1,150,000 (EIP-2124), today's `0x07c9462e` accepted both ways, Hoodi ids are not mainnet hashes and vice versa |
    | `p2p/chains.zig` | `Chain` = one descriptor per network (name, chain/network id, genesis, fork schedule, genesis TD, bootnodes, DNS tree, execution `ChainSpec`, `from_genesis`); `hoodi_chain`, `mainnet_chain`, `byName`; `net()` (Status), `matches()` (ENR `eth` filter = `forkid.isChainHash`); test: p2p ForkID = spec ForkID at every fork of both chains |
-   | `tools/snap_sync.zig`, `tools/p2p_sync.zig` (+) | `--chain hoodi\|mainnet` (default Hoodi: every Hoodi command line unchanged); every former `hoodi.*` use (Status, ENR filter, bootnodes, genesis check, banner) goes through the chain; mainnet opens only a snap-synced store (`from_genesis = false`: no genesis.json, the built-in spec). SIGINT/SIGTERM = clean stop (progress committed / pipeline drained, summary printed; a second signal exits). Dial budget split: `--max-dials` = distinct nodes, `--max-attempts` = connects incl. redials, `--redial-ms` / `--max-backoff-ms` (too_many_peers backoff); snap: `--dial-ms`, `--slow-dial-ms`, `--slow-after`, `--pipeline`, `--max-heal-rounds` (default 64); p2p_sync: `--handoff-dials` |
-   | `sync/snap.zig` (+) | `bindChain` (meta `net/genesis`: a store belongs to one chain; stores from before the key are Hoodi's); pivot rules for a real network: `robustHead` (second-highest announced head: one peer cannot set the pivot), `pivotFresh` (`max_pivot_age_s`: header timestamp vs wall clock), peers proven stuck (their head ≈ a rejected old header, or > `max_behind` below the robust head) dismissed, snap requests only to peers whose announced head reaches the pivot (`canServe`); only empty *account* / trie answers count towards a pivot move; pipelined requests (`busyPeer` = `peers.Config.pipeline` outstanding); `Options.cancel`; `netLine` (dial outcomes, disconnect reasons, every session) every 60 s; `Stats.old_pivots/stuck_peers/max_pipelined` |
+   | `tools/snap_sync.zig`, `tools/p2p_sync.zig` (+) | `--chain hoodi\|mainnet` (default Hoodi: every Hoodi command line unchanged); every former `hoodi.*` use (Status, ENR filter, bootnodes, genesis check, banner) goes through the chain; mainnet opens only a snap-synced store (`from_genesis = false`: no genesis.json, the built-in spec). SIGINT/SIGTERM = clean stop (progress committed / pipeline drained, summary printed; a second signal exits). Dial budget split: `--max-dials` = distinct nodes, `--max-attempts` = connects incl. redials, `--redial-ms` / `--max-backoff-ms` (too_many_peers backoff); snap: `--dial-ms`, `--slow-dial-ms`, `--slow-after`, `--pipeline`, `--max-heal-rounds` (default 10,000: the deadline is the bound), `--build-only 2` (records built offline + `snap/built`); p2p_sync: `--handoff-dials` |
+   | `sync/snap.zig` (+) | `bindChain` (meta `net/genesis`: a store belongs to one chain; stores from before the key are Hoodi's); pivot rules for a real network: `robustHead` (second-highest announced head: one peer cannot set the pivot), `pivotFresh` (`max_pivot_age_s`: header timestamp vs wall clock), peers proven stuck (their head ≈ a rejected old header, or > `max_behind` below the robust head) dismissed, snap requests only to peers whose announced head reaches the pivot (`canServe`); only empty *account* / trie answers count towards a pivot move; pipelined requests (`busyPeer` = `peers.Config.pipeline` outstanding); `Options.cancel`; `netLine` (dial outcomes, disconnect reasons, every session) every 60 s; `snap/built` marker (`builtRoot`, `buildAndMark`); heal rounds committed (`persistHealRound`) and bounded (`heal_round_items`); only quick (< `stale_trie_ms`) empty trie answers count; `Stats.old_pivots/stuck_peers/max_pipelined/heal_commits` |
    | `p2p/peers.zig` (+) | `Config.pipeline` (1 … `max_pipeline` = 4 requests outstanding per peer, matched by request id; default 1 = the old behaviour for the eth downloader / hand-off / node), `Config.max_distinct_dials` (no new node beyond it; redials of tried nodes continue under `max_dial_attempts`), `dismiss(slot, gen)` (useless_peer, no redial), `statsCopy()` |
 
    **Why the pivot rules (live, 11-08).** The first mainnet runs picked pivot 26,238,397 — confirmed by two peers, but
@@ -1310,6 +1310,66 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    sessions). Two current peers took 9.5 min in run 4. Redials of nodes that were full (backoff 60 s doubling to 8 min)
    find slots as their peers churn; the distinct-node budget (≤ 1,500/run) is the binding limit, connects are capped
    separately (≤ 12,000/run here).
+
+   **Disk + size (chosen before the run).** Hoodi in zest's format: 52.5 M accounts / 283 M slots / ~5 M codes = 35 GB
+   (`du`, agent 30) ≈ 104 B per account-or-slot. Public mainnet figure: geth `db inspect` at block 21,000,000 (Oct 2024,
+   hackmd.io/@weiihann/eip7736-analysis): 261.4 M accounts (11.95 GiB), 1,197 M slots (86.29 GiB), 1.39 M codes
+   (8.95 GiB); grown since → estimate ~200 GB for zest, ×1.5 = 300 GB needed. Drives (read-only `docker inspect` of the
+   volume binds + `df`): data1 (nvme4n1p1, 655 G free) holds grandine's CL DB, data2 Nethermind, data4 ethrex +
+   Lighthouse, data5 reth + Lodestar → excluded; **data6** (nvme1n1, Samsung 980 1 TB, 620 G free) holds Vero /
+   web3signer data, monitoring, `/home` and docker but no EL/CL database → the only qualifying filesystem →
+   `/mnt/data6/zest-mainnet/` (`db/`, `bin/` = the binaries used, logs, `guard.log`). Actual: **182 GB** (`du`) after
+   the download (421.6 M accounts, 1.55 B slots, 2.88 M codes); free never below 47 % (floor 15 %).
+
+   **Live mainnet (11-08, agent 37; outbound only, no listening port, ≤ 8 dials at once, ≤ 10 sessions, ≤ 1,500 distinct
+   nodes per run, public IPv4 only; DNS list (1,000 ENRs, 998 mainnet) + discv4; every process a transient unit:
+   `CPUQuota=200% IOWeight=10 Nice=19 CPUAffinity=36 38 MemoryMax=24G`; a guard unit stopped it on < 15 % free or
+   Vero ≠ "no active or pending validators", checked every 10 min — never triggered):**
+   | run | live | what |
+   |---|---|---|
+   | 1 | ~640 s | 1,047 dials → 2 peers; pivot 26,238,397 agreed by two peers — **18 days old** (stuck nodes); stalled in the pivot choice (no log); stopped |
+   | diag | 198 s | verbose: 400 dials, 352 `too_many_peers`, 1 crawler session; SIGTERM handling verified |
+   | 2 | 353 s | redials on; a stuck Geth v1.17.8 served 852 k accounts of the 18-day-old root (2.5 GB in) before a current Nethermind announced 26,371,716 → DB wiped |
+   | 3 | 372 s | pivot age check rejects the old pivot (111 times: flood → stuck peers now dismissed) |
+   | 4 | 1,405 s | fresh DB; current pivot 26,371,845 after 567 s (2 current Geth); 2.2 % of the keyspace (9.5 M accounts, 31.6 M slots), 2.5 GB of responses in ~380 s with pipelining 2 (6.5 MB/s); then two Nethermind empty *storage* answers made the pivot stale and the pivot choice hung (`busyPeer`) → fixed |
+   | 5 | 10,694 s | resumed at 2.2 %; **download complete in 10,686 s**: 421,574,921 accounts, 1,550,086,790 slots, 2,880,447 codes, 103.8 GB written; 12 pivots 26,371,960 → **26,372,782** (moves every ~96 blocks); 0 bad answers, 2 timeouts, 265 empty, 8,380 storage tasks of older roots left to healing; 8,518 connects to 1,344 distinct nodes, 93 sessions (5–6 serving at a time, nearly all Geth v1.14–v1.17, a few Nethermind) |
+   Rate: ~0.3–0.55 % of the keyspace per minute with 4–6 serving peers (≈ 5 MB/s of responses), CPU 30–60 % of one
+   core (peer-bound, never disk-bound on the 980). Download live time 3.8 h over the runs above.
+   The records were then built **offline** (`zest-snap-sync --build-only 2`, no network: the unit ran with the same caps;
+   the snap unit was stopped with two SIGTERMs right after "download done" by `after-download.sh`): **4,600 s** (77 min on ≤ 2 cores, I/O-bound under the 24 GB memory cap: 157 GB read) —
+   431,112,230 accounts, 28,729,060 storage tries, 1,581,868,457 slots, 9,483,205 branch records, 8,370 storage roots
+   recomputed (tries of older roots), local root `0x5134973b…1bacd1` ≠ pivot 26,372,782 `0x95a8cb08…e0230f` → healing.
+   (Counts exceed run 5's counters by run 4's 9.5 M accounts / 31.6 M slots: those counters are per run.)
+   **Healing, run 1 (8,315 s live, 22:44–01:03 UTC): 13 rounds, pivots 26,372,782 → 26,373,842, 294,791 GetTrieNodes
+   requests (8.2 GB of responses), 112.5 M trie nodes, 221 k accounts, 82.7 M storage slots, 52 k deletes — not
+   converged, and lost:** every round was applied into one uncommitted transaction (the 7e design commits only at the
+   matching root); its pending state reached 20 GB resident + 10 GB of swap under the 24 GB cap and filled the host's
+   swap (31/31 GB) → stopped by hand to protect the host. Two causes, both fixed: (1) a heal round now commits
+   (`persistHealRound`: head = (pivot, local root), `snap/built` = the local root — the hand-off refuses such a head;
+   a rerun resumes healing; memory bounded per round; test: a committed bogus round is durable and healed back); (2)
+   rounds ended every 1–3 min because geth answers GetTrieNodes *empty after 2–8 s* when it hits its serving time
+   budget — that was counted as "root gone" → pivot move → the next round restarts at the root; only quick (< 1 s)
+   empty trie answers count now. What was being healed: mostly whole storage tries — 8,380 storage tasks of older
+   roots were dropped during the download (left to healing by design), and healing a multi-million-slot trie node by
+   node runs at ~12 k slots/s against ~145 k slots/s for GetStorageRanges (open: re-download such tries as ranges).
+   **Healing, run 2 (22 min live):** no second current peer in 22 min (three Geth v1.16.7 announcing 0..0 held
+   slots) → restarted with those turned away (`need_to = 1`). **Run 3 (6,360 s live, 01:33–03:19):** pivots 26,374,068
+   → 26,374,485; rounds now ~20 min (pivot age); **5 rounds committed**, 76.8 M slots / 104.6 M trie nodes healed in
+   total, then the 6th round (13.5 M slots in memory) was **OOM-killed under the 24 GB cap while applying** — rounds 1–5
+   survived (that is what the commit per round is for). Fixed: a round also ends after `heal_round_items` (3 M) healed
+   slots/deletes (apply + commit, the next round continues from the root on the same pivot; test: 40-item rounds, ≥ 3
+   committed rounds, root exact). **Run 4 (4,500 s live, 03:29–04:44, capped by `--max-secs` to stay inside the budget):** pivots 26,374,690 → 26,374,966, 13 rounds, **11 committed** (≤ 3 M items each, no memory trouble), 96,314 GetTrieNodes requests (2.9 GB), 36.5 M trie nodes, 26.3 M slots, 85 k accounts; still not converged (the walk keeps finding whole storage tries to fill).
+   Live network time of this agent: download 3.8 h (runs 1–5) + healing 2.31 + 0.37 + 1.77 h + run 4 1.25 h ≈ **9.5 h** (34,180 s); offline record build 77 min not counted.
+   **Not reached within the 10 h budget: the root check, the hand-off and following the head.** Where it stands and
+   how to continue: `/mnt/data6/zest-mainnet/db` (197 GB `du`, `/mnt/data6` 58 % used), head = (pivot 26,374,966, *local* root `0x84ce2263…8eb58` — not the pivot
+   header's: the hand-off refuses it), `snap/built` = that root, `snap/pivot` saved; rerun
+   `/mnt/data6/zest-mainnet/bin/start-snap.sh LOG --max-secs S …` (the same flags as the runs above; it resumes healing
+   from the last committed round), then `bin/start-follow.sh LOG --max-secs … --lag-csv …` once a run prints
+   `VERIFIED`. Units: `zest-mainnet-snap` / `zest-mainnet-follow` + `zest-mainnet-guard-*`; stop = `sudo systemctl stop
+   zest-mainnet-snap` (SIGTERM: commits, prints the summary). Next for zest itself: re-download storage tries that
+   differ wholesale with GetStorageRanges instead of healing them node by node (12× faster), and keep storage tasks of
+   older roots instead of dropping them; a parallel (2-thread) `buildRecords` (keccak is 46 % of it); the hand-off
+   and follower then run unchanged (rewind fix e12482c included in the binaries in `bin/`).
 
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
