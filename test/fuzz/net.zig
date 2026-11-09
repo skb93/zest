@@ -49,6 +49,7 @@ pub const targets = [_]T.Target{
     .{ .name = "jwt", .run = jwtTarget, .max_len = 1024, .alloc_ratio = 64, .help = "Engine JWT verification: accepted tokens satisfy HS256 + iat window per an independent check" },
     .{ .name = "http", .run = httpTarget, .max_len = 4096, .alloc_ratio = 0, .help = "Engine HTTP request handling (serveOne): framing, Content-Length/chunked, auth before handler" },
     .{ .name = "payload", .run = payloadTarget, .max_len = 2048, .alloc_ratio = 0, .help = "newPayloadV4 fromJson/checkParams/toBlock on mutated EEST payloads: blockHash oracle, round trip" },
+    .{ .name = "ws", .run = wsTarget, .max_len = 4096, .alloc_ratio = 64, .alloc_base = 8 << 20, .help = "WebSocket frame decoder (server side): generated streams (fragments, control frames, caps) decode exactly; mutated / lying-length streams never panic or over-allocate; handshake classifier" },
     .{ .name = "block", .run = blockTarget, .max_len = 2048, .alloc_ratio = 64, .alloc_base = 8 << 20, .help = "decodeBlock/decodeHeader/eth.parseHeader on mutated fixture blocks (20/21-field): re-encode identical" },
 };
 
@@ -2134,5 +2135,165 @@ fn blockTarget(ctx: *Ctx, input: []const u8) !void {
             if (!std.mem.eql(u8, re, hraw)) return fail(ctx, "block: accepted header does not re-encode identically:\n in  {x}\n out {x}", .{ hraw, re });
             if (!std.mem.eql(u8, &h.hash, &P.keccak(hraw))) return fail(ctx, "block: header hash", .{});
         } else |_| stat(3, "headers rejected");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket frames (user RPC `--ws`): the server-side decoder + handshake classifier
+
+const wsock = zest.rpc.ws;
+
+/// One frame, encoded independently of `wsock.writeMaskedFrame` (RFC 6455 §5.2).
+fn wsFrame(w: *std.Io.Writer, fin: bool, op: u4, body: []const u8, mask: ?[4]u8, long_form: bool) !void {
+    try w.writeByte(@as(u8, if (fin) 0x80 else 0) | op);
+    const mbit: u8 = if (mask != null) 0x80 else 0;
+    if (body.len < 126 and !long_form) {
+        try w.writeByte(mbit | @as(u8, @intCast(body.len)));
+    } else if (body.len <= 0xffff) {
+        try w.writeByte(mbit | 126);
+        try w.writeInt(u16, @intCast(body.len), .big);
+    } else {
+        try w.writeByte(mbit | 127);
+        try w.writeInt(u64, body.len, .big);
+    }
+    if (mask) |m| {
+        try w.writeAll(&m);
+        for (body, 0..) |b, i| try w.writeByte(b ^ m[i & 3]);
+    } else try w.writeAll(body);
+}
+
+const WsWant = union(enum) { msg: struct { text: bool, data: []const u8 }, ping: []const u8, pong, close: u16 };
+
+fn wsTarget(ctx: *Ctx, input: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    // 'R' ‖ raw bytes: decode a literal stream (regression inputs).
+    const literal = input.len > 0 and input[0] == 'R';
+    var g: Gen = .{ .data = if (literal) "" else input };
+    const max_message: usize = if (g.chance(1, 4)) 1 + g.below(64) else 1 + g.below(64 << 10);
+
+    var stream: std.Io.Writer.Allocating = .init(ar);
+    const w = &stream.writer;
+    var want: std.ArrayList(WsWant) = .empty;
+    var want_err: ?u16 = null; // the stream ends in a protocol error with this code
+    if (!literal) {
+        const nmsg = 1 + g.below(6);
+        var m: usize = 0;
+        while (m < nmsg and want_err == null) : (m += 1) {
+            const mask: [4]u8 = .{ g.byte(), g.byte(), g.byte(), g.byte() };
+            switch (g.below(8)) {
+                0 => { // ping (control payload ≤ 125)
+                    const p = try ar.alloc(u8, g.below(126));
+                    g.fill(p);
+                    try wsFrame(w, true, 9, p, mask, false);
+                    try want.append(ar, .{ .ping = p });
+                },
+                1 => {
+                    try wsFrame(w, true, 10, "", mask, false);
+                    try want.append(ar, .pong);
+                },
+                else => { // a text / binary message in 1..4 fragments, pings in between
+                    const text = g.chance(1, 2);
+                    const len = if (g.chance(1, 8)) g.below(70_000) else g.below(300);
+                    const data = try ar.alloc(u8, len);
+                    if (text) {
+                        for (data) |*b| b.* = 0x20 + @as(u8, @intCast(g.below(0x5f)));
+                    } else g.fill(data);
+                    const nfrag = 1 + g.below(4);
+                    var off: usize = 0;
+                    var fi: usize = 0;
+                    var too_big = false;
+                    while (fi < nfrag) : (fi += 1) {
+                        const last = fi + 1 == nfrag;
+                        const n = if (last) len - off else g.below(len - off + 1);
+                        const fm: [4]u8 = .{ g.byte(), g.byte(), g.byte(), g.byte() };
+                        try wsFrame(w, last, if (fi == 0) (if (text) 1 else 2) else 0, data[off..][0..n], fm, g.chance(1, 16) and n > 0xffff);
+                        off += n;
+                        if (off > max_message) {
+                            too_big = true;
+                            break;
+                        }
+                        if (!last and g.chance(1, 4)) {
+                            try wsFrame(w, true, 9, "x", fm, false);
+                            try want.append(ar, .{ .ping = "x" });
+                        }
+                    }
+                    if (too_big) want_err = wsock.close_too_big else try want.append(ar, .{ .msg = .{ .text = text, .data = data } });
+                },
+            }
+        }
+        if (want_err == null and g.chance(1, 3)) {
+            var cp: [125]u8 = undefined;
+            const code: u16 = ([_]u16{ 1000, 1001, 1003, 1011, 3000, 4999 })[g.below(6)];
+            try wsFrame(w, true, 8, wsock.closePayload(&cp, code, "bye"), .{ 1, 2, 3, 4 }, false);
+            try want.append(ar, .{ .close = code });
+        }
+    }
+    const pristine = !literal and g.chance(1, 2);
+    var bytes: []const u8 = if (literal) input[1..] else stream.written();
+    if (!literal and !pristine) {
+        bytes = try mutate(&g, ar, bytes);
+        if (g.chance(1, 8)) { // a lying 64-bit length
+            var b = try ar.dupe(u8, bytes);
+            if (b.len >= 10) {
+                b[0] = 0x81;
+                b[1] = 0xff;
+                std.mem.writeInt(u64, b[2..10], g.int(u64), .big);
+            }
+            bytes = b;
+        }
+    }
+
+    var r: std.Io.Reader = .fixed(bytes);
+    var dec: wsock.Decoder = .init(ctx.gpa, max_message);
+    defer dec.deinit();
+    var got: usize = 0;
+    while (true) {
+        const ev = dec.next(&r) catch |e| switch (e) {
+            error.EndOfStream => {
+                if (pristine and (got != want.items.len or want_err != null)) return fail(ctx, "ws: stream ended after {d} of {d} events (want error {?d})", .{ got, want.items.len, want_err });
+                break;
+            },
+            error.Protocol => {
+                switch (dec.close_code) {
+                    wsock.close_protocol, wsock.close_invalid_payload, wsock.close_too_big => {},
+                    else => return fail(ctx, "ws: close code {d}", .{dec.close_code}),
+                }
+                if (pristine and (want_err == null or want_err.? != dec.close_code or got != want.items.len)) return fail(ctx, "ws: protocol error {d} after {d} of {d} events on a valid stream", .{ dec.close_code, got, want.items.len });
+                break;
+            },
+            else => return e,
+        };
+        if (ev == .message and ev.message.data.len > max_message) return fail(ctx, "ws: message of {d} > cap {d}", .{ ev.message.data.len, max_message });
+        if (ev == .message and ev.message.text and !std.unicode.utf8ValidateSlice(ev.message.data)) return fail(ctx, "ws: invalid UTF-8 text message accepted", .{});
+        if (ev == .ping and ev.ping.len > 125) return fail(ctx, "ws: ping payload > 125", .{});
+        if (pristine) {
+            if (got >= want.items.len) return fail(ctx, "ws: extra event", .{});
+            const wv = want.items[got];
+            const ok = switch (wv) {
+                .msg => |x| ev == .message and ev.message.text == x.text and std.mem.eql(u8, ev.message.data, x.data),
+                .ping => |x| ev == .ping and std.mem.eql(u8, ev.ping, x),
+                .pong => ev == .pong,
+                .close => |c| ev == .close and ev.close.code == c and std.mem.eql(u8, ev.close.reason, "bye"),
+            };
+            if (!ok) return fail(ctx, "ws: event {d} differs ({t} vs {t})", .{ got, ev, wv });
+        }
+        got += 1;
+        if (ev == .close) break;
+    }
+
+    // Handshake classifier on generated / mutated heads: never panics; an accepted key is 24 bytes.
+    var hw: std.Io.Writer.Allocating = .init(ar);
+    const hh = &hw.writer;
+    try hh.writeAll("GET / HTTP/1.1\r\nhost: x\r\n");
+    const lines = [_][]const u8{ "Upgrade: websocket", "upgrade: WebSocket, h2c", "Connection: Upgrade", "connection: keep-alive, upgrade", "Sec-WebSocket-Version: 13", "sec-websocket-version: 8", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-key: AAAAAAAAAAAAAAAAAAAAAA==", "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAAA=", ": x", "x", "upgrade:" };
+    for (0..g.below(8)) |_| try hh.print("{s}\r\n", .{lines[g.below(lines.len)]});
+    try hh.writeAll("\r\n");
+    var head: []const u8 = hw.written();
+    if (g.chance(1, 2)) head = try mutate(&g, ar, head);
+    switch (wsock.checkUpgrade(head, g.chance(3, 4))) {
+        .ok => |k| if (k.len != 24) return fail(ctx, "ws: accepted key of {d} bytes", .{k.len}),
+        else => {},
     }
 }

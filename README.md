@@ -75,14 +75,14 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    checks → the same validation/execution as RLP import; VALID / INVALID (state rolled back) / -32602 / -38005.
    ✅ **Engine API server** (`src/rpc/`, `zest-engine`): HTTP/1.1 JSON-RPC (single + batch) with JWT HS256
    auth (±60 s `iat`, 401 otherwise), loopback-only by default; `engine_newPayloadV4`, `engine_forkchoiceUpdatedV3`
-   (head/safe/finalized on the block tree), `engine_getBlobsV1/V2` (no blob pool), `engine_exchangeCapabilities`,
+   (head/safe/finalized on the block tree), `engine_getBlobsV1/V2/V3` (from the blob pool), `engine_exchangeCapabilities`,
    `engine_getClientVersionV1`, `eth_chainId`, `eth_blockNumber`, `eth_getBlockByNumber/Hash`. Starts from an EEST
    fixture's genesis + pre-state. `zest-rpcreplay` replays the engine fixtures over HTTP against it (see Build / test).
    ✅ **Block building** (`src/chain/builder.zig`, `src/chain/pool.zig`): `engine_forkchoiceUpdatedV3` with
    payloadAttributes builds on the head (Prague/Osaka/BPO header rules, geth `CalcGasLimit` toward 60M, system
    calls, txs by tip while they fit, EIP-7934 size cap, withdrawals, EIP-7685 requests) and returns a deterministic
-   `payloadId`; `engine_getPayloadV4/V5` (`blockValue` = priority fees, `executionRequests`; the RPC still writes an
-   empty `blobsBundle`, the builder now returns the real one); `eth_sendRawTransaction` into an in-memory pool.
+   `payloadId`; `engine_getPayloadV4/V5` (`blockValue` = priority fees, `executionRequests`, `blobsBundle` V1 / V2
+   with the block's sidecars); `eth_sendRawTransaction` into an in-memory pool (blob txs in network form).
    ✅ **Blob pool core** (`src/chain/blobtx.zig`, `src/chain/blobpool.zig`, KZG via `src/crypto/kzg.zig`): network-form
    blob txs (EIP-4844 `[tx, blobs, commitments, proofs]`; Osaka EIP-7594 `[tx, 1, blobs, commitments, cell_proofs]`)
    decoded, versioned hashes + counts + every KZG blob / cell proof verified (c-kzg `verify_blob_kzg_proof_batch`,
@@ -90,7 +90,9 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    balance, 16 per account, 2 GiB byte cap with fee-ranked eviction, limbo for included txs, reorg re-injection,
    v0→v1 sidecar conversion at Osaka); lookups for `getBlobsV1/V2`; the builder includes blob txs up to the fork's
    blob limit and returns `blobsBundle` V1 (Prague) / V2 (Osaka). `zest-kzgtest` runs the c-kzg / consensus-spec KZG
-   vectors (255 / 255). JSON-RPC wiring (getBlobs, bundle JSON, new-head hook) is left to `src/rpc` (HANDOFF 5c).
+   vectors (255 / 255). Wired (11-08, agent 38): `engine_getBlobsV1/V2/V3`, the payload's `blobsBundle`, the pool
+   follows forkchoiceUpdated (`onNewHead` when the head moves, `finalize` on a new finalized block); end to end over
+   HTTP in the unit test "engine: blob txs end to end …" (both wrapper versions, Osaka and Prague).
    `zest-buildtest` rebuilds every valid EEST engine-fixture block from its txs and attributes: all 22,889 Osaka
    built blocks are VALID on a fresh node, 22,586 are byte-identical to the fixture block (the rest: same-block
    pre-funding the pool cannot see, and fixture tx order not by tip).
@@ -105,11 +107,20 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    behind `chaindata.ChainData` (in memory now; a `chaindb.Reader` adapter exists for the disk node).
    `zest-rpctest` checks it over HTTP on every EEST engine chain (see Build / test). Plus `engine_newPayloadV2/V3`
    (Shanghai / Cancun) and fork-correct header JSON.
-   ✅ **`eth_getProof` / `debug_trace*` cores** (not yet routed; HANDOFF 5e): EIP-1186 proofs from the in-memory tries
+   ✅ **WebSocket, subscriptions, filters, `eth_simulateV1`** (11-09, agent 40; `src/rpc/ws.zig`, `subs.zig`,
+   `simulate.zig`; HANDOFF 5h): `zest --ws`, `eth_subscribe` (newHeads, logs with `removed: true` on reorgs,
+   newPendingTransactions, syncing), `eth_newFilter` / `eth_newBlockFilter` / `eth_newPendingTransactionFilter` /
+   `eth_getFilterChanges` / `eth_getFilterLogs` / `eth_uninstallFilter`, `eth_simulateV1` (chained blocks, block and
+   state overrides, validation, traceTransfers, full txs). `zest-subtest` checks the events end to end over real
+   sockets on every side-chain pair of the EEST engine fixtures (see Build / test).
+   ✅ **`eth_getProof` / `debug_trace*`** (routed 11-08, agent 38: `eth_getProof` on both ports, `debug_traceTransaction`,
+   `debug_traceBlockByNumber/Hash`, `debug_traceCall` on the user port with `--http.api …,debug`, `src/rpc/debug.zig`;
+   HANDOFF 5f): EIP-1186 proofs from the in-memory tries
    and from the disk store (nodes rebuilt from branch records + flat state), an independent verifier and geth's JSON
    (`src/proof.zig`); comptime-gated tracer hooks in the interpreter (+0.013 % instructions when off) with geth's
    struct logger, `callTracer` and `prestateTracer` (+ diffMode) (`src/evm/tracer.zig`), historical replay
-   (`src/chain/trace.zig`); go-ethereum's tracer goldens: 7 / 7 applicable (Shanghai+) cases exact (`zest-tracetest`).
+   (`src/chain/trace.zig`); go-ethereum's tracer goldens: 7 / 7 applicable (Shanghai+) cases exact (`zest-tracetest`),
+   also through `debug_traceTransaction` over HTTP (`zest-tracetest --rpc`, 7 / 7).
    ✅ **Chain spec** (`src/chain/spec.zig`): fork schedule by timestamp, built-in mainnet (Cancun, Prague, Osaka,
    BPO1, BPO2; checked against reth's `eth_config` fork id) and Hoodi (checked against go-ethereum's fork-id table),
    EIP-2124 fork id, geth `genesis.json` configs; all runners and `zest-import` choose each block's rules from it.
@@ -402,7 +413,10 @@ zest import --datadir DIR --genesis genesis.json chain.rlp blocks/0001.rlp …
 | `--network hoodi\|mainnet`, `--genesis FILE`, `--fixture FILE [--case N]` | (one required) | Hoodi's genesis.json is built in; mainnet opens only an existing datadir (no snap sync yet) |
 | `--datadir DIR` | (required) | created if missing; restart = same head, safe, finalized |
 | `--authrpc.addr / .port / .jwtsecret` | 127.0.0.1:8551, `DIR/jwt.hex` (created 0600) | Engine API |
-| `--http`, `--http.addr / .port` | off; 127.0.0.1:8545 | user JSON-RPC (`eth_`/`net_`/`web3_`, no JWT) |
+| `--http`, `--http.addr / .port` | off; 127.0.0.1:8545 | user JSON-RPC (`eth_`/`net_`/`web3_`, no JWT; incl. `eth_getProof`) |
+| `--ws`, `--ws.addr / .port` | off; 127.0.0.1:8546 | WebSocket JSON-RPC (RFC 6455; the user RPC + `eth_subscribe` newHeads / logs / newPendingTransactions / syncing; 5 MiB messages, 256 connections, bounded queues: a slow consumer is closed with 1008) |
+| `--ws.api eth,net,web3[,debug]` | eth,net,web3 | namespaces of the WebSocket port |
+| `--http.api eth,net,web3[,debug]` | eth,net,web3 | namespaces of the user port; `debug` adds `debug_traceTransaction`, `debug_traceBlockByNumber/Hash`, `debug_traceCall` (struct logger, callTracer, prestateTracer; 5 s / 1 M entries / 128 MiB per request; never on the Engine API port). Disk mode: proofs and traces at the head's state only (`traceCall`, `getProof` at latest); historical → -32000 "historical state not available" |
 | `--metrics`, `--metrics.addr / .port` | off; 127.0.0.1:6060 | `GET /metrics`, loopback only |
 | `--p2p on\|off`, `--maxpeers`, `--maxdialing`, `--maxdials` | on, 10, 8, 600 | outbound; discv4 (`--discovery on\|off`) + `--enrs FILE` (EIP-1459 list from `tools/enrtree-fetch.py`), `--bootnodes enode://…` |
 | `--p2p.listen IP:PORT`, `--p2p.enode-file FILE` | off | inbound devp2p sessions (RLPx listen side, same Status checks and slots as dialled peers; serves blocks); the file gets `enode://…@IP:PORT` |
@@ -472,7 +486,8 @@ Engine API server: `zest-engine --jwt-secret <hex file> --fixture <engine fixtur
 (127.0.0.1 unless `--addr` + `--allow-non-loopback`; `--exit-on-stdin-eof` for test drivers). Over HTTP:
 `zest-rpcreplay --fork Osaka [--node zig-out/bin/zest-engine --node-cases N --scratch <dir>] <dir>` replays the
 engine fixtures as `engine_newPayloadV4` + `engine_forkchoiceUpdatedV3` calls with JWT against a fresh server per case
-(127.0.0.1:48600–48649; `--node` also drives the real binary on 48650–48689) and checks every status, error code,
+(127.0.0.1, ephemeral ports by default — `--port-base 48600` for the old fixed range; `--node` also drives the real
+binary, which binds `--port 0` and logs the port) and checks every status, error code,
 `latestValidHash`, the final head (`eth_getBlockByNumber`), forkchoice edge cases and the state at the head.
 Osaka 21,686 / 21,686 and Prague 20,878 / 20,878 pass over HTTP (98 Cancun-transition cases unsupported: the server
 has no `engine_newPayloadV3` route yet, although `chain.payload` handles V3).
@@ -502,13 +517,22 @@ KZG vectors: `zest-kzgtest /home/eth/zest-vectors/kzg/tests` (c-kzg-4844 v2.1.8 
 blob_to_kzg_commitment, compute_blob_kzg_proof, verify_kzg_proof (the precompile's verifier-only settings).
 
 User JSON-RPC: `zest-engine … --http [--http-addr 127.0.0.1] [--http-port 8545]`. End to end:
-`zest-rpctest --fork Osaka [--threads N] [--port-base 48800] [--estimates 4] <engine fixture dir>` imports each
-case into a node, starts the user port on 127.0.0.1:48800–48899 and checks over HTTP: every `postState` account
+`zest-rpctest --fork Osaka [--threads N] [--port-base 48800] [--estimates 4] [--no-debug] <engine fixture dir>` imports each
+case into a node, starts the user port on 127.0.0.1:port-base…+99 and checks over HTTP: every `postState` account
 (balance, nonce, code, every slot) at `latest`, removed `pre` accounts empty, every `pre` account at `earliest`;
 every canonical block's txs and receipts (receipts root re-derived from the RPC receipts = header, blooms, gas,
 and status / gas / logs vs an independent re-execution), by-hash lookups, `eth_getLogs` over the chain, and
-`eth_estimateGas` → `eth_call` at the estimate succeeds / at estimate − 1 fails for the first txs; finally the node's
+`eth_estimateGas` → `eth_call` at the estimate succeeds / at estimate − 1 fails for the first txs; `eth_getProof` for
+every account (verified against the head root, values = `postState`); every tx's `debug_traceTransaction` (callTracer)
+= the in-process `traceTx` replay and its receipt, every block's `debug_traceBlockByNumber` = the per-tx traces, the
+struct logger / prestateTracer / `debug_traceCall` on samples (`--no-debug` skips proofs and traces); finally the node's
 state must still be the head's.
+
+Subscriptions and filters: `python3 -I tools/sidechain-fixtures.py blockchain_tests_engine <fixtures> <out> --network Osaka`,
+then `zest-subtest --fork Osaka [--threads N] <out>`: per pair a node + WebSocket/HTTP server on 127.0.0.1 port 0,
+newHeads + logs subscriptions and block + log filters while the chain (with its reorgs) is imported; the events must
+be exactly what the fixture's parent links imply (removed logs with `removed: true`) and the filters' changes the
+subscriptions' events.
 
 Proofs and traces: `zest-blocktest --fork Osaka [--db DIR [--record-min 2]] --prove .` proves every pre/post account
 and slot of each chain at its head and verifies them against the head's state root (338,242 accounts + 2,304,843

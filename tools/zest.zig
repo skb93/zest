@@ -3,7 +3,8 @@
 //!
 //!   zest --datadir DIR (--network hoodi|mainnet | --genesis FILE | --fixture FILE [--case NAME])
 //!        [--authrpc.addr 127.0.0.1] [--authrpc.port 8551] [--authrpc.jwtsecret FILE]
-//!        [--http] [--http.addr 127.0.0.1] [--http.port 8545]
+//!        [--http] [--http.addr 127.0.0.1] [--http.port 8545] [--http.api eth,net,web3[,debug]]
+//!        [--ws] [--ws.addr 127.0.0.1] [--ws.port 8546] [--ws.api eth,net,web3[,debug]]
 //!        [--metrics] [--metrics.addr 127.0.0.1] [--metrics.port 6060]
 //!        [--p2p on|off] [--maxpeers 10] [--maxdials 600] [--maxdialing 8] [--enrs FILE]
 //!        [--bootnodes enode://…,enode://…] [--serve on|off]
@@ -16,7 +17,7 @@
 //!   zest version
 //!
 //! Defaults: Engine API on 127.0.0.1:8551 (JWT secret `<datadir>/jwt.hex`, created if
-//! missing), user RPC and metrics off (on: 127.0.0.1:8545 / 127.0.0.1:6060), p2p on (outbound
+//! missing), user RPC, WebSocket RPC and metrics off (on: 127.0.0.1:8545 / 127.0.0.1:8546 / 127.0.0.1:6060), p2p on (outbound
 //! only unless `--p2p.listen`; discovery from an ephemeral UDP port; a `--genesis` chain needs
 //! `--networkid` to have a devp2p network at all), sync target `cl` (follow the
 //! consensus client's forkchoiceUpdated; `latest` follows the peers' best without a CL).
@@ -38,7 +39,9 @@ fn usage() noreturn {
     std.debug.print(
         \\usage: zest --datadir DIR (--network hoodi|mainnet | --genesis FILE | --fixture FILE [--case NAME])
         \\            [--authrpc.addr A] [--authrpc.port P] [--authrpc.jwtsecret FILE]
-        \\            [--http] [--http.addr A] [--http.port P] [--metrics] [--metrics.addr A] [--metrics.port P]
+        \\            [--http] [--http.addr A] [--http.port P] [--http.api eth,net,web3[,debug]]
+        \\            [--ws] [--ws.addr A] [--ws.port P] [--ws.api eth,net,web3[,debug]]
+        \\            [--metrics] [--metrics.addr A] [--metrics.port P]
         \\            [--p2p on|off] [--maxpeers N] [--maxdials N] [--maxdialing N] [--enrs FILE] [--bootnodes LIST] [--serve on|off]
         \\            [--sync-target cl|latest] [--sync-max-block N] [--db.sync overlap|full|none] [--db.map-gb N]
         \\            [--history full|postmerge|keep-last:N|since:N]
@@ -90,6 +93,9 @@ pub fn main(init: std.process.Init) !u8 {
     var http = false;
     var http_addr: []const u8 = "127.0.0.1";
     var http_port: u16 = 8545;
+    var ws_on = false;
+    var ws_addr: []const u8 = "127.0.0.1";
+    var ws_port: u16 = 8546;
     var met = false;
     var met_addr: []const u8 = "127.0.0.1";
     var met_port: u16 = 6060;
@@ -126,6 +132,24 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (eql(a, "--http.port")) {
             http = true;
             http_port = std.fmt.parseInt(u16, val(args, &i), 10) catch usage();
+        } else if (eql(a, "--ws")) ws_on = true else if (eql(a, "--ws.addr")) {
+            ws_on = true;
+            ws_addr = val(args, &i);
+        } else if (eql(a, "--ws.port")) {
+            ws_on = true;
+            ws_port = std.fmt.parseInt(u16, val(args, &i), 10) catch usage();
+        } else if (eql(a, "--ws.api")) {
+            ws_on = true;
+            cfg.ws_api = zest.rpc.eth.Apis.parse(val(args, &i)) catch {
+                std.debug.print("zest: --ws.api takes a list out of eth, net, web3, debug\n", .{});
+                std.process.exit(2);
+            };
+        } else if (eql(a, "--http.api")) {
+            http = true;
+            cfg.http_api = zest.rpc.eth.Apis.parse(val(args, &i)) catch {
+                std.debug.print("zest: --http.api takes a list out of eth, net, web3, debug\n", .{});
+                std.process.exit(2);
+            };
         } else if (eql(a, "--metrics")) met = true else if (eql(a, "--metrics.addr")) {
             met = true;
             met_addr = val(args, &i);
@@ -210,9 +234,10 @@ pub fn main(init: std.process.Init) !u8 {
     }.f;
     cfg.authrpc = parse(auth_addr, auth_port);
     if (http) cfg.http = parse(http_addr, http_port);
+    if (ws_on) cfg.ws = parse(ws_addr, ws_port);
     if (met) cfg.metrics = parse(met_addr, met_port);
     if (p2p_listen) |pl| cfg.p2p_listen = parse(pl[0], pl[1]);
-    for ([_]?Io.net.IpAddress{ cfg.authrpc, cfg.http, cfg.metrics, cfg.p2p_listen }) |maybe| if (maybe) |ad| {
+    for ([_]?Io.net.IpAddress{ cfg.authrpc, cfg.http, cfg.ws, cfg.metrics, cfg.p2p_listen }) |maybe| if (maybe) |ad| {
         if (!cfg.allow_non_loopback and !zest.rpc.server.isLoopback(ad)) {
             L.err("refusing a non-loopback listener (pass --allow-non-loopback)", .{ .addr = ad });
             return 1;

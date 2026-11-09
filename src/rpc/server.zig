@@ -10,6 +10,16 @@
 //! Unauthorized` before the body is looked at. Other HTTP-level answers: non-POST → 405,
 //! body over `max_body` → 413, a body of notifications only → 200 with an
 //! empty body. JSON-RPC errors are always 200 (the error is in the body).
+//!
+//! WebSocket (`Options.ws` set: the `--ws` listener, never with a `secret`):
+//! a GET with `Upgrade: websocket` is answered 101 (`ws.checkUpgrade`, else
+//! 400 / 426) and the connection becomes a JSON-RPC session: every text (or
+//! binary) message is one JSON-RPC body (single or batch) under the same
+//! `limits`; responses and notifications are written by a per-connection
+//! writer thread from the connection's `ws.Sink` (bounded; see `ws.zig`).
+//! Messages ≤ `WsOptions.max_message` (1009 above). POSTs are still served on
+//! that port (geth does the same when HTTP and WS share a port). At most
+//! `max_conns` connections at a time (more are closed right after accept).
 
 const std = @import("std");
 const net = std.Io.net;
@@ -17,6 +27,25 @@ const http = std.http;
 const Allocator = std.mem.Allocator;
 const jwt = @import("jwt.zig");
 const rpc = @import("jsonrpc.zig");
+const ws = @import("ws.zig");
+
+/// Per-connection JSON-RPC sessions of a WebSocket listener (`subs.Sessions`).
+pub const Sessions = struct {
+    ctx: *anyopaque,
+    /// A connection upgraded: its handler (requests + subscriptions on `sink`), or null to refuse.
+    open: *const fn (ctx: *anyopaque, sink: *ws.Sink) ?rpc.Handler,
+    /// The connection ended (before its sink is freed): drop its subscriptions.
+    close: *const fn (ctx: *anyopaque, h: rpc.Handler) void,
+};
+
+pub const WsOptions = struct {
+    sessions: Sessions,
+    /// One message (all fragments).
+    max_message: usize = 5 << 20,
+    /// Outbound queue per connection: messages and bytes (notifications past it → close 1008).
+    queue_items: usize = 10_000,
+    queue_bytes: usize = 64 << 20,
+};
 
 pub const Options = struct {
     address: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(8551) },
@@ -29,6 +58,10 @@ pub const Options = struct {
     limits: rpc.Limits = .{},
     /// Unix time in seconds (tests inject a fixed clock); null = the real clock.
     now: ?*const fn () i64 = null,
+    /// WebSocket upgrades (null: plain HTTP only).
+    ws: ?WsOptions = null,
+    /// Open connections at a time.
+    max_conns: usize = std.math.maxInt(usize),
 };
 
 const ip6_loopback = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
@@ -44,6 +77,9 @@ pub const Stats = struct {
     connections: std.atomic.Value(usize) = .init(0),
     requests: std.atomic.Value(usize) = .init(0),
     unauthorized: std.atomic.Value(usize) = .init(0),
+    ws_sessions: std.atomic.Value(usize) = .init(0),
+    ws_messages: std.atomic.Value(usize) = .init(0),
+    rejected: std.atomic.Value(usize) = .init(0),
 };
 
 const Conn = struct {
@@ -70,6 +106,7 @@ pub const Server = struct {
     /// Bind and start accepting in a background thread.
     pub fn start(gpa: Allocator, io: std.Io, opts: Options, handler: rpc.Handler) !*Server {
         if (!opts.allow_non_loopback and !isLoopback(opts.address)) return error.NonLoopbackAddress;
+        if (opts.ws != null and opts.secret != null) return error.WebSocketWithJwt;
         const s = try gpa.create(Server);
         errdefer gpa.destroy(s);
         var listener = try opts.address.listen(io, .{ .reuse_address = true });
@@ -117,6 +154,14 @@ pub const Server = struct {
                 return;
             }
             s.reap();
+            s.conns_mutex.lockUncancelable(s.io);
+            const open_conns = s.conns.items.len;
+            s.conns_mutex.unlock(s.io);
+            if (open_conns >= s.opts.max_conns) {
+                _ = s.stats.rejected.fetchAdd(1, .monotonic);
+                stream.close(s.io);
+                continue;
+            }
             const c = s.gpa.create(Conn) catch {
                 stream.close(s.io);
                 continue;
@@ -174,10 +219,124 @@ pub const Server = struct {
         var hs = http.Server.init(&r.interface, &w.interface);
         while (!s.stopping.load(.acquire)) {
             var req = hs.receiveHead() catch return;
+            if (s.opts.ws) |wo| switch (ws.checkUpgrade(req.head_buffer, req.head.method == .GET and req.head.version == .@"HTTP/1.1")) {
+                .none => {},
+                .bad => |b| {
+                    ws.writeRefusal(&w.interface, b.status, b.reason) catch return;
+                    w.interface.flush() catch {};
+                    return;
+                },
+                .ok => |key| {
+                    var key_buf: [24]u8 = undefined;
+                    @memcpy(&key_buf, key);
+                    s.wsServe(c, &r.interface, &w.interface, &key_buf, wo);
+                    return;
+                },
+            };
             const keep = s.serveOne(&req) catch return;
             if (!keep) return;
         }
     }
+
+    /// One WebSocket session on connection `c` (this thread reads; a writer thread drains the sink).
+    fn wsServe(s: *Server, c: *Conn, in: *std.Io.Reader, out: *std.Io.Writer, key: []const u8, wo: WsOptions) void {
+        ws.writeHandshake(out, key) catch return;
+        out.flush() catch return;
+        var sink: ws.Sink = .init(s.gpa, s.io, wo.queue_items, wo.queue_bytes);
+        defer sink.deinit();
+        sink.kick_fn = kickConn;
+        sink.kick_ctx = c;
+        const h = wo.sessions.open(wo.sessions.ctx, &sink) orelse {
+            var cp: [125]u8 = undefined;
+            ws.writeFrame(out, .close, true, ws.closePayload(&cp, ws.close_try_later, "no session")) catch {};
+            out.flush() catch {};
+            return;
+        };
+        _ = s.stats.ws_sessions.fetchAdd(1, .monotonic);
+        var wctx: WsWriter = .{ .c = c, .out = out, .sink = &sink };
+        const wt = std.Thread.spawn(.{}, WsWriter.run, .{&wctx}) catch {
+            wo.sessions.close(wo.sessions.ctx, h);
+            return;
+        };
+        var dec: ws.Decoder = .init(s.gpa, wo.max_message);
+        defer dec.deinit();
+        while (!s.stopping.load(.acquire)) {
+            const ev = dec.next(in) catch |e| {
+                switch (e) {
+                    error.Protocol => sink.close(dec.close_code, switch (dec.close_code) {
+                        ws.close_too_big => "message too big",
+                        ws.close_invalid_payload => "invalid utf-8",
+                        else => "protocol error",
+                    }),
+                    error.OutOfMemory => sink.close(ws.close_internal, "out of memory"),
+                    else => sink.close(0, ""), // the connection is gone
+                }
+                break;
+            };
+            switch (ev) {
+                .message => |m| {
+                    _ = s.stats.ws_messages.fetchAdd(1, .monotonic);
+                    var arena = std.heap.ArenaAllocator.init(s.gpa);
+                    defer arena.deinit();
+                    const resp = rpc.handleLimited(arena.allocator(), m.data, h, s.opts.limits) catch {
+                        sink.close(ws.close_internal, "out of memory");
+                        break;
+                    };
+                    if (resp) |body| if (!sink.pushWait(.text, body)) break;
+                },
+                .ping => |p| if (!sink.pushWait(.pong, p)) break,
+                .pong => {},
+                .close => |cl| {
+                    sink.close(if (cl.code == 1005) ws.close_normal else cl.code, "");
+                    break;
+                },
+            }
+        }
+        if (s.stopping.load(.acquire)) sink.close(ws.close_going_away, "server stopping");
+        // No notification reaches the sink after this (the session's subscriptions are gone).
+        wo.sessions.close(wo.sessions.ctx, h);
+        sink.close(0, "");
+        wt.join();
+    }
+
+    fn kickConn(ctx: *anyopaque) void {
+        const c: *Conn = @ptrCast(@alignCast(ctx));
+        c.stream.shutdown(c.server.io, .both) catch {};
+    }
+
+    const WsWriter = struct {
+        c: *Conn,
+        out: *std.Io.Writer,
+        sink: *ws.Sink,
+
+        fn run(self: *WsWriter) void {
+            const sink = self.sink;
+            const io = self.c.server.io;
+            defer sink.finish();
+            while (true) switch (sink.pop()) {
+                .msg => |m| {
+                    defer sink.gpa.free(m.bytes);
+                    ws.writeFrame(self.out, m.op, true, m.bytes) catch return self.fail();
+                    if (sink.pendingCount() == 0) self.out.flush() catch return self.fail();
+                },
+                .close => |cl| {
+                    if (cl.code != 0) {
+                        var cp: [125]u8 = undefined;
+                        ws.writeFrame(self.out, .close, true, ws.closePayload(&cp, cl.code, cl.reason)) catch {};
+                    }
+                    self.out.flush() catch {};
+                    // Wake the reader (blocked on the socket) and end the connection.
+                    self.c.stream.shutdown(io, .both) catch {};
+                    return;
+                },
+            };
+        }
+
+        fn fail(self: *WsWriter) void {
+            self.sink.close(0, "");
+            self.c.stream.shutdown(self.c.server.io, .both) catch {};
+        }
+    };
 
     /// Returns whether the connection may be reused. Public for the `http` fuzz target, which
     /// drives it over in-memory streams.
@@ -284,7 +443,17 @@ pub const Client = struct {
         try w.print("content-length: {d}\r\n\r\n", .{body.len});
         try w.writeAll(body);
         try w.flush();
+        return c.readResponse(ar);
+    }
 
+    /// Send `bytes` as they are (tests: a hand-made request head).
+    pub fn sendRaw(c: *Client, bytes: []const u8) !void {
+        try c.writer.interface.writeAll(bytes);
+        try c.writer.interface.flush();
+    }
+
+    /// Read one response (status line, headers, a `content-length` body).
+    pub fn readResponse(c: *Client, ar: Allocator) !Response {
         const r = &c.reader.interface;
         const status_line = try r.takeDelimiterInclusive('\n');
         if (status_line.len < 12 or !std.mem.startsWith(u8, status_line, "HTTP/1.1 ")) return error.BadResponse;
@@ -321,16 +490,10 @@ fn testNow() i64 {
     return test_now_value;
 }
 
-/// Bind 127.0.0.1 on the first free port of 48690..48699.
+/// Bind 127.0.0.1 on an ephemeral port (port 0; the bound port is `Server.port`):
+/// a fixed range collided with other test runs on this host.
 fn startTestServer(handler: rpc.Handler, secret: jwt.Secret) !*Server {
-    var port: u16 = 48690;
-    while (port < 48700) : (port += 1) {
-        return Server.start(testing.allocator, testing.io, .{ .address = .{ .ip4 = net.Ip4Address.loopback(port) }, .secret = secret, .now = testNow }, handler) catch |e| switch (e) {
-            error.AddressInUse => continue,
-            else => return e,
-        };
-    }
-    return error.AddressInUse;
+    return Server.start(testing.allocator, testing.io, .{ .address = .{ .ip4 = net.Ip4Address.loopback(0) }, .secret = secret, .now = testNow }, handler);
 }
 
 test "server: loopback only" {
@@ -342,7 +505,7 @@ test "server: loopback only" {
     var dummy: u8 = 0;
     const h: rpc.Handler = .{ .ctx = &dummy, .call = TestHandler.call };
     // Never actually bound: the check comes first.
-    try testing.expectError(error.NonLoopbackAddress, Server.start(testing.allocator, testing.io, .{ .address = try net.IpAddress.parse("0.0.0.0", 48699), .secret = @as(jwt.Secret, @splat(0)) }, h));
+    try testing.expectError(error.NonLoopbackAddress, Server.start(testing.allocator, testing.io, .{ .address = try net.IpAddress.parse("0.0.0.0", 0), .secret = @as(jwt.Secret, @splat(0)) }, h));
 }
 
 test "server: JWT required on every request (HTTP 401), keep-alive, batch" {

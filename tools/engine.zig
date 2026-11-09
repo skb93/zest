@@ -32,7 +32,7 @@ const State = zest.evm.State;
 const json = std.json;
 
 fn usage() noreturn {
-    std.debug.print("usage: zest-engine --jwt-secret <file> --fixture <file.json> [--case <name>] [--addr 127.0.0.1] [--port 8551] [--allow-non-loopback] [--exit-on-stdin-eof] [--gas-limit N] [--extra-data <hex>] [--http] [--http-addr 127.0.0.1] [--http-port 8545]\n", .{});
+    std.debug.print("usage: zest-engine --jwt-secret <file> --fixture <file.json> [--case <name>] [--addr 127.0.0.1] [--port 8551] [--allow-non-loopback] [--exit-on-stdin-eof] [--gas-limit N] [--extra-data <hex>] [--http] [--http-addr 127.0.0.1] [--http-port 8545] [--http-api eth,net,web3[,debug]]\n", .{});
     std.process.exit(2);
 }
 
@@ -53,6 +53,7 @@ pub fn main(init: std.process.Init) !void {
     var http = false;
     var http_addr_text: []const u8 = "127.0.0.1";
     var http_port: u16 = 8545;
+    var http_api: zest.rpc.eth.Apis = .{};
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -85,6 +86,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--http-port")) {
             http = true;
             http_port = std.fmt.parseInt(u16, val(args, &i), 10) catch usage();
+        } else if (std.mem.eql(u8, a, "--http-api")) {
+            http = true;
+            http_api = zest.rpc.eth.Apis.parse(val(args, &i)) catch usage();
         } else if (std.mem.eql(u8, a, "--gas-limit")) {
             build_opts.gas_limit_target = std.fmt.parseInt(u64, val(args, &i), 10) catch usage();
         } else if (std.mem.eql(u8, a, "--extra-data")) {
@@ -156,6 +160,7 @@ pub fn main(init: std.process.Init) !void {
     const node = try zest.rpc.engine.Node.create(gpa, io, spec, &st, genesis);
     defer node.destroy();
     node.build_opts = build_opts;
+    node.user_opts.apis = http_api;
     _ = std.fmt.hexToBytes(&node.client.commit, build_options.commit[0..8]) catch {};
 
     const server = zest.rpc.server.Server.start(gpa, io, .{ .address = address, .allow_non_loopback = allow_non_loopback, .secret = secret, .limits = zest.rpc.jsonrpc.engine_limits }, node.handler()) catch |e| {

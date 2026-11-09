@@ -10,6 +10,20 @@
 //! prestateTracer) and compares the JSON (semantically: key order free, hex
 //! strings case-insensitive).
 //!
+//! `--rpc`: the same cases through the node's JSON-RPC instead of the tracer
+//! API: a `engine.Node` whose genesis is the alloc (number = context − 1,
+//! the context's gas limit and base fee, gas used = target so the child keeps
+//! the base fee, no blob gas), the tx sent with `eth_sendRawTransaction` over
+//! HTTP (a sidecar-less blob tx through the pool's test switch), one block
+//! built on the genesis with the context's timestamp / prevRandao /
+//! coinbase (`chain.builder`, in process: the Engine API builds Prague+ only)
+//! and imported with `engine_newPayloadV2/3/4`, then
+//! `debug_traceTransaction(hash, {tracer, tracerConfig})` over HTTP on the
+//! user port (127.0.0.1, ephemeral port) — i.e. from the block's parent
+//! state with the block-start system calls, as for any mined tx. Prague
+//! allocs without the 7002 / 7251 contracts get their code (needed to build;
+//! never touched by the traced tx).
+//!
 //! Applicability: zest implements Shanghai … Osaka. A case is *native* when
 //! its genesis config activates Shanghai (or later) at the context's
 //! timestamp: it runs under that fork and must match exactly. The others
@@ -44,6 +58,8 @@ pub fn main(init: std.process.Init) !void {
             all = true;
         } else if (std.mem.eql(u8, a, "--ignore-gas")) {
             ignore_gas = true;
+        } else if (std.mem.eql(u8, a, "--rpc")) {
+            via_rpc = true;
         } else try fx.collect(init.io, arena, a, &files);
     }
     fx.sortPaths(files.items);
@@ -68,7 +84,7 @@ pub fn main(init: std.process.Init) !void {
             if (verbose) std.debug.print("PASS {s} ({s}){s}\n", .{ path, r.fork, tag });
         }
     }
-    std.debug.print("native (Shanghai+ fixtures, exact): {d} / {d} passed\n", .{ native.pass, native.pass + native.fail });
+    std.debug.print("native (Shanghai+ fixtures, exact{s}): {d} / {d} passed\n", .{ if (via_rpc) ", through debug_traceTransaction over HTTP" else "", native.pass, native.pass + native.fail });
     if (all) {
         std.debug.print("pre-Shanghai fixtures run as Shanghai (not a gate): {d} / {d} match{s}\n", .{ other.pass, other.pass + other.fail, if (ignore_gas) " ignoring gas/gasUsed/balance" else " exactly" });
     } else std.debug.print("pre-Shanghai fixtures not applicable: {d} (--all runs them as Shanghai)\n", .{other.skipped});
@@ -79,6 +95,8 @@ pub fn main(init: std.process.Init) !void {
 /// `--ignore-gas` (with `--all`, for the pre-Shanghai fixtures): skip the
 /// gas-dependent fields (`gas`, `gasUsed`, `balance`) when comparing.
 var ignore_gas = false;
+/// `--rpc`: through debug_traceTransaction over HTTP (see the file comment).
+var via_rpc = false;
 
 fn gasKey(k: []const u8) bool {
     return std.mem.eql(u8, k, "gas") or std.mem.eql(u8, k, "gasUsed") or std.mem.eql(u8, k, "balance");
@@ -202,7 +220,21 @@ fn runFile(io: std.Io, ar: Allocator, path: []const u8, all: bool) !Outcome {
     }.f;
     var out: std.Io.Writer.Allocating = .init(ar);
     var gas_used: ?u64 = null;
-    if (std.mem.startsWith(u8, dir, "call_tracer")) {
+    if (via_rpc) {
+        const name: []const u8 = if (std.mem.startsWith(u8, dir, "call_tracer")) "callTracer" else if (std.mem.startsWith(u8, dir, "prestate_tracer")) "prestateTracer" else return error.UnknownTracerDir;
+        const tcfg_json = if (root.get("tracerConfig")) |c| try json.Stringify.valueAlloc(ar, c, .{}) else "null";
+        const cfg_json = try std.fmt.allocPrint(ar, "{{\"tracer\":\"{s}\",\"tracerConfig\":{s}}}", .{ name, tcfg_json });
+        var sched: zest.chain.block.BlobSchedule = switch (fork) {
+            .cancun => .{ .target = 3, .max = 6, .update_fraction = 3_338_477 },
+            .shanghai => .{ .target = 0, .max = 0, .update_fraction = 0 },
+            else => .{ .target = 6, .max = 9, .update_fraction = 5_007_716 },
+        };
+        if (cfg.get("blobSchedule")) |bs| if (bs.object.get(@tagName(fork))) |x| {
+            sched = .{ .target = @intCast(try num(x.object.get("target").?)), .max = @intCast(try num(x.object.get("max").?)), .update_fraction = @intCast(try num(x.object.get("baseFeeUpdateFraction").?)) };
+        };
+        const res = traceViaRpc(io, ar, &st, fork, env, chain_id, sched, raw, &d, cfg_json) catch |e| return .{ .native = native, .fork = @tagName(fork), .fail = try std.fmt.allocPrint(ar, "rpc path: {t}", .{e}) };
+        try out.writer.writeAll(res);
+    } else if (std.mem.startsWith(u8, dir, "call_tracer")) {
         var ct: tr.CallTracer = .{ .ar = ar, .cfg = .{ .only_top_call = flag(tcfg, "onlyTopCall"), .with_log = flag(tcfg, "withLog") } };
         const t = ct.tracer();
         switch (try tx_mod.applyTraced(gpa, &st, env, &d.tx, &t)) {
@@ -234,6 +266,108 @@ fn runFile(io: std.Io, ar: Allocator, path: []const u8, all: bool) !Outcome {
         return .{ .native = native, .fork = @tagName(fork), .fail = why.written() };
     }
     return .{ .native = native, .fork = @tagName(fork) };
+}
+
+/// The `--rpc` path (file comment): returns debug_traceTransaction's result text.
+fn traceViaRpc(io: std.Io, ar: Allocator, st: *State, fork: Fork, env: interp.BlockEnv, chain_id: u256, sched: zest.chain.block.BlobSchedule, raw: []const u8, d: *const txdec.Decoded, cfg_json: []const u8) ![]const u8 {
+    const gpa = std.heap.smp_allocator;
+    const blk = zest.chain.block;
+    const builder = zest.chain.builder;
+    const prague = fork.atLeast(.prague);
+    const cancun = fork.atLeast(.cancun);
+    if (prague) for (builder.system_contract_code) |k| {
+        if (!std.mem.eql(u8, &k.a, &blk.withdrawal_request_address) and !std.mem.eql(u8, &k.a, &blk.consolidation_request_address)) continue;
+        if (st.code(k.a).len != 0) continue;
+        const a = try st.getOrCreate(k.a);
+        const code = try fx.hexBytes(ar, k.hex);
+        a.code = code;
+        a.code_hash = P.keccak(code);
+        a.nonce = 1;
+    };
+    st.endTx();
+    var g = std.mem.zeroes(blk.Header);
+    g.ommers_hash = blk.empty_ommers_hash;
+    g.state_root = try st.stateRoot(gpa);
+    g.transactions_root = zest.trie.empty_root;
+    g.receipts_root = zest.trie.empty_root;
+    g.withdrawals_root = zest.trie.empty_root;
+    g.number = env.number - 1;
+    g.timestamp = env.timestamp - 1;
+    g.gas_limit = env.gas_limit;
+    g.gas_used = env.gas_limit / 2; // = the target: the child keeps the base fee
+    g.base_fee = env.base_fee;
+    g.extra_data = "";
+    g.no_blob_fields = !cancun;
+    g.no_requests_hash = !prague;
+    var empty_req = std.crypto.hash.sha2.Sha256.init(.{});
+    g.requests_hash = empty_req.finalResult();
+    g.hash = P.keccak(try blk.encodeHeader(ar, &g));
+    const acts = [_]zest.chain.spec.Activation{.{ .name = @tagName(fork), .time = 0, .rules = fork, .blobs = sched }};
+    const node = try zest.rpc.engine.Node.create(gpa, io, .{ .chain_id = chain_id, .forks = &acts }, st, g);
+    defer node.destroy();
+    node.pool.opts.accept_blobs_without_sidecar = true;
+    node.build_opts.gas_limit_target = env.gas_limit;
+    node.user_opts.apis.debug = true;
+
+    const srv = zest.rpc.server;
+    const server = try srv.Server.start(gpa, io, .{ .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) }, .secret = null, .max_body = zest.rpc.eth.user_max_body, .limits = zest.rpc.eth.user_limits }, zest.rpc.eth.handler(node));
+    defer server.stop();
+    const client = try srv.Client.connect(gpa, io, .{ .ip4 = std.Io.net.Ip4Address.loopback(server.port) });
+    defer client.close();
+    const post = struct {
+        fn f(c: *srv.Client, a: Allocator, method: []const u8, params: []const u8) !json.Value {
+            const r = try c.post(a, null, try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{s}}}", .{ method, params }));
+            const v = try json.parseFromSliceLeaky(json.Value, a, r.body, .{});
+            return v.object.get("result") orelse {
+                std.debug.print("{s}: {s}\n", .{ method, r.body });
+                return error.RpcError;
+            };
+        }
+    }.f;
+    _ = try post(client, ar, "eth_sendRawTransaction", try std.fmt.allocPrint(ar, "[\"0x{x}\"]", .{raw}));
+
+    // Build on the genesis (in process) and import through the Engine API handler.
+    const payload_json = blk2: {
+        node.enter();
+        defer node.leave();
+        const cfg = node.spec.configAt(env.timestamp) orelse return error.UnsupportedFork;
+        try node.tree.checkout(g.hash);
+        const anc = try node.tree.ancestry(ar, g.hash);
+        var it = try node.pool.iterator(ar, st, blk.baseFee(&g));
+        const attrs: builder.Attributes = .{ .timestamp = env.timestamp, .prev_randao = env.prevrandao, .fee_recipient = env.coinbase, .withdrawals = &.{}, .parent_beacon_block_root = @splat(0) };
+        const built = try builder.build(gpa, ar, &cfg, st, &g, &attrs, node.build_opts, anc.hashes, anc.base, &it);
+        if (built.block.txs.len != 1) return error.BuilderSkippedTheTx;
+        var w: std.Io.Writer.Allocating = .init(ar);
+        try zest.rpc.engine.Node.writePayload(&w.writer, &built);
+        break :blk2 w.written();
+    };
+    const gp = try json.parseFromSliceLeaky(json.Value, ar, payload_json, .{});
+    var ep = gp.object.get("executionPayload").?;
+    var vh: std.ArrayList(u8) = .empty;
+    try vh.append(ar, '[');
+    if (d.tx.blob_hashes) |hs| for (hs, 0..) |h, i| try vh.print(ar, "{s}\"0x{x}\"", .{ if (i == 0) "" else ",", &h });
+    try vh.append(ar, ']');
+    const z = "0x0000000000000000000000000000000000000000000000000000000000000000";
+    const np = if (prague)
+        try std.fmt.allocPrint(ar, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV4\",\"params\":[{f},{s},\"{s}\",{f}]}}", .{ json.fmt(ep, .{}), vh.items, z, json.fmt(gp.object.get("executionRequests").?, .{}) })
+    else if (cancun)
+        try std.fmt.allocPrint(ar, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV3\",\"params\":[{f},{s},\"{s}\"]}}", .{ json.fmt(ep, .{}), vh.items, z })
+    else blk2: {
+        _ = ep.object.orderedRemove("blobGasUsed");
+        _ = ep.object.orderedRemove("excessBlobGas");
+        break :blk2 try std.fmt.allocPrint(ar, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_newPayloadV2\",\"params\":[{f}]}}", .{json.fmt(ep, .{})});
+    };
+    const eh = node.handler();
+    const st_resp = (try zest.rpc.jsonrpc.handle(ar, np, eh)).?;
+    if (std.mem.indexOf(u8, st_resp, "\"VALID\"") == null) {
+        std.debug.print("newPayload: {s}\n", .{st_resp});
+        return error.PayloadNotValid;
+    }
+    const bh = ep.object.get("blockHash").?.string;
+    _ = (try zest.rpc.jsonrpc.handle(ar, try std.fmt.allocPrint(ar, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[{{\"headBlockHash\":\"{s}\",\"safeBlockHash\":\"{s}\",\"finalizedBlockHash\":\"{s}\"}},null]}}", .{ bh, z, z }), eh)).?;
+
+    const res = try post(client, ar, "debug_traceTransaction", try std.fmt.allocPrint(ar, "[\"0x{x}\",{s}]", .{ &d.hash, cfg_json }));
+    return json.Stringify.valueAlloc(ar, res, .{});
 }
 
 /// Semantic JSON equality (key order free, "0x…" strings case-insensitive);

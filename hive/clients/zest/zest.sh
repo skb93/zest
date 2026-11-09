@@ -15,7 +15,7 @@
 #  - HIVE_NETWORK_ID, HIVE_BOOTNODE: devp2p (zest dials out only unless --p2p.listen is given)
 #
 # zest implements Shanghai and later (the genesis must be at Shanghai or later); pre-merge
-# chains, Amsterdam, clique mining, GraphQL and WebSocket are not supported.
+# chains, Amsterdam, clique mining and GraphQL are not supported (WebSocket RPC: 8546).
 
 set -e
 
@@ -62,6 +62,7 @@ set -e
 
 FLAGS="$COMMON --allow-non-loopback"
 FLAGS="$FLAGS --http.addr 0.0.0.0 --http.port 8545"
+FLAGS="$FLAGS --ws.addr 0.0.0.0 --ws.port 8546"
 FLAGS="$FLAGS --authrpc.addr 0.0.0.0 --authrpc.port 8551 --authrpc.jwtsecret /jwt.secret"
 FLAGS="$FLAGS --status-secs 0"
 
