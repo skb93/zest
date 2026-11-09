@@ -18,7 +18,7 @@
 //!    A payload extending any known block (side chain) is fully validated, so
 //!    ACCEPTED is never returned. Does not move the head.
 //!  * `engine_forkchoiceUpdatedV2` (Shanghai attributes) / `V3` (Cancun and later; the
-//!    other version's attribute structure → -32602): forkchoiceState malformed → -32602;
+//!    other version's attribute structure → -38003): forkchoiceState malformed → -32602;
 //!    payloadAttributes malformed → -38003, its timestamp not in an implemented
 //!    fork → -38005 (both before anything changes). Unknown head → SYNCING
 //!    (or INVALID if it is a known-invalid payload); known head → safe and
@@ -803,17 +803,14 @@ pub const Node = struct {
         // payloadAttributes: structure (-38003) and fork (-38005) before anything changes.
         var attrs: ?builder.Attributes = null;
         if (params.len == 2 and params[1] != .null) {
-            // The wrong attributes structure for the version → -32602 (cancun.md).
-            // (A well-formed structure of the other version; anything else malformed → -38003.)
-            const other_ok = if (parseAttributes(ar, params[1], version < 3)) |_| true else |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => false,
-            };
-            if (version < 3 and params[1] == .object and params[1].object.get("parentBeaconBlockRoot") != null and other_ok)
-                return .fail(rpc.invalid_params);
+            // The attributes structure of the other version (V3 without parentBeaconBlockRoot,
+            // V2 with one) is invalid payload attributes, -38003, before the fork check (what
+            // hive's engine-cancun suite expects, like geth).
+            if (version < 3 and params[1] == .object and params[1].object.get("parentBeaconBlockRoot") != null)
+                return .fail(rpc.invalid_payload_attributes);
             const a = parseAttributes(ar, params[1], version >= 3) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return .fail(if (other_ok) rpc.invalid_params else rpc.invalid_payload_attributes),
+                else => return .fail(rpc.invalid_payload_attributes),
             };
             const cfg = n.spec.configAt(a.timestamp) orelse return .fail(rpc.unsupported_fork);
             // V2 ⇔ Shanghai, V3 ⇔ Cancun and later.
@@ -1291,9 +1288,9 @@ test "engine: Shanghai (fcU V2 → getPayloadV2 → newPayloadV2) and Cancun (V3
         const good_v: []const u8 = if (fork == .shanghai) "engine_forkchoiceUpdatedV2" else "engine_forkchoiceUpdatedV3";
         const bad_v: []const u8 = if (fork == .shanghai) "engine_forkchoiceUpdatedV3" else "engine_forkchoiceUpdatedV2";
         const good_a: []const u8 = if (fork == .shanghai) a2 else a3;
-        // The other version with its own structure: wrong fork; with the other structure: -32602.
+        // The other version with its own structure: wrong fork; with the other structure: -38003.
         try testing.expectEqual(@as(i64, -38005), try S.code(ar, h, bad_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, if (fork == .shanghai) a3 else a2 })));
-        try testing.expectEqual(@as(i64, -32602), try S.code(ar, h, good_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, if (fork == .shanghai) a3 else a2 })));
+        try testing.expectEqual(@as(i64, -38003), try S.code(ar, h, good_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, if (fork == .shanghai) a3 else a2 })));
         const r = try S.call(ar, h, good_v, try std.fmt.allocPrint(ar, "[{s},{s}]", .{ fcs, good_a }));
         const idp = try std.fmt.allocPrint(ar, "[\"{s}\"]", .{r.object.get("payloadId").?.string});
         const gp_v: []const u8 = if (fork == .shanghai) "engine_getPayloadV2" else "engine_getPayloadV3";
