@@ -252,6 +252,12 @@ test "sync: CL targets beyond our chain — SYNCING, backfill from peers (hash w
     // served from the chain DB.
     const b3 = try call(ar, h, "eth_getBlockByNumber", "[\"0x3\",false]");
     try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "0x{x}", .{&c.blocks[3].header.hash}), b3.object.get("hash").?.string);
+    // That block's payload sent again (a CL replaying from an old checkpoint; hive "Re-Execute
+    // Payload"): VALID — not SYNCING (it was answered SYNCING and its parent made a sync target).
+    try testing.expect(n.tree.get(c.blocks[3].header.hash) == null);
+    const again = try call(ar, h, "engine_newPayloadV4", try c.payloadParams(ar, 3));
+    try testing.expectEqualStrings("VALID", again.object.get("status").?.string);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(ar, "0x{x}", .{&c.blocks[3].header.hash}), again.object.get("latestValidHash").?.string);
 
     // The store: every block canonical, state root = block 301's, chain DB consistent.
     drv.stop();

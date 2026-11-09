@@ -442,7 +442,9 @@ pub const Node = struct {
 
         const hash = np.payload.block_hash;
         const parent_hash = np.payload.parent_hash;
-        const known = n.tree.get(hash) != null;
+        // Known: in the tree, or (disk mode) a block of the chain DB below the tree's root — an
+        // already imported, finalized payload sent again (hive "Re-Execute Payload") is VALID.
+        const known = n.tree.get(hash) != null or (n.disk and n.headerOf(hash) != null);
         if (known or n.invalid.contains(hash) or n.tree.get(parent_hash) == null) {
             // Not executed here: still verify blockHash / transactions / blob hashes (even while syncing).
             _ = pl.toBlock(ar, &np, cfg.chain_id) catch |e| switch (e) {
