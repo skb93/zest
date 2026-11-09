@@ -197,6 +197,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(engine_server);
+    b.step("engine", "Build only zig-out/bin/zest-engine").dependOn(&b.addInstallArtifact(engine_server, .{}).step);
 
     // The node binary (src/node) and its restart / kill test driver.
     const exe = b.addExecutable(.{
@@ -259,6 +260,18 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(rpctest);
+
+    const subtest = b.addExecutable(.{
+        .name = "zest-subtest",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/subtest.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+    });
+    b.installArtifact(subtest);
+    b.step("subtest", "Build only zig-out/bin/zest-subtest").dependOn(&b.addInstallArtifact(subtest, .{}).step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());

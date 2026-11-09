@@ -74,6 +74,10 @@ pub const Config = struct {
     http: ?Io.net.IpAddress = null,
     /// Namespaces of the user RPC port (`--http.api`).
     http_api: zest.rpc.eth.Apis = .{},
+    /// WebSocket JSON-RPC listener (`--ws`): subscriptions + the user RPC.
+    ws: ?Io.net.IpAddress = null,
+    /// Namespaces of the WebSocket port (`--ws.api`).
+    ws_api: zest.rpc.eth.Apis = .{},
     metrics: ?Io.net.IpAddress = null,
     allow_non_loopback: bool = false,
     p2p: bool = true,
@@ -462,6 +466,16 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
         };
         log.info("user RPC listening", .{ .addr = a, .port = user_srv.?.port, .debug = cfg.http_api.debug });
     }
+    var ws_sessions: zest.rpc.subs.Sessions = .{ .node = node, .apis = cfg.ws_api, .gpa = gpa };
+    var ws_srv: ?*server.Server = null;
+    defer if (ws_srv) |s| s.stop();
+    if (cfg.ws) |a| {
+        ws_srv = server.Server.start(gpa, io, .{ .address = a, .allow_non_loopback = cfg.allow_non_loopback, .secret = null, .max_body = zest.rpc.eth.user_max_body, .limits = zest.rpc.eth.user_limits, .ws = .{ .sessions = ws_sessions.iface(), .max_message = zest.rpc.eth.user_max_body }, .max_conns = 256 }, zest.rpc.eth.handler(node)) catch |e| {
+            log.err("cannot listen (WebSocket RPC)", .{ .addr = a, .err = e });
+            return 1;
+        };
+        log.info("WebSocket RPC listening", .{ .addr = a, .port = ws_srv.?.port, .debug = cfg.ws_api.debug });
+    }
 
     // devp2p: outbound only.
     var mgr: ?*peers.Manager = null;
@@ -573,6 +587,8 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
     engine_up = false;
     if (user_srv) |us| us.stop();
     user_srv = null;
+    if (ws_srv) |s| s.stop();
+    ws_srv = null;
     log.info("RPC servers stopped", .{});
     drv.deinit();
     drv_up = false;

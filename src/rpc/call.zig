@@ -119,18 +119,39 @@ pub const Recorder = struct {
 /// rule by `adjustEnv`). The caller must roll the state back
 /// (`rollbackBlock`) afterwards. `rec`: copy the warm sets out.
 pub fn execute(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, args: *const Args, rec: ?*Recorder) interp.Internal!Outcome {
-    return executeImpl(gpa, ar, st, env, args, rec, null);
+    return executeImpl(gpa, ar, st, env, args, rec, null, .{});
 }
+
+/// eth_simulateV1 (`simulate.zig`): a call as a block transaction would run —
+/// the gas refund goes back to the sender and the tip to the coinbase (kept in
+/// the state: the next call / block sees them), the hooks of `tracer` (log
+/// collection, transfer logs) are called, and with `nonce` set (validation
+/// mode) the account nonce must equal it. The caller rolls back at the end.
+pub const SimOpts = struct { tracer: ?*const interp.Tracer = null, nonce: ?u64 = null };
+
+pub fn executeSim(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, args: *const Args, opts: SimOpts) interp.Internal!union(enum) { invalid: Invalid, nonce_low: u64, nonce_high: u64, done: Done } {
+    if (opts.nonce) |want| {
+        const have = st.nonce(args.from);
+        if (want < have) return .{ .nonce_low = have };
+        if (want > have) return .{ .nonce_high = have };
+    }
+    return switch (try executeImpl(gpa, ar, st, env, args, null, opts.tracer, .{ .settle = true })) {
+        .invalid => |i| .{ .invalid = i },
+        .done => |d| .{ .done = d },
+    };
+}
+
+const Extra = struct { settle: bool = false };
 
 /// `execute` under an execution tracer (`debug_traceCall`): `tx_start` before
 /// the sender is charged, every frame / opcode hook, then the gas refund to the
 /// sender and the tip to the coinbase (as a transaction would; prestateTracer's
 /// diff mode sees them) and `tx_end` with the gas used. The caller rolls back.
 pub fn executeTraced(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, args: *const Args, tracer: *const interp.Tracer) interp.Internal!Outcome {
-    return executeImpl(gpa, ar, st, env, args, null, tracer);
+    return executeImpl(gpa, ar, st, env, args, null, tracer, .{ .settle = true });
 }
 
-fn executeImpl(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, args: *const Args, rec: ?*Recorder, tracer: ?*const interp.Tracer) interp.Internal!Outcome {
+fn executeImpl(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, args: *const Args, rec: ?*Recorder, tracer: ?*const interp.Tracer, x: Extra) interp.Internal!Outcome {
     const pr = args.prices(env.base_fee);
     if (args.blob_hashes) |hs| {
         if (!env.fork.atLeast(.cancun)) return .{ .invalid = .type_not_supported }; // EIP-4844
@@ -225,11 +246,11 @@ fn executeImpl(gpa: Allocator, ar: Allocator, st: *State, env: interp.BlockEnv, 
     const peak = args.gas - r.gas_left;
     const refund: u64 = @intCast(@min(@max(st.refund, 0), peak / 5));
     const used = if (prague) @max(peak - refund, ig.floor) else peak - refund;
-    if (tracer) |t| {
+    if (x.settle) {
         try st.addBalance(args.from, @as(u256, args.gas - used) * pr.price);
         try st.addBalance(env.coinbase, @as(u256, used) * (pr.price -| env.base_fee));
-        if (t.vt.tx_end) |h| try h(t.ctx, &evm, used);
     }
+    if (tracer) |t| if (t.vt.tx_end) |h| try h(t.ctx, &evm, used);
     if (rec) |rc| {
         var it = st.warm_addrs.keyIterator();
         while (it.next()) |k| try rc.addrs.put(ar, k.*, {});

@@ -89,6 +89,11 @@
 //!    an exclusion proof with zero values (`proof.zig`).
 //!  * `debug_*` (only when `Options.apis.debug`, `--http.api …,debug`; never on
 //!    the Engine API port): `debug.zig`.
+//!  * `eth_newFilter` / `eth_newBlockFilter` / `eth_newPendingTransactionFilter` /
+//!    `eth_getFilterChanges` / `eth_getFilterLogs` / `eth_uninstallFilter`:
+//!    `subs.zig` (both ports); `eth_subscribe` / `eth_unsubscribe`: WebSocket
+//!    sessions only (`subs.zig`), here -32601 "notifications not supported".
+//!  * `eth_simulateV1`: `simulate.zig`.
 //!
 //! Namespaces: the user port serves `Options.apis` (`--http.api`, default
 //! eth,net,web3); a method of a disabled namespace → -32601.
@@ -111,6 +116,7 @@ const engine = @import("engine.zig");
 const rpc = @import("jsonrpc.zig");
 const call_mod = @import("call.zig");
 const debug = @import("debug.zig");
+const simulate = @import("simulate.zig");
 const proof = @import("../proof.zig");
 const chaindata = @import("chaindata.zig");
 const Receipt = chaindata.Receipt;
@@ -217,10 +223,15 @@ pub fn handler(n: *Node) rpc.Handler {
 
 fn userCall(ctx: *anyopaque, ar: Allocator, method: []const u8, params: []const json.Value) Outcome {
     const n: *Node = @ptrCast(@alignCast(ctx));
+    return userCallApis(n, n.user_opts.apis, ar, method, params);
+}
+
+/// One user-RPC call with these namespaces (HTTP: `user_opts.apis`; WebSocket: `--ws.api`).
+pub fn userCallApis(n: *Node, apis: Apis, ar: Allocator, method: []const u8, params: []const json.Value) Outcome {
     const t0 = nowNs(n.io);
     n.enter();
     defer n.leave();
-    const o = dispatchUser(n, ar, method, params) catch |e| {
+    const o = dispatchUser(n, apis, ar, method, params) catch |e| {
         n.recordCall(method, t0, true);
         return internal(e);
     };
@@ -282,12 +293,21 @@ pub const Method = enum {
     eth_getLogs,
     eth_sendRawTransaction,
     eth_getProof,
+    eth_subscribe,
+    eth_unsubscribe,
+    eth_newFilter,
+    eth_newBlockFilter,
+    eth_newPendingTransactionFilter,
+    eth_getFilterChanges,
+    eth_getFilterLogs,
+    eth_uninstallFilter,
+    eth_simulateV1,
 };
 
 /// The user port: the namespaces `n.user_opts.apis` enables (`debug_` → `debug.zig`).
 /// Null: not a method there. Lock held.
-pub fn dispatchUser(n: *Node, ar: Allocator, method: []const u8, params: []const json.Value) !?Outcome {
-    if (!n.user_opts.apis.allows(method)) return null;
+pub fn dispatchUser(n: *Node, apis: Apis, ar: Allocator, method: []const u8, params: []const json.Value) !?Outcome {
+    if (!apis.allows(method)) return null;
     if (std.mem.startsWith(u8, method, "debug_")) return debug.dispatch(n, ar, method, params);
     return dispatch(n, ar, method, params);
 }
@@ -349,6 +369,10 @@ fn dispatchMethod(n: *Node, ar: Allocator, m: Method, params: []const json.Value
         .eth_getLogs => try getLogs(n, ar, params),
         .eth_sendRawTransaction => try n.sendRawTransaction(ar, params),
         .eth_getProof => try getProof(n, ar, params),
+        // WebSocket sessions answer these themselves (`subs.zig`).
+        .eth_subscribe, .eth_unsubscribe => .{ .err = .{ .code = rpc.method_not_found, .message = "notifications not supported" } },
+        .eth_newFilter, .eth_newBlockFilter, .eth_newPendingTransactionFilter, .eth_getFilterChanges, .eth_getFilterLogs, .eth_uninstallFilter => (try n.subs.filterMethod(n, ar, @tagName(m), params)).?,
+        .eth_simulateV1 => try simulate.simulateV1(n, ar, params),
     };
     return o;
 }
@@ -680,7 +704,7 @@ fn getBlock(n: *Node, ar: Allocator, params: []const json.Value, key: BlockKey, 
     };
 }
 
-fn writeHeaderFields(w: *Writer, h: *const blk.Header) Writer.Error!void {
+pub fn writeHeaderFields(w: *Writer, h: *const blk.Header) Writer.Error!void {
     // Shanghai headers (17 fields) have no blob fields / beacon root; Cancun (20) no requestsHash.
     try w.print("\"baseFeePerGas\":\"0x{x}\",", .{h.base_fee});
     if (!h.no_blob_fields) try w.print("\"blobGasUsed\":\"0x{x}\",", .{h.blob_gas_used});
@@ -695,7 +719,7 @@ fn writeHeaderFields(w: *Writer, h: *const blk.Header) Writer.Error!void {
     try w.print("\"transactionsRoot\":\"0x{x}\",\"withdrawalsRoot\":\"0x{x}\"", .{ &h.transactions_root, &h.withdrawals_root });
 }
 
-fn writeHeaderObject(w: *Writer, h: *const blk.Header) Writer.Error!void {
+pub fn writeHeaderObject(w: *Writer, h: *const blk.Header) Writer.Error!void {
     try w.writeByte('{');
     try writeHeaderFields(w, h);
     try w.writeByte('}');
@@ -743,7 +767,7 @@ fn effectivePrice(t: *const evm_tx.Tx, base_fee: u256) u256 {
     return t.gas_price orelse @min(t.max_fee, base_fee +| t.max_priority_fee);
 }
 
-const TxPos = struct { header: *const blk.Header, index: usize };
+pub const TxPos = struct { header: *const blk.Header, index: usize };
 
 fn writeAccessList(w: *Writer, al: []const evm_tx.AccessListEntry) Writer.Error!void {
     try w.writeByte('[');
@@ -757,7 +781,7 @@ fn writeAccessList(w: *Writer, al: []const evm_tx.AccessListEntry) Writer.Error!
 
 /// A transaction object (geth `RPCTransaction` field order). `pos` null:
 /// a pooled transaction (block fields null, `gasPrice` = the fee cap).
-fn writeTx(w: *Writer, n: *Node, d: *const txdec.Decoded, pos: ?TxPos) Writer.Error!void {
+pub fn writeTx(w: *Writer, n: *Node, d: *const txdec.Decoded, pos: ?TxPos) Writer.Error!void {
     _ = n;
     const t = &d.tx;
     const sig = txSig(d.encoding);
@@ -807,9 +831,14 @@ fn txBloom(logs: []const state_mod.Log) blk.Bloom {
 }
 
 fn writeLog(w: *Writer, l: *const state_mod.Log, h: *const blk.Header, tx_hash: *const Hash, tx_index: usize, log_index: usize) Writer.Error!void {
+    return writeLogR(w, l, h, tx_hash, tx_index, log_index, false);
+}
+
+/// A log object; `removed`: the block left the canonical chain (subscriptions / filters on a reorg).
+pub fn writeLogR(w: *Writer, l: *const state_mod.Log, h: *const blk.Header, tx_hash: *const Hash, tx_index: usize, log_index: usize, removed: bool) Writer.Error!void {
     try w.print("{{\"address\":\"0x{x}\",\"topics\":[", .{&l.address});
     for (l.topics, 0..) |t, i| try w.print("{s}\"0x{x}\"", .{ if (i == 0) "" else ",", &t });
-    try w.print("],\"data\":\"0x{x}\",\"blockNumber\":\"0x{x}\",\"transactionHash\":\"0x{x}\",\"transactionIndex\":\"0x{x}\",\"blockHash\":\"0x{x}\",\"blockTimestamp\":\"0x{x}\",\"logIndex\":\"0x{x}\",\"removed\":false}}", .{ l.data, h.number, tx_hash, tx_index, &h.hash, h.timestamp, log_index });
+    try w.print("],\"data\":\"0x{x}\",\"blockNumber\":\"0x{x}\",\"transactionHash\":\"0x{x}\",\"transactionIndex\":\"0x{x}\",\"blockHash\":\"0x{x}\",\"blockTimestamp\":\"0x{x}\",\"logIndex\":\"0x{x}\",\"removed\":{}}}", .{ l.data, h.number, tx_hash, tx_index, &h.hash, h.timestamp, log_index, removed });
 }
 
 /// Receipt `i` of block `b` (geth's field set, alphabetical as geth prints it).
@@ -929,12 +958,12 @@ fn getBlockReceipts(n: *Node, ar: Allocator, params: []const json.Value) !Outcom
 
 // --- eth_getLogs -----------------------------------------------------------------
 
-const Filter = struct {
+pub const Filter = struct {
     addresses: []const Address,
     /// Per position: null = any, else one of these.
     topics: []const ?[]const Hash,
 
-    fn matches(f: *const Filter, l: *const state_mod.Log) bool {
+    pub fn matches(f: *const Filter, l: *const state_mod.Log) bool {
         if (f.addresses.len > 0) {
             for (f.addresses) |a| {
                 if (std.mem.eql(u8, &a, &l.address)) break;
@@ -955,7 +984,7 @@ const Filter = struct {
     }
 
     /// The block's bloom may contain a matching log.
-    fn mayMatch(f: *const Filter, bloom: *const blk.Bloom) bool {
+    pub fn mayMatch(f: *const Filter, bloom: *const blk.Bloom) bool {
         if (f.addresses.len > 0) {
             for (f.addresses) |a| {
                 if (bloomHas(bloom, &a)) break;
@@ -978,7 +1007,7 @@ pub fn bloomHas(bloom: *const blk.Bloom, data: []const u8) bool {
     return true;
 }
 
-fn parseFilter(ar: Allocator, o: json.ObjectMap) !?Filter {
+pub fn parseFilter(ar: Allocator, o: json.ObjectMap) !?Filter {
     var addrs: std.ArrayList(Address) = .empty;
     if (o.get("address")) |a| switch (a) {
         .null => {},
@@ -1016,7 +1045,7 @@ fn parseFilter(ar: Allocator, o: json.ObjectMap) !?Filter {
 }
 
 /// Block number of a filter bound (hash strings are not accepted).
-fn filterBound(n: *Node, v: ?json.Value) !union(enum) { number: u64, err: Outcome } {
+pub fn filterBound(n: *Node, v: ?json.Value) !union(enum) { number: u64, err: Outcome } {
     const x = v orelse return .{ .number = n.headerOf(n.tree.head).?.number };
     if (x == .null) return .{ .number = n.headerOf(n.tree.head).?.number };
     if (x != .string or x.string.len == 66) return .{ .err = bad() };
@@ -1034,7 +1063,7 @@ fn filterBound(n: *Node, v: ?json.Value) !union(enum) { number: u64, err: Outcom
     };
 }
 
-fn getLogs(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
+pub fn getLogs(n: *Node, ar: Allocator, params: []const json.Value) !Outcome {
     if (params.len != 1 or params[0] != .object) return bad();
     const o = params[0].object;
     const f = try parseFilter(ar, o) orelse return bad();
@@ -1796,7 +1825,7 @@ const test_initcode = "604e80600b6000396000f3";
 const z62 = "00000000000000000000000000000000000000000000000000000000000000";
 const z64 = z62 ++ "00";
 
-const TestChain = struct {
+pub const TestChain = struct {
     c: builder.Chain,
     n: *Node,
     sk: [32]u8,
@@ -1806,25 +1835,25 @@ const TestChain = struct {
 
     const osaka_only = [_]spec_mod.Activation{.{ .name = "Osaka", .time = 0, .rules = .osaka, .blobs = .{ .target = 6, .max = 9, .update_fraction = 5_007_716 } }};
 
-    fn deinit(t: *TestChain) void {
+    pub fn deinit(t: *TestChain) void {
         t.n.destroy();
         t.c.st.deinit();
     }
 };
 
-fn hexAlloc(ar: Allocator, comptime s: []const u8) ![]u8 {
+pub fn hexAlloc(ar: Allocator, comptime s: []const u8) ![]u8 {
     const out = try ar.alloc(u8, s.len / 2);
     _ = try std.fmt.hexToBytes(out, s);
     return out;
 }
 
-fn rpcValue(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u8) !json.Value {
+pub fn rpcValue(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u8) !json.Value {
     const body = try std.fmt.allocPrint(ar, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{s}}}", .{ method, params });
     const got = (try rpc.handle(ar, body, h)).?;
     return try json.parseFromSliceLeaky(json.Value, ar, got, .{});
 }
 
-fn rpcResult(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u8) !json.Value {
+pub fn rpcResult(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u8) !json.Value {
     const v = try rpcValue(ar, h, method, params);
     return v.object.get("result") orelse {
         std.debug.print("{s}({s}) → {f}\n", .{ method, params, std.json.fmt(v, .{}) });
@@ -1832,7 +1861,7 @@ fn rpcResult(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const 
     };
 }
 
-fn rpcError(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u8) !json.ObjectMap {
+pub fn rpcError(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u8) !json.ObjectMap {
     const v = try rpcValue(ar, h, method, params);
     const e = v.object.get("error") orelse {
         std.debug.print("{s}({s}) → {f} (expected an error)\n", .{ method, params, std.json.fmt(v, .{}) });
@@ -1841,7 +1870,7 @@ fn rpcError(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u
     return e.object;
 }
 
-fn expectCode(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u8, code: i64) !void {
+pub fn expectCode(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u8, code: i64) !void {
     const e = try rpcError(ar, h, method, params);
     if (e.get("code").?.integer != code) {
         std.debug.print("{s}({s}) → code {d}, want {d}\n", .{ method, params, e.get("code").?.integer, code });
@@ -1849,7 +1878,7 @@ fn expectCode(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const
     }
 }
 
-fn expectStr(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u8, want: []const u8) !void {
+pub fn expectStr(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const u8, want: []const u8) !void {
     const r = try rpcResult(ar, h, method, params);
     if (r != .string or !std.ascii.eqlIgnoreCase(r.string, want)) {
         std.debug.print("{s}({s}) → {f}, want {s}\n", .{ method, params, std.json.fmt(r, .{}), want });
@@ -1857,12 +1886,12 @@ fn expectStr(ar: Allocator, h: rpc.Handler, method: []const u8, params: []const 
     }
 }
 
-fn hexNum(comptime T: type, v: json.Value) !T {
+pub fn hexNum(comptime T: type, v: json.Value) !T {
     return std.fmt.parseInt(T, v.string[2..], 16);
 }
 
 /// fcU(attributes) → getPayloadV5 → newPayloadV4 → fcU(head): one block from the pool.
-fn mine(ar: Allocator, eh: rpc.Handler, head: Hash, ts: u64) !Hash {
+pub fn mine(ar: Allocator, eh: rpc.Handler, head: Hash, ts: u64) !Hash {
     const z = "0x0000000000000000000000000000000000000000000000000000000000000000";
     const fcu = try std.fmt.allocPrint(ar, "[{{\"headBlockHash\":\"0x{x}\",\"safeBlockHash\":\"{s}\",\"finalizedBlockHash\":\"{s}\"}},{{\"timestamp\":\"0x{x}\",\"prevRandao\":\"{s}\",\"suggestedFeeRecipient\":\"0x{x}\",\"withdrawals\":[],\"parentBeaconBlockRoot\":\"{s}\"}}]", .{ &head, z, z, ts, z, &@as(Address, @splat(0xfe)), z });
     const r1 = try rpcResult(ar, eh, "engine_forkchoiceUpdatedV3", fcu);
@@ -1877,7 +1906,7 @@ fn mine(ar: Allocator, eh: rpc.Handler, head: Hash, ts: u64) !Hash {
     return pl.fixedData(32, .{ .string = bh });
 }
 
-fn sendTx(ar: Allocator, h: rpc.Handler, t: *TestChain, nonce: u64, to: ?Address, value: u256, data: []const u8, gas: u64) !Hash {
+pub fn sendTx(ar: Allocator, h: rpc.Handler, t: *TestChain, nonce: u64, to: ?Address, value: u256, data: []const u8, gas: u64) !Hash {
     const raw = try pool_mod.signDynamicFee(ar, &t.sk, 1, nonce, 2 * gwei, 10 * gwei, gas, to, value, data);
     const r = try rpcResult(ar, h, "eth_sendRawTransaction", try std.fmt.allocPrint(ar, "[\"0x{x}\"]", .{raw}));
     return pl.fixedData(32, r);
@@ -1886,7 +1915,7 @@ fn sendTx(ar: Allocator, h: rpc.Handler, t: *TestChain, nonce: u64, to: ?Address
 /// Block 1: deploy the contract (tx0), send 5 wei to 0x77.. (tx1).
 /// Block 2: call the contract with `01 02 03` (store + log, tx2).
 /// Block 3: empty. Then tx3 (nonce 3) stays in the pool.
-fn testChain(t: *TestChain, ar: Allocator) !void {
+pub fn testChain(t: *TestChain, ar: Allocator) !void {
     t.sk = @splat(0x11);
     t.sender = try pool_mod.testAddress(&t.sk);
     try builder.testChain(&t.c, ar, &.{t.sender});
@@ -1902,7 +1931,7 @@ fn testChain(t: *TestChain, ar: Allocator) !void {
     t.txs[3] = try sendTx(ar, eh, t, 3, @splat(0x78), 1, "", 21000);
 }
 
-fn fmtA(a: Allocator, comptime fmt: []const u8, args: anytype) ![]const u8 {
+pub fn fmtA(a: Allocator, comptime fmt: []const u8, args: anytype) ![]const u8 {
     return std.fmt.allocPrint(a, fmt, args);
 }
 

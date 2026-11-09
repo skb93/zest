@@ -107,6 +107,12 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    behind `chaindata.ChainData` (in memory now; a `chaindb.Reader` adapter exists for the disk node).
    `zest-rpctest` checks it over HTTP on every EEST engine chain (see Build / test). Plus `engine_newPayloadV2/V3`
    (Shanghai / Cancun) and fork-correct header JSON.
+   ✅ **WebSocket, subscriptions, filters, `eth_simulateV1`** (11-09, agent 40; `src/rpc/ws.zig`, `subs.zig`,
+   `simulate.zig`; HANDOFF 5h): `zest --ws`, `eth_subscribe` (newHeads, logs with `removed: true` on reorgs,
+   newPendingTransactions, syncing), `eth_newFilter` / `eth_newBlockFilter` / `eth_newPendingTransactionFilter` /
+   `eth_getFilterChanges` / `eth_getFilterLogs` / `eth_uninstallFilter`, `eth_simulateV1` (chained blocks, block and
+   state overrides, validation, traceTransfers, full txs). `zest-subtest` checks the events end to end over real
+   sockets on every side-chain pair of the EEST engine fixtures (see Build / test).
    ✅ **`eth_getProof` / `debug_trace*`** (routed 11-08, agent 38: `eth_getProof` on both ports, `debug_traceTransaction`,
    `debug_traceBlockByNumber/Hash`, `debug_traceCall` on the user port with `--http.api …,debug`, `src/rpc/debug.zig`;
    HANDOFF 5f): EIP-1186 proofs from the in-memory tries
@@ -406,6 +412,8 @@ zest --genesis genesis.json --datadir DIR …        zest --fixture case.json [-
 | `--datadir DIR` | (required) | created if missing; restart = same head, safe, finalized |
 | `--authrpc.addr / .port / .jwtsecret` | 127.0.0.1:8551, `DIR/jwt.hex` (created 0600) | Engine API |
 | `--http`, `--http.addr / .port` | off; 127.0.0.1:8545 | user JSON-RPC (`eth_`/`net_`/`web3_`, no JWT; incl. `eth_getProof`) |
+| `--ws`, `--ws.addr / .port` | off; 127.0.0.1:8546 | WebSocket JSON-RPC (RFC 6455; the user RPC + `eth_subscribe` newHeads / logs / newPendingTransactions / syncing; 5 MiB messages, 256 connections, bounded queues: a slow consumer is closed with 1008) |
+| `--ws.api eth,net,web3[,debug]` | eth,net,web3 | namespaces of the WebSocket port |
 | `--http.api eth,net,web3[,debug]` | eth,net,web3 | namespaces of the user port; `debug` adds `debug_traceTransaction`, `debug_traceBlockByNumber/Hash`, `debug_traceCall` (struct logger, callTracer, prestateTracer; 5 s / 1 M entries / 128 MiB per request; never on the Engine API port). Disk mode: proofs and traces at the head's state only (`traceCall`, `getProof` at latest); historical → -32000 "historical state not available" |
 | `--metrics`, `--metrics.addr / .port` | off; 127.0.0.1:6060 | `GET /metrics`, loopback only |
 | `--p2p on\|off`, `--maxpeers`, `--maxdialing`, `--maxdials` | on, 10, 8, 600 | outbound only (no TCP listener); discv4 + `--enrs FILE` (EIP-1459 list from `tools/enrtree-fetch.py`), `--bootnodes enode://…` |
@@ -504,6 +512,12 @@ every account (verified against the head root, values = `postState`); every tx's
 = the in-process `traceTx` replay and its receipt, every block's `debug_traceBlockByNumber` = the per-tx traces, the
 struct logger / prestateTracer / `debug_traceCall` on samples (`--no-debug` skips proofs and traces); finally the node's
 state must still be the head's.
+
+Subscriptions and filters: `python3 -I tools/sidechain-fixtures.py blockchain_tests_engine <fixtures> <out> --network Osaka`,
+then `zest-subtest --fork Osaka [--threads N] <out>`: per pair a node + WebSocket/HTTP server on 127.0.0.1 port 0,
+newHeads + logs subscriptions and block + log filters while the chain (with its reorgs) is imported; the events must
+be exactly what the fixture's parent links imply (removed logs with `removed: true`) and the filters' changes the
+subscriptions' events.
 
 Proofs and traces: `zest-blocktest --fork Osaka [--db DIR [--record-min 2]] --prove .` proves every pre/post account
 and slot of each chain at its head and verifies them against the head's state root (338,242 accounts + 2,304,843

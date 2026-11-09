@@ -116,6 +116,7 @@ const rpc = @import("jsonrpc.zig");
 const eth = @import("eth.zig");
 const debug = @import("debug.zig");
 const chaindata = @import("chaindata.zig");
+const subs_mod = @import("subs.zig");
 const chaindb = @import("../db/chaindb.zig");
 const Hash = P.Hash;
 const Outcome = rpc.Outcome;
@@ -249,6 +250,8 @@ pub const Node = struct {
     /// User RPC (`eth.zig`) options and caches.
     user_opts: eth.Options = .{},
     eth_cache: eth.Cache = .{},
+    /// Subscriptions + polling filters (`subs.zig`): fed by `leave`.
+    subs: subs_mod.Hub = undefined,
     /// Diagnostics.
     stats: struct { new_payload: usize = 0, fcu: usize = 0, valid: usize = 0, invalid: usize = 0, syncing: usize = 0, accepted: usize = 0, built: usize = 0, rebuilt: usize = 0, txs_added: usize = 0, pending_imported: usize = 0, too_deep: usize = 0 } = .{},
     /// Disk mode (`openDisk`).
@@ -283,7 +286,7 @@ pub const Node = struct {
         const n = try gpa.create(Node);
         errdefer gpa.destroy(n);
         if (!st.tracking) try st.enableTracking();
-        n.* = .{ .gpa = gpa, .io = io, .spec = spec, .st = st, .tree = undefined, .pool = .init(gpa, .{}), .chain_mem = .init(gpa) };
+        n.* = .{ .gpa = gpa, .io = io, .spec = spec, .st = st, .tree = undefined, .pool = .init(gpa, .{}), .chain_mem = .init(gpa), .subs = .init(gpa) };
         n.chain = n.chain_mem.chainData();
         n.tree = try tree_mod.Tree.init(gpa, &n.spec, st, genesis, 32);
         return n;
@@ -298,7 +301,7 @@ pub const Node = struct {
         const n = try gpa.create(Node);
         errdefer gpa.destroy(n);
         if (!st.tracking) try st.enableTracking();
-        n.* = .{ .gpa = gpa, .io = io, .spec = spec, .st = st, .tree = undefined, .pool = .init(gpa, .{}), .chain_mem = .init(gpa), .disk = true, .chain_db = .{ .db = db }, .cold_arena = .init(gpa) };
+        n.* = .{ .gpa = gpa, .io = io, .spec = spec, .st = st, .tree = undefined, .pool = .init(gpa, .{}), .chain_mem = .init(gpa), .disk = true, .chain_db = .{ .db = db }, .cold_arena = .init(gpa), .subs = .init(gpa) };
         n.chain = n.chain_db.chainData();
         n.tree = try tree_mod.Tree.open(gpa, &n.spec, st, .{ .chain = chain_opts });
         n.safe = n.tree.safe;
@@ -316,6 +319,7 @@ pub const Node = struct {
     /// to this thread); `on_leave` runs first.
     pub fn leave(n: *Node) void {
         // `on_leave` may read the store (e.g. headers below the root): before closing.
+        n.subs.onLeave(n);
         if (n.on_leave) |h| h.f(h.ctx, n);
         n.closeTxn();
         if (n.cold.count() + n.cold_hdr.count() > max_cold) {
@@ -360,6 +364,7 @@ pub const Node = struct {
         n.pool.deinit();
         n.chain_mem.deinit();
         n.eth_cache.deinit(n.gpa);
+        n.subs.deinit();
         n.gpa.destroy(n);
     }
 
@@ -990,6 +995,7 @@ pub const Node = struct {
             else => return .{ .err = .{ .code = rpc.server_error, .detail = pool_mod.reason(e) } },
         };
         n.stats.txs_added += 1;
+        n.subs.pendingTx(hash);
         return .{ .result = try std.fmt.allocPrint(ar, "\"0x{x}\"", .{&hash}) };
     }
 

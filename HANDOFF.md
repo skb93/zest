@@ -607,7 +607,7 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      cases; estimateGas returning the lower bound → 1 unit test, 618 / 638 (the rest: plain-transfer shortcut or no
      answer); receipts' `cumulativeGasUsed` + 1 → 1 unit test, 621 / 638 (receipts root / gasUsed checks; the
      survivors have no receipts).
-   * Open: ~~eth_getProof / debug_* routes~~ (✅ item 5g), eth_simulateV1, filters/subscriptions (eth_newFilter, WebSocket),
+   * Open: ~~eth_getProof / debug_* routes~~ (✅ item 5g), ~~eth_simulateV1, filters/subscriptions (eth_newFilter, WebSocket)~~ (✅ item 5h),
      txpool_*, a bloom index for long log ranges (today: per-block header bloom), receipts expiry, concurrent reads,
      `eth_call` failure reasons (the interpreter reports only "failure": the message says "execution halted (out of
      gas or an invalid operation)" where geth names the halt), state-override code is copied into the state arena
@@ -882,6 +882,116 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      21,686 + 240 / 240 VALID; rpcreplay 21,686 / 21,686 + zest-engine 20 / 20 (ephemeral ports); rpctest 21,685 /
      21,686 + the cap case above; nodetest SIGTERM 6 / 6 (osaka/ has 6 runnable files); zest-import mainnet-50 ok 50;
      tracetest 7 / 7 and `--rpc` 7 / 7; 0 zmm instructions.
+5h. ✅ **WebSocket, subscriptions, polling filters, eth_simulateV1 (11-09, agent 40)** — `src/rpc/ws.zig` (new: RFC 6455
+   handshake / frame decoder / encoder / `Sink` / test client), `src/rpc/subs.zig` (new: `Hub` of subscriptions +
+   filters, `Session` per WebSocket connection), `src/rpc/simulate.zig` (new), `src/rpc/server.zig` (WebSocket
+   upgrade + per-connection writer thread, `max_conns`), `src/rpc/eth.zig` (methods routed, `userCallApis`, a few
+   helpers made `pub`, `writeLogR` with `removed`), `src/rpc/engine.zig` (`Node.subs`, fed by `leave`; pending txs
+   from `sendRawTransaction`), `src/rpc/call.zig` (`executeSim`: refund + tip settled, tracer hooks, nonce check),
+   `src/node/node.zig` + `tools/zest.zig` (`--ws`, `--ws.addr/.port`, `--ws.api`), `tools/subtest.zig`
+   (`zest-subtest`, new), `test/fuzz/net.zig` (`ws` target), `build.zig` (`zest-subtest`; steps `zig build subtest` / `zig build engine`).
+   The header comments of ws.zig / subs.zig / simulate.zig are the contracts; the essentials:
+   * **WebSocket** (`zest --ws [--ws.addr 127.0.0.1] [--ws.port 8546] [--ws.api eth,net,web3[,debug]]`, default off,
+     loopback unless `--allow-non-loopback`): a `server.Server` with `Options.ws` set (never with a JWT secret); a GET
+     with `Upgrade: websocket` → 101 (`ws.checkUpgrade` on the raw head, never std.http's HeaderIterator: the
+     fuzz-found head-cut bug), bad version → 426, bad key / missing `Connection: upgrade` → 400; POSTs still served
+     on that port. Per message (text or binary, fragments reassembled): one JSON-RPC body under the user port's
+     limits (batch ≤ 100, depth ≤ 32), messages ≤ 5 MiB (1009 above, checked from the frame header before
+     buffering), ≤ 256 connections (`max_conns`, more are closed at accept). Client frames must be masked, RSV = 0,
+     known opcodes, minimal lengths, control frames FIN + ≤ 125 bytes (else 1002), text valid UTF-8 (1007); pings
+     answered, close echoed, then the socket is shut. Threads: the connection thread reads and dispatches, a writer
+     thread drains the connection's `ws.Sink` (responses + notifications). **Backpressure**: responses wait for room
+     (the client's own requests), notifications never wait: a queue over 10,000 messages or 64 MiB → the queue is
+     dropped and the connection closed with 1008 "subscription queue overflow (slow consumer)"; a writer still
+     blocked in a write (peer not reading) is shut down by the next producer after 2 s (`Sink.kick`).
+   * **Events** (`subs.Hub.onLeave`, from `engine.Node.leave` under the node lock — Engine API calls, user RPC calls,
+     sync-driver steps all end there): head moved → fork point by walking both heads back (≤ 4,096 steps), then,
+     oldest block first, every leaving block's logs with `removed: true`, then per arriving block its header
+     (`newHeads`, block filters) and its logs (`removed: false`); ≤ 256 blocks per head change (the newest; a sync
+     batch jumping further notifies its last 256, without removals if the old head is out of reach). Logs are
+     read from the stored receipts (header bloom first). Pending txs: hashes recorded by
+     `sendRawTransaction`, flushed at the same `leave` (only RPC-submitted txs: there is no p2p tx gossip yet).
+     `syncing`: on change only. No subscriber and no filter → `onLeave` only records the head.
+   * **Subscriptions**: `eth_subscribe` `newHeads` / `logs` ({address, topics}; from/to/blockHash → -32602) /
+     `newPendingTransactions` (`true` = full tx objects) / `syncing`; ids as geth (0x + 16 random bytes, leading zeros
+     trimmed); ≤ 128 per connection (-32005); `eth_unsubscribe` → true / -32000 "subscription not found"; over HTTP →
+     -32601 "notifications not supported"; a closed connection's subscriptions are dropped under the node lock
+     (`Sessions.close`) before its sink is freed.
+   * **Polling filters** (any transport, both ports): `eth_newFilter` (criteria as eth_getLogs; numeric from/to
+     bound the logs' block numbers, tags = unbounded, blockHash → -32602), `eth_newBlockFilter`,
+     `eth_newPendingTransactionFilter`, `eth_getFilterChanges` (since the last poll, then cleared; log filters get
+     the removed logs too), `eth_getFilterLogs` (eth_getLogs on the stored criteria; log filters only),
+     `eth_uninstallFilter`. 5 min idle → removed (geth's deadline), ≤ 1,024 filters (-32005), a filter's buffer ≤
+     10,000 entries / 16 MiB: past that it is removed and the next poll answers -32005 "filter overflowed" once.
+   * **eth_simulateV1** (in-memory mode; disk mode → -32000, see open items): blocks on the base block (default
+     latest; gaps filled with empty blocks), number / time / gasLimit / feeRecipient / prevRandao / baseFeePerGas /
+     blobBaseFee / withdrawals overrides (difficulty / unknown keys → -32602, order errors -38020 / -38021),
+     state overrides per block (`movePrecompileToAddress` → -32602, not supported), the fork's system calls
+     (4788 with a zero root, 2935, then 7002 / 7251 and the requests hash), real header commitments (state root via
+     the incremental tries, `commitRoot` per block, rolled back at the end) and keccak(rlp(header)) hashes (BLOCKHASH
+     in later simulated blocks sees them). Calls run as block transactions (`call.executeSim`: refund to the
+     sender, tip to the coinbase, nonce bump; the state carries over to the next call and block); validation:
+     nonce -38010 / -38011, the block base fee (EIP-1559 from the parent; 0 without validation) applies to every
+     call -38012; both modes: intrinsic -38013, funds -38014, block gas -38015, initcode -38025. Per call:
+     returnData, logs (block-wide logIndex), gasUsed, maxUsedGas, status, error 3 (revert, reason decoded) / -32015
+     (halt). `traceTransfers`: ERC-20 `Transfer` logs from 0xeeee…eeee for every value transfer (call, create,
+     selfdestruct; not delegatecall / callcode / staticcall) in execution order, dropped with a reverted frame,
+     not in blooms / receipts (a `call.SimOpts.tracer` that collects logs per frame). Calls → unsigned transactions
+     (types 0 / 2 / 3 / 4, v = r = s = 0) for hashes / `returnFullTransactions`. Limits: 256 blocks (incl. fillers)
+     and 1,000 calls (-38026), the `gas_cap` budget (50 M) shared by all calls, 2^24 per call under Osaka.
+   * **Tests** (unit): `ws:` ×3 (RFC 6455 accept example, handshake checks, fragmented message with an interleaved
+     ping, 300-byte 16-bit length, close; 15 malformed streams → the right close code incl. a 2^63−1 length that
+     allocates nothing; sink overflow), `subs:` (WebSocket + HTTP on port 0 over a 3-block Engine-API chain: subscribe
+     newHeads, logs by address, all logs, pending hashes + full; HTTP block / log / pending filters; three reorgs
+     (fcU back to b1 while mining a side chain, back to b3, forward to b5′): 10 newHeads in order, 6 log events with
+     the expected removed flags and blocks, pending = the sent tx (hash, and the full object for `[…, true]`); `syncing`:
+     true + status when `sync_highest` passes the head, then false; each filter's changes = the subscription's events
+     (log JSON byte-equal), drained after one poll, getFilterLogs = the canonical log; unsubscribe; filter cap,
+     overflow → -32005 once, expiry; ping → pong, a 5,000-byte message over a 4,096 cap → 1009, an unmasked frame →
+     1002; a 200-byte queue → the first notification closes the connection with 1008), `simulate:` (two chained
+     blocks with traceTransfers, transfer logs not in the bloom, logIndex across calls, revert / halt results,
+     12 error codes, validation success with the parent-derived base fee and full txs, a 3-block gap, state root
+     unchanged afterwards).
+   * **zest-subtest** (end to end over real sockets, 127.0.0.1 port 0; header of `tools/subtest.zig`): on every
+     `tools/sidechain-fixtures.py` pair (A's blocks then B's: each VALID payload becomes the head, so the head reorgs
+     from A's tip onto B's branch) a WebSocket client subscribed to newHeads + logs and HTTP block + log filters
+     while the chain is imported; expected events from the fixture's parent links alone: newHeads = exactly the arriving
+     blocks in order (parentHash checked), logs = per head change the leaving blocks' receipt logs with `removed: true`
+     then the arriving ones' with `removed: false` (each JSON-equal to `eth_getBlockReceipts` with only `removed`
+     flipped), the filters' changes = the subscriptions' events, a second poll empty, nothing left after unsubscribe /
+     close. **Osaka 9,250 / 9,250 cases, Prague 9,312 / 9,312** (`--network Osaka --network Prague`: 18,562 cases = 9,281
+     pairs in both orders, 915 files; 2 workers): 18,536 + 18,658 forkchoice updates, 9,250 + 9,312 reorgs (one per case: B's first block forks off A's chain); 18,536 + 18,658 newHeads notifications;
+     330 + 330 log notifications, **110 + 110 with `removed: true`** (89 + 89 cases with removed logs — the rest of the
+     pairs have no logs on the abandoned branch).
+   * **Mutation**: `blockLogs` emitting `removed: false` for leaving blocks → the `subs:` unit test fails
+     ("expected true, found false"); built into `zest-subtest`, the Osaka run then fails **89 / 9,250** cases — exactly
+     the 89 with removed logs (each "logs[k]: … removed: false … want … removed: true").
+   * **Fuzz** (`zest-fuzz ws`, `test/fuzz/net.zig`): generated streams (1–6 messages, 1–4 fragments, pings in
+     between, payloads up to 70 KB with 16/64-bit lengths, masks, close frames, caps 1 B – 64 KiB) must decode to
+     exactly the sent events or to 1009 at the right frame; mutated / lying-length streams must not panic and stay
+     within the allocation budget (8 MiB + 64 × input); the handshake classifier on mutated heads. Campaign (ReleaseSafe,
+     seed 40, on the two shared cores while the gates ran): **8,127,808 inputs in 600 s, 0 failures**; the `zig build
+     test` smoke run covers the target too. A first build of the target failed to compile only on name shadowing (`ws`,
+     `payload` in net.zig), fixed before the run.
+   * **eth_simulateV1 goldens** (execution-apis `tests/eth_simulateV1`, 95 `.io` files, against `zest-engine --http` on
+     an EEST Osaka genesis; script `simcompat.py` in the agent scratch dir): they were generated on hive's chain
+     after Amsterdam (EIP-7708 protocol transfer logs from 0xff…fe, EIP-8037 gas, blockAccessListHash, slotNumber),
+     so block numbers / hashes / roots / gas are not comparable; compared: error codes, block count, miner / mixHash
+     / baseFeePerGas, per call status / returnData / error code / logs (address, topics, data; 0xff…fe logs dropped,
+     or mapped to 0xeeee when the request set traceTransfers). **70 / 95 match.** The 25 others: 11 use
+     `movePrecompileToAddress` (not supported: -32602), 14 depend on hive's chain — explicit block numbers next to its
+     head 60 (9: 6 where the gap fillers make 60 more blocks here, 3 `empty-with-block-num-set-*` naming blocks this chain
+     lacks), BLOCKHASH of a hive block (1), contracts returning the block's number / time / base fee (3), the base fee
+     derived from hive's head (1, `empty-validation`). Fixed on the way: equal timestamps are an error (-38021), gap
+     fillers are 12 s apart regardless of the next override (two -38021 goldens), nonce checks come before the fee check
+     (nonce max → -32603, as geth), a failed call's `returnData` is empty (the revert data is `error.data`).
+   * Gates at commit (ReleaseFast, `nice -n 19 taskset -c 18,22`, final sources): `zig build test -Dvectors=…` exit 0
+     (11 / 11 steps); blocktest `--verify-root --witness` 21,667 / 21,667; enginetest `--verify-root --negative` 21,686 /
+     21,686; rpctest 21,686 / 21,686 (the 5 GB-trace block counted via the cap rule); nodetest SIGTERM 6 / 6;
+     zest-import mainnet-50 ok 50; 0 zmm instructions in all 22 binaries.
+   * Open: WebSocket on the Engine API port (geth serves it with JWT), `eth_simulateV1` in disk mode (state root
+     of simulated blocks needs the in-memory tries), `movePrecompileToAddress`, p2p tx gossip → pending
+     notifications, per-IP connection limits, `eth_subscribe("logs")` with history (geth sends none either).
 6. Perf: cyclotomic squaring + endomorphism subgroup check in BN254. (ecrecover now libsecp256k1, `src/secp256k1.zig`.)
    Interpreter: the per-op loop is ~30 instructions for ADD (fetch, 8-byte op-table entry, one stack
    compare, gas, jump table); what is left is block-level analysis (static gas / stack bounds per

@@ -81,7 +81,17 @@ mainnet last, and mainnet only as a non-validating follower.
       `debug_traceTransaction`, `debug_traceBlockByNumber/Hash`, `debug_traceCall` (`--http.api …,debug`; time /
       entries / bytes caps per request); verified over HTTP on every EEST Osaka engine chain (`zest-rpctest`) and the 7
       goldens via `zest-tracetest --rpc`. Open: historical traces/proofs in disk mode (head only today)
-- [ ] Still open: eth_simulateV1, filters/subscriptions (WebSocket),
+- [x] WebSocket (`--ws`, RFC 6455), `eth_subscribe` newHeads / logs (removed logs on reorgs) /
+      newPendingTransactions / syncing, polling filters (`eth_newFilter` & co., 5 min expiry, caps), `eth_simulateV1`
+      (11-09, agent 40; HANDOFF 5h): bounded per-connection queues (slow consumer → close 1008), 5 MiB messages,
+      256 connections, 128 subscriptions each, 1,024 filters; simulate ≤ 256 blocks / 1,000 calls / the gas cap.
+      E2E: `zest-subtest` on every EEST Osaka / Prague side-chain case over real sockets (9,250 + 9,312, 110 + 110
+      removed logs, filters = subscriptions; mutation `removed: false` → the 89 cases with removed logs fail);
+      `zest-fuzz ws` 8.1 M inputs, 0 failures; simulateV1 goldens 70 / 95 on the chain-independent fields (11
+      movePrecompileToAddress, 14 depend on hive's chain).
+      Open: simulateV1 in disk mode + `movePrecompileToAddress`, WebSocket on the Engine API port, pending-tx
+      notifications from p2p gossip (no gossip yet)
+- [ ] Still open:
       txpool_*, a log bloom index beyond the per-block header bloom, concurrent (lock-free) reads, `--db` node wiring
       of `chaindata.ChainDb`
 - [ ] Hive `rpc-compat` conformance — its test chain starts at Frontier (PoW blocks 1–35) and ends in Amsterdam: zest
@@ -104,6 +114,7 @@ mainnet last, and mainnet only as a non-validating follower.
 - [x] Fuzz every network-facing decoder (11-08: 12 `zest-fuzz` targets — Snappy, RLPx handshake + frames,
       discv4, ENR, p2p/eth messages, ForkID, JSON-RPC, JWT, HTTP, newPayload, block RLP; 2 pre-auth HTTP crashes,
       Snappy over-allocation, BlockBodies padding, ForkID rule 1a fixed; HANDOFF "Network-facing decoders")
+- [x] WebSocket frame decoder + handshake fuzzed (11-09, agent 40: `zest-fuzz ws`, 8.1 M inputs, 0 failures; HANDOFF 5h)
 - [ ] External-style security review of p2p/RPC/engine attack surface; JSON-RPC batch-size / nesting caps;
       re-fuzz decoders the peer manager / downloader / user RPC add (snap/1, receipts, tx gossip)
 - [ ] Release build, reproducible version string, upgrade notes
