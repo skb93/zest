@@ -569,7 +569,9 @@ pub fn stateBlock(n: *Node, params: []const json.Value, idx: usize) Allocator.Er
 /// `restore` after the read).
 pub fn enter(n: *Node, hash: Hash) !bool {
     if (eql(n.tree.at, hash)) return false;
-    if (n.st.backend != null) return error.HistoricalStateUnavailable;
+    // Disk mode: only the head's state (the working state may sit on a VALID payload above
+    // it that awaits its fcU: `Node.poolState`) — anything else is history.
+    if (n.st.backend != null and !eql(hash, n.tree.head)) return error.HistoricalStateUnavailable;
     try n.tree.checkout(hash);
     return true;
 }
