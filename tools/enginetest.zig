@@ -2,7 +2,7 @@
 //! (`blockchain_tests_engine`): the chain is fed as `engine_newPayloadVN` calls.
 //!
 //!   zest-enginetest [--fork Shanghai|Cancun|Prague|Osaka] [--verbose] [--verify-root] [--negative]
-//!                   [--db <scratch-dir> [--cold] [--record-min N]] <dir-or-file>...
+//!                   [--db <scratch-dir> [--cold] [--record-min N] [--prefetch N]] <dir-or-file>...
 //!
 //! For each test: load the pre-state, rebuild the genesis header from its JSON
 //! (its RLP hash must equal the fixture's `hash`), then process every payload
@@ -61,6 +61,8 @@ const Ctx = struct {
     db_dir: ?[]const u8 = null,
     cold: bool = false,
     record_min: u64 = 64,
+    /// `--prefetch N` (with `--db`): N prefetch workers per payload (`chain/prefetch.zig`).
+    prefetch: usize = 0,
     case_seq: std.atomic.Value(usize) = .init(0),
     /// Payload outcomes over all executed cases: VALID, INVALID, JSON-RPC error, negative copies.
     n_valid: std.atomic.Value(usize) = .init(0),
@@ -81,6 +83,7 @@ pub fn main(init: std.process.Init) !void {
     var db_dir: ?[]const u8 = null;
     var cold = false;
     var record_min: u64 = 64;
+    var prefetch: usize = 0;
     var files: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -98,6 +101,9 @@ pub fn main(init: std.process.Init) !void {
             db_dir = args[i];
         } else if (std.mem.eql(u8, args[i], "--cold")) {
             cold = true;
+        } else if (std.mem.eql(u8, args[i], "--prefetch")) {
+            i += 1;
+            prefetch = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--record-min")) {
             i += 1;
             record_min = try std.fmt.parseInt(u64, args[i], 10);
@@ -108,7 +114,7 @@ pub fn main(init: std.process.Init) !void {
 
     const per_file = try arena.alloc(Stats, files.items.len);
     @memset(per_file, .{});
-    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .negative = negative, .db_dir = db_dir, .cold = cold, .record_min = record_min, .per_file = per_file };
+    var ctx: Ctx = .{ .io = init.io, .files = files.items, .fork = fork, .fork_id = fork_id, .verbose = verbose, .verify_root = verify_root, .negative = negative, .db_dir = db_dir, .cold = cold, .record_min = record_min, .prefetch = prefetch, .per_file = per_file };
     const n = @min(std.Thread.getCpuCount() catch 4, 32);
     const threads = try arena.alloc(std.Thread, n);
     for (threads) |*t| t.* = try std.Thread.spawn(.{ .stack_size = 256 << 20 }, worker, .{&ctx});
@@ -280,7 +286,11 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
                 if (try negatives(ctx, ar, &cfg, &st, &parent, &np, anc.hashes, anc.base)) |why|
                     return try std.fmt.allocPrint(ar, "payload {d}: negative copy ({s}) was not rejected", .{ pi, why });
             }
-            break :r pl.newPayload(gpa, ar, &cfg, &st, &parent, &np, anc.hashes, anc.base) catch |e| switch (e) {
+            var armed: ?zest.chain.prefetch.Armed = if (st.backend) |d| (if (ctx.prefetch > 0) zest.chain.prefetch.Armed{ .gpa = gpa, .db = d, .cfg = &cfg, .hashes = anc.hashes, .hashes_base = anc.base, .threads = ctx.prefetch } else null) else null;
+            if (armed) |*a| a.arm();
+            const r0 = pl.newPayload(gpa, ar, &cfg, &st, &parent, &np, anc.hashes, anc.base);
+            if (armed) |*a| _ = a.disarm();
+            break :r r0 catch |e| switch (e) {
                 error.StateStore => return "state store failure",
                 else => |x| return x,
             };

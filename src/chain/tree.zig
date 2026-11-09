@@ -145,6 +145,11 @@ pub const Tree = struct {
     expired: u64 = 0,
     /// Blocks restored by `open` (their bytes).
     store_arena: ?*std.heap.ArenaAllocator = null,
+    /// Disk mode: the fork choice in memory is ahead of the store (`setForkChoiceLazy`);
+    /// the next `setForkChoice` / `flushForkChoice` persists it. `fc_prune`: the finalized
+    /// block moved meanwhile (prune then).
+    fc_unpersisted: bool = false,
+    fc_prune: bool = false,
 
     /// Disk mode: commit the working state (the post-state of `base`, e.g.
     /// genesis, already `commitRoot`-ed) as the store's base, together with
@@ -306,7 +311,7 @@ pub const Tree = struct {
             if (db.txn != null and db.dirty) t.st.rollbackBlock() catch return error.StateStore;
             var arena = std.heap.ArenaAllocator.init(t.gpa);
             defer arena.deinit();
-            const fin_moved = !std.mem.eql(u8, &finalized, &zero_hash) and !std.mem.eql(u8, &finalized, &t.finalized);
+            const fin_moved = !std.mem.eql(u8, &finalized, &zero_hash) and (t.fc_prune or !std.mem.eql(u8, &finalized, &t.finalized));
             const ps = persistForkChoice(db, arena.allocator(), t.chain_opts, .{ .head = head, .safe = safe, .finalized = finalized }, fin_moved) catch |e| {
                 db.abort();
                 return storeErr(e);
@@ -314,11 +319,51 @@ pub const Tree = struct {
             prune_fin = fin_moved and !ps.deferred;
             t.pruned += ps.blocks;
             t.expired += ps.expired.blocks;
+            t.fc_unpersisted = false;
+            t.fc_prune = false;
         }
         t.head = head;
         t.safe = safe;
         t.finalized = finalized;
         if (prune_fin) try t.pruneMemory(finalized);
+    }
+
+    /// `setForkChoice`, except in disk mode while the last commit's overlapped sync is
+    /// still running (`statedb.Db.syncInFlight`): then the fork choice changes in memory
+    /// only (head / safe / finalized; pruning waits) and is persisted later by
+    /// `flushForkChoice` or the next `setForkChoice`, instead of this call waiting for the
+    /// sync (live mainnet: the fcU right after a newPayload waited 0.3–1.5 s for the
+    /// sync of that payload's commit). A crash before the flush leaves the store's fork
+    /// choice behind the answered one, like a crash between a newPayload and its fcU
+    /// (the state head ahead of the fork-choice head), which `open` handles.
+    /// Returns whether it was deferred.
+    pub fn setForkChoiceLazy(t: *Tree, head: Hash, safe: Hash, finalized: Hash) Error!bool {
+        const db = t.st.backend orelse {
+            try t.setForkChoice(head, safe, finalized);
+            return false;
+        };
+        if (!db.syncInFlight()) {
+            try t.setForkChoice(head, safe, finalized);
+            return false;
+        }
+        if (!t.nodes.contains(head)) return error.UnknownBlock;
+        for ([_]Hash{ safe, finalized }) |h| {
+            if (std.mem.eql(u8, &h, &zero_hash)) continue;
+            if (!t.isAncestor(h, head)) return error.InvalidForkChoice;
+        }
+        if (!std.mem.eql(u8, &finalized, &zero_hash) and !std.mem.eql(u8, &finalized, &t.finalized)) t.fc_prune = true;
+        t.head = head;
+        t.safe = safe;
+        t.finalized = finalized;
+        t.fc_unpersisted = true;
+        return true;
+    }
+
+    /// Persist a fork choice `setForkChoiceLazy` left in memory (no-op otherwise). Waits
+    /// for an overlapped sync still running.
+    pub fn flushForkChoice(t: *Tree) Error!void {
+        if (!t.fc_unpersisted) return;
+        return t.setForkChoice(t.head, t.safe, t.finalized);
     }
 
     fn persistForkChoice(db: *chaindb.Db, ar: Allocator, opts: chaindb.Options, fc: chaindb.ForkChoice, prune: bool) !chaindb.PruneStats {

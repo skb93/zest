@@ -99,6 +99,12 @@ pub const Config = struct {
     /// latest mode: stop following at this block.
     max_block: ?u64 = null,
     db_sync: DbSync = .overlap,
+    /// State-root threads (`statedb.Options.threads`, `--db.threads`; 0: one per CPU we may
+    /// run on). The walks are page-fault-bound on a large store, so more threads than cores
+    /// help: 8 by default.
+    db_threads: usize = 8,
+    /// Prefetch workers per executed payload (`chain/prefetch.zig`, `--prefetch`; 0: off).
+    prefetch_threads: usize = 8,
     /// History expiry policy (`--history`).
     history: chaindb.Options = .{},
     map_size: usize = 1 << 36,
@@ -289,7 +295,8 @@ pub fn open(gpa: Allocator, io: Io, cfg: *const Config, o: *Opened) !void {
     const t0 = Io.Clock.awake.now(io);
     o.db = try statedb.Db.open(gpa, path, .{
         .overlap_sync = cfg.db_sync == .overlap,
-        .lmdb = .{ .no_sync = cfg.db_sync == .none, .map_size = cfg.map_size },
+        .threads = cfg.db_threads,
+        .lmdb =.{ .no_sync = cfg.db_sync == .none, .map_size = cfg.map_size },
     });
     errdefer o.db.close();
     o.clean = !unclean;
@@ -517,6 +524,17 @@ const MetricsCtx = struct {
         try metrics.counter(w, "zest_engine_codes_fetched_total", "Missing bytecodes fetched from peers (GetByteCodes) and stored.", n.stats.codes_fetched);
         try metrics.gauge(w, "zest_engine_codes_wanted", "Missing bytecodes still wanted.", n.missing_codes.count());
         try metrics.counter(w, "zest_engine_forkchoice_old_head_total", "forkchoiceUpdated to a canonical ancestor of the head: VALID, nothing changed.", n.stats.old_head);
+        try w.writeAll("# HELP zest_engine_phase_seconds_total Time of engine_newPayload / engine_forkchoiceUpdated calls by phase (summed; `engine.Prof`).\n# TYPE zest_engine_phase_seconds_total counter\n");
+        for (n.prof_sums, [_][]const u8{ "new_payload", "forkchoice_updated" }) |s, call| {
+            inline for (@typeInfo(engine.Prof).@"struct".field_names) |name| {
+                if (@TypeOf(@field(s, name)) == u64 and !comptime (std.mem.eql(u8, name, "number") or std.mem.eql(u8, name, "txs") or std.mem.eql(u8, name, "gas") or std.mem.eql(u8, name, "reads") or std.mem.startsWith(u8, name, "flt_") or std.mem.startsWith(u8, name, "pf_")))
+                    try w.print("zest_engine_phase_seconds_total{{call=\"{s}\",phase=\"{s}\"}} {d}\n", .{ call, name, @as(f64, @floatFromInt(@field(s, name))) / 1e9 });
+            }
+        }
+        try metrics.counter(w, "zest_engine_phase_calls_total", "engine_newPayload calls timed by phase.", n.prof_calls[0]);
+        try metrics.counter(w, "zest_engine_forkchoice_deferred_total", "forkchoiceUpdated calls whose persistence waited for the previous commit's sync in the background.", n.stats.fc_deferred);
+        try metrics.counter(w, "zest_engine_major_faults_total", "Major page faults during engine_newPayload calls.", n.prof_sums[0].flt_total);
+        try metrics.counter(w, "zest_engine_state_reads_total", "Store point reads (cache misses) during engine_newPayload execution.", n.prof_sums[0].reads);
         try w.writeAll("# HELP zest_engine_payload_status_total PayloadStatus answers.\n# TYPE zest_engine_payload_status_total counter\n");
         try w.print("zest_engine_payload_status_total{{status=\"VALID\"}} {d}\nzest_engine_payload_status_total{{status=\"INVALID\"}} {d}\nzest_engine_payload_status_total{{status=\"SYNCING\"}} {d}\nzest_engine_payload_status_total{{status=\"ACCEPTED\"}} {d}\n", .{ n.stats.valid, n.stats.invalid, n.stats.syncing, n.stats.accepted });
         try w.writeAll("# HELP zest_rpc_requests_total JSON-RPC calls by method (Engine API + user port).\n# TYPE zest_rpc_requests_total counter\n");
@@ -579,7 +597,7 @@ pub const NodeTxPool = struct {
         defer n.leave();
         const head = n.tree.header(n.tree.head).?.*;
         const cfg = n.spec.configAt(head.timestamp) orelse return .{ .result = .rejected, .reason = "fork of the head not supported" };
-        n.tree.checkout(n.tree.head) catch return .{ .result = .rejected, .reason = "state unavailable" };
+        n.poolState() catch return .{ .result = .rejected, .reason = "state unavailable" };
         const r = p2p.txpool.outcome(n.pool.add(n.st, &cfg, &head, raw));
         if (r.result == .rejected) logm.scoped("txpool").debug("gossiped tx rejected", .{ .reason = r.reason, .fault = r.fault, .breach = r.breach, .size = raw.len });
         if (r.result == .added) {
@@ -628,6 +646,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
     }
     const node = o.node;
     node.build_opts = cfg.build;
+    node.prefetch_threads = cfg.prefetch_threads;
     node.user_opts.apis = cfg.http_api;
     node.client.commit = cfg.client_commit;
 
@@ -806,6 +825,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
         const now = nowMs(io);
         if (cfg.exit_after_s) |s| if (now - live.t0_ms >= @as(i64, @intCast(s * 1000))) requestStop();
         if (p2p_on) node.peer_count.store(mgr.?.counts().established, .monotonic);
+        node.flushForkChoice(false); // a fork choice an fcU left in memory, once the disk is free
         if (!expire_done and pl.queued() == 0) {
             node.enter();
             const es = node.tree.expireHistory(64, 16384);
@@ -866,6 +886,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
         log.info("p2p disconnects from peers in session", .{ .reasons = fw.buffered() });
     }
     pl.stop(); // the block in execution is committed; queued ones are dropped
+    node.flushForkChoice(true);
     if (msrv) |s| s.stop();
     msrv = null;
     const ps = pl.snapshot();

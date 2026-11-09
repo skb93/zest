@@ -16,6 +16,7 @@ pub const chain = struct {
     pub const spec = @import("chain/spec.zig");
     pub const genesis = @import("chain/genesis.zig");
     pub const tree = @import("chain/tree.zig");
+    pub const prefetch = @import("chain/prefetch.zig");
     pub const pool = @import("chain/pool.zig");
     pub const builder = @import("chain/builder.zig");
     pub const blobtx = @import("chain/blobtx.zig");

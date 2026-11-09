@@ -371,6 +371,14 @@ pub fn toBlock(ar: Allocator, np: *const NewPayload, chain_id: u256) BlockError!
 
 pub const HardError = error{ OutOfMemory, StateStore };
 
+/// Diagnostics: time the last `newPayloadIn` on this thread spent in `toBlock` (transaction
+/// decoding, sender recovery, block hash), ns.
+pub threadlocal var to_block_ns: u64 = 0;
+
+/// Called by `newPayloadIn` on this thread with the decoded, header-checked block right
+/// before it is executed (the Engine API starts its prefetch workers there).
+pub threadlocal var before_execute: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, b: *const blk.Block) void } = null;
+
 /// Process one `engine_newPayload` call against `st`, whose current state is
 /// that of `parent` (with tracking enabled). `cfg` is the fork configuration at
 /// the payload's timestamp. `hashes` = canonical hashes of blocks
@@ -394,7 +402,10 @@ pub fn newPayloadIn(gpa: Allocator, block_ar: Allocator, ar: Allocator, cfg: *co
     const want: u8 = if (cfg.fork.atLeast(.prague)) 4 else if (cfg.fork.atLeast(.cancun)) 3 else 2;
     if (np.version != want) return .{ .status = .unsupported_fork, .err = error.UnsupportedFork };
 
-    const built = toBlock(block_ar, np, cfg.chain_id) catch |e| switch (e) {
+    const t_block = blk.monoNs();
+    const built_or = toBlock(block_ar, np, cfg.chain_id);
+    to_block_ns = blk.monoNs() - t_block;
+    const built = built_or catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // A wrong blockHash or versioned-hash list: latestValidHash null (paris.md / cancun.md).
         error.InvalidBlockHash, error.InvalidVersionedHashes => return .{ .status = .invalid, .err = e },
@@ -406,6 +417,7 @@ pub fn newPayloadIn(gpa: Allocator, block_ar: Allocator, ar: Allocator, cfg: *co
     const b = &built.block;
     if (!std.mem.eql(u8, &b.header.parent_hash, &parent.hash)) return .{ .status = .syncing, .err = error.UnknownParent };
     blk.validateHeader(cfg, &b.header, parent) catch |e| return .{ .status = .invalid, .err = e, .on_parent = true };
+    if (before_execute) |h| h.f(h.ctx, b);
     blk.execute(gpa, ar, cfg, st, b, hashes, hashes_base, built.rlp_len) catch |e| {
         switch (e) {
             error.OutOfMemory => {

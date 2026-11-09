@@ -460,3 +460,67 @@ test "sync: a store missing a bytecode — SYNCING (never INVALID), fetched by G
     try testing.expectEqualSlices(u8, &c.blocks[20].header.state_root, &(try st.commitRoot()));
     try testing.expect((try db.getCode(&code_hash)) != null);
 }
+
+test "engine (disk): pool validation between a newPayload and its fcU keeps the new block; a deferred fork choice is flushed" {
+    // Live mainnet 11-09: every gossiped tx between newPayload(N) and fcU(N) moved the state
+    // back to the head N-1 (unwinding N) and the fcU then re-executed N (~250 ms per fcU).
+    const gpa = testing.allocator;
+    var c = try TestChain.init(6);
+    defer c.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&pbuf, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
+    var db = try statedb.Db.open(gpa, path, .{ .record_min = 2, .ref_min = 2, .threads = 1, .overlap_sync = true, .lmdb = .{ .map_size = 1 << 30 } });
+    defer db.close();
+    var st = State.init(gpa);
+    defer st.deinit();
+    st.attach(&db);
+    try st.enableTracking();
+    try addRequestContracts(&st);
+    try testing.expectEqualSlices(u8, &c.blocks[0].header.state_root, &(try st.commitRoot()));
+    try Tree.commitBase(&st, &c.blocks[0].header);
+    const n = try engine.Node.openDisk(gpa, testing.io, test_spec, &st, .{});
+    defer n.destroy();
+    n.prefetch_threads = 4; // no txs in these blocks: never starts (the path must stay inert)
+    const h = n.handler();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+
+    for (1..6) |i| {
+        const s = try call(ar, h, "engine_newPayloadV4", try c.payloadParams(ar, i));
+        try testing.expectEqualStrings("VALID", s.object.get("status").?.string);
+        // A gossiped tx arrives (`NodeTxPool.add` / sendRawTransaction position the state so).
+        n.enter();
+        const unwinds = n.tree.unwinds;
+        try n.poolState();
+        try testing.expectEqualSlices(u8, &c.blocks[i].header.hash, &n.tree.at); // not unwound
+        try testing.expectEqual(unwinds, n.tree.unwinds);
+        const replays = n.tree.replays;
+        n.leave();
+        try testing.expectEqualStrings("VALID", try fcu(ar, h, c.blocks[i].header.hash));
+        n.enter();
+        try testing.expectEqual(replays, n.tree.replays); // the fcU re-executed nothing
+        n.leave();
+        n.flushForkChoice(true);
+        // The store's fork choice = the answered one once flushed (deferred or not).
+        n.enter();
+        defer n.leave();
+        try testing.expect(!n.tree.fc_unpersisted);
+        const r = try chaindb.Reader.of(&db);
+        const fc = (try r.forkChoice()).?;
+        try testing.expectEqualSlices(u8, &c.blocks[i].header.hash, &fc.head);
+    }
+    // Deferred by hand (as when a sync is in flight): in memory now, in the store after the flush.
+    n.enter();
+    n.tree.head = c.blocks[4].header.hash; // (a reorg target on the chain, for the check)
+    n.tree.fc_unpersisted = true;
+    n.fc_flush.store(true, .release);
+    n.leave();
+    n.flushForkChoice(true);
+    n.enter();
+    defer n.leave();
+    const r = try chaindb.Reader.of(&db);
+    try testing.expectEqualSlices(u8, &c.blocks[4].header.hash, &(try r.forkChoice()).?.head);
+}

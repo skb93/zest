@@ -405,6 +405,30 @@ pub fn depositData(out: *std.ArrayList(u8), ar: Allocator, data: []const u8) !vo
 /// Witness mode: if any state read could not be proven (`st.read_error`), the
 /// result is `error.StateStore` whatever the block did with the placeholder
 /// value: a verdict drawn from unproven state is no verdict.
+/// Diagnostics (Engine API phase timing): when `execute` on this thread finished the
+/// transactions and started the state root (`monoNs`), and the process's major page faults then.
+pub threadlocal var exec_end_ns: u64 = 0;
+pub threadlocal var exec_end_majflt: u64 = 0;
+/// Called by `execute` on this thread when the transactions are done, before the state
+/// root (the Engine API stops its prefetch workers' speculative execution there).
+pub threadlocal var on_txs_done: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque) void } = null;
+
+/// CLOCK_MONOTONIC in ns (0 off Linux).
+pub fn monoNs() u64 {
+    if (@import("builtin").os.tag != .linux) return 0;
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// Major page faults of the whole process (0 off Linux).
+pub fn majorFaults() u64 {
+    if (@import("builtin").os.tag != .linux) return 0;
+    var ru: std.os.linux.rusage = undefined;
+    if (std.os.linux.getrusage(0, &ru) != 0) return 0; // RUSAGE_SELF
+    return @intCast(ru.majflt);
+}
+
 pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, block: *const Block, hashes: []const Hash, hashes_base: u64, raw_len: usize) ExecError!void {
     st.last_receipts = &.{};
     // Disk mode: a missing bytecode of an earlier attempt (fetched since) is not this run's.
@@ -495,6 +519,9 @@ fn executeUnchecked(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *Stat
     if (!std.mem.eql(u8, &block_bloom, &h.logs_bloom)) return error.InvalidLogsBloom;
     if (!std.mem.eql(u8, &(try trie.orderedRoot(ar, receipts)), &h.receipts_root)) return error.InvalidReceiptsRoot;
     st.last_receipts = receipts; // for the chain store (`chain.tree.Tree.commitBlock`)
+    exec_end_ns = monoNs();
+    exec_end_majflt = majorFaults();
+    if (on_txs_done) |cb| cb.f(cb.ctx);
     const root = (if (st.tracking) st.commitRoot() else st.stateRoot(gpa)) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {

@@ -47,6 +47,7 @@ fn usage() noreturn {
         \\            [--p2p on|off] [--maxpeers N] [--maxdials N] [--maxdialing N] [--enrs FILE] [--bootnodes LIST] [--serve on|off]
         \\            [--txgossip on|off] [--p2p.allow-private-inbound] [--p2p.max-per-ip N] [--txpool.accountslots N]
         \\            [--sync-target cl|latest] [--sync-max-block N] [--db.sync overlap|full|none] [--db.map-gb N]
+        \\            [--db.threads N] [--prefetch N]
         \\            [--history full|postmerge|keep-last:N|since:N]
         \\            [--log.level LEVEL] [--cores LIST] [--status-secs N] [--gas-limit N] [--extra-data HEX]
         \\            [--allow-non-loopback] [--exit-after S]
@@ -192,6 +193,10 @@ pub fn main(init: std.process.Init) !u8 {
             } else if (std.mem.startsWith(u8, hv, "since:")) {
                 cfg.history = .{ .history = .{ .since_block = std.fmt.parseInt(u64, hv["since:".len..], 10) catch usage() } };
             } else usage();
+        } else if (eql(a, "--db.threads")) {
+            cfg.db_threads = std.fmt.parseInt(usize, val(args, &i), 10) catch usage();
+        } else if (eql(a, "--prefetch")) {
+            cfg.prefetch_threads = std.fmt.parseInt(usize, val(args, &i), 10) catch usage();
         } else if (eql(a, "--db.map-gb")) {
             map_gb = std.fmt.parseInt(usize, val(args, &i), 10) catch usage();
         } else if (eql(a, "--log.level")) {

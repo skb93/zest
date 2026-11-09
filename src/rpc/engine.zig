@@ -119,6 +119,8 @@ const debug = @import("debug.zig");
 const chaindata = @import("chaindata.zig");
 const subs_mod = @import("subs.zig");
 const chaindb = @import("../db/chaindb.zig");
+const statedb = @import("../db/statedb.zig");
+const prefetch = @import("../chain/prefetch.zig");
 const Hash = P.Hash;
 const Outcome = rpc.Outcome;
 
@@ -195,6 +197,48 @@ pub fn statIndex(method: []const u8) usize {
 }
 
 const DiskArena = struct { arena: *std.heap.ArenaAllocator, hash: Hash };
+
+/// Diagnostics: where an engine_newPayload / engine_forkchoiceUpdated call spent its time
+/// (ns; `flt_*` = major page faults of the process). Filled while the call runs, logged
+/// by `call` (one line per call, "engine phases") and summed into `Node.prof_sums`.
+pub const Prof = struct {
+    kind: enum { none, new_payload, fcu } = .none,
+    number: u64 = 0,
+    txs: u64 = 0,
+    gas: u64 = 0,
+    /// Waiting for the node lock.
+    wait: u64 = 0,
+    /// newPayload: JSON → payload params.
+    decode: u64 = 0,
+    /// Moving the working state to the parent / the head.
+    checkout: u64 = 0,
+    /// `pl.toBlock`: tx decoding + sender recovery + block hash.
+    block: u64 = 0,
+    /// Executing the transactions (system calls, withdrawals, receipts) — reads included.
+    exec: u64 = 0,
+    /// Point reads of the store during it (cache misses): count, time.
+    reads: u64 = 0,
+    reads_ns: u64 = 0,
+    /// State root (`statedb.Db.apply`: flat writes + walks + record writes).
+    root: u64 = 0,
+    /// Commit (chain data + changeset + LMDB commit) / fcU: fork-choice persistence.
+    commit: u64 = 0,
+    /// Waiting for the previous commit's overlapped sync (inside `root` / `commit`).
+    sync_wait: u64 = 0,
+    /// Kept payloads imported afterwards / before.
+    drain: u64 = 0,
+    /// fcU: the tx pool following the head (sender nonces re-read, blob pool).
+    pool: u64 = 0,
+    /// Prefetch workers: transactions executed speculatively, record paths touched.
+    pf_txs: u64 = 0,
+    pf_records: u64 = 0,
+    /// Joining the prefetch workers after the root.
+    join: u64 = 0,
+    flt_exec: u64 = 0,
+    flt_root: u64 = 0,
+    flt_total: u64 = 0,
+    total: u64 = 0,
+};
 /// Build jobs kept for getPayload (oldest dropped first).
 pub const max_payloads = 16;
 
@@ -260,7 +304,7 @@ pub const Node = struct {
     /// Subscriptions + polling filters (`subs.zig`): fed by `leave`.
     subs: subs_mod.Hub = undefined,
     /// Diagnostics.
-    stats: struct { new_payload: usize = 0, fcu: usize = 0, valid: usize = 0, invalid: usize = 0, syncing: usize = 0, accepted: usize = 0, built: usize = 0, rebuilt: usize = 0, txs_added: usize = 0, pending_imported: usize = 0, too_deep: usize = 0, old_head: usize = 0, codes_missing: usize = 0, codes_fetched: usize = 0 } = .{},
+    stats: struct { new_payload: usize = 0, fcu: usize = 0, valid: usize = 0, invalid: usize = 0, syncing: usize = 0, accepted: usize = 0, built: usize = 0, rebuilt: usize = 0, txs_added: usize = 0, pending_imported: usize = 0, too_deep: usize = 0, old_head: usize = 0, fc_deferred: usize = 0, codes_missing: usize = 0, codes_fetched: usize = 0 } = .{},
     /// Disk mode (`openDisk`).
     disk: bool = false,
     chain_db: chaindata.ChainDb = undefined,
@@ -294,6 +338,18 @@ pub const Node = struct {
     head_number: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     /// Requests per method (both ports).
     rpc_stats: [stat_names.len]MethodStat = @splat(.{}),
+    /// Phase timing of the Engine API call in progress (lock held), and the sums over
+    /// all newPayload ([0]) / forkchoiceUpdated ([1]) calls.
+    prof: Prof = .{},
+    prof_sums: [2]Prof = .{ .{}, .{} },
+    prof_calls: [2]u64 = .{ 0, 0 },
+    /// Log one "engine phases" line per newPayload / forkchoiceUpdated.
+    prof_log: bool = true,
+    /// Disk mode: prefetch worker threads per executed payload (0: off; `chain/prefetch.zig`).
+    prefetch_threads: usize = 0,
+    /// A forkchoiceUpdated left its fork choice unpersisted (`Tree.setForkChoiceLazy`):
+    /// `flushForkChoice` writes it.
+    fc_flush: std.atomic.Value(bool) = .init(false),
 
     /// `st` holds the post-state of `genesis` (it is switched to tracking
     /// mode here) and must outlive the node; `spec` is copied. Heap-allocated:
@@ -347,6 +403,19 @@ pub const Node = struct {
         n.mutex.unlock(n.io);
     }
 
+    /// Persist a fork choice a forkchoiceUpdated deferred (`fc_flush`), once the overlapped
+    /// sync it would have waited for is done (`force`: wait for it, e.g. at shutdown).
+    /// Takes the lock; called by the node's main loop.
+    pub fn flushForkChoice(n: *Node, force: bool) void {
+        if (!n.fc_flush.load(.acquire)) return;
+        n.enter();
+        defer n.leave();
+        if (n.st.backend) |db| if (!force and db.syncInFlight()) return;
+        n.fc_flush.store(false, .release);
+        n.tree.flushForkChoice() catch |e| std.log.err("persisting the fork choice: {t}", .{e});
+        n.freePrunedArenas();
+    }
+
     /// Disk mode: end the open write transaction (a clean one is aborted; one
     /// holding writes can only be a rejected block's leftovers: rolled back).
     pub fn closeTxn(n: *Node) void {
@@ -390,6 +459,17 @@ pub const Node = struct {
         return .{ .ctx = n, .call = call };
     }
 
+    /// Lock held: put the working state where the tx pool validates against — the head, or
+    /// (disk mode) a block on top of it the CL has not made the head yet (a VALID payload
+    /// awaiting its fcU). Moving back to the head there would unwind that block from its
+    /// changeset, and the fcU would re-execute it (live mainnet 11-09: every gossiped tx
+    /// between a newPayload and its fcU did that — ~250 ms of each fcU, plus the unwind
+    /// holding the lock).
+    pub fn poolState(n: *Node) !void {
+        if (n.disk and n.isAncestor(n.tree.head, n.tree.at)) return;
+        try n.tree.checkout(n.tree.head);
+    }
+
     /// Move the working state to the head (e.g. to inspect it after a replay).
     pub fn checkoutHead(n: *Node) !void {
         n.enter();
@@ -417,14 +497,42 @@ pub const Node = struct {
             n.recordCall(method, t0, o == .err);
             return o;
         }
+        const m0 = blk.monoNs();
+        const f0 = blk.majorFaults();
         n.enter();
         defer n.leave();
+        n.prof = .{ .wait = blk.monoNs() - m0 };
         const o: Outcome = n.dispatch(ar, method, params) catch |e| switch (e) {
             error.OutOfMemory => .fail(rpc.internal_error),
             else => .{ .err = .{ .code = rpc.internal_error, .detail = @errorName(e) } },
         };
         n.recordCall(method, t0, o == .err);
+        if (n.prof.kind != .none) n.finishProf(m0, f0);
         return o;
+    }
+
+    /// The call `prof` describes ended: total time, sums, the log line.
+    fn finishProf(n: *Node, m0: u64, f0: u64) void {
+        const p = &n.prof;
+        p.total = blk.monoNs() - m0;
+        p.flt_total = blk.majorFaults() - f0;
+        const k: usize = if (p.kind == .new_payload) 0 else 1;
+        n.prof_calls[k] += 1;
+        const s = &n.prof_sums[k];
+        inline for (@typeInfo(Prof).@"struct".field_names) |name| {
+            if (@TypeOf(@field(p, name)) == u64) @field(s, name) += @field(p, name);
+        }
+        if (!n.prof_log) return;
+        const ms = struct {
+            fn f(x: u64) f64 {
+                return @as(f64, @floatFromInt(x)) / 1e6;
+            }
+        }.f;
+        if (p.kind == .new_payload) {
+            std.log.info("engine phases newPayload number={d} txs={d} mgas={d:.1} total_ms={d:.1} wait={d:.1} decode={d:.1} checkout={d:.1} block={d:.1} exec={d:.1} reads={d} reads_ms={d:.1} root={d:.1} commit={d:.1} sync_wait={d:.1} drain={d:.1} join={d:.1} pf_txs={d} pf_records={d} flt_exec={d} flt_root={d} flt_total={d}", .{ p.number, p.txs, @as(f64, @floatFromInt(p.gas)) / 1e6, ms(p.total), ms(p.wait), ms(p.decode), ms(p.checkout), ms(p.block), ms(p.exec), p.reads, ms(p.reads_ns), ms(p.root), ms(p.commit), ms(p.sync_wait), ms(p.drain), ms(p.join), p.pf_txs, p.pf_records, p.flt_exec, p.flt_root, p.flt_total });
+        } else {
+            std.log.info("engine phases forkchoiceUpdated number={d} total_ms={d:.1} wait={d:.1} drain={d:.1} checkout={d:.1} persist={d:.1} sync_wait={d:.1} pool={d:.1} flt_total={d}", .{ p.number, ms(p.total), ms(p.wait), ms(p.drain), ms(p.checkout), ms(p.commit), ms(p.sync_wait), ms(p.pool), p.flt_total });
+        }
     }
 
     /// The methods `call` answers without the node lock (null: take it). They read only
@@ -484,6 +592,11 @@ pub const Node = struct {
 
     fn newPayload(n: *Node, ar: Allocator, params: []const json.Value, version: u8) !Outcome {
         n.stats.new_payload += 1;
+        n.prof.kind = .new_payload;
+        const t_dec = blk.monoNs();
+        defer if (n.prof.decode == 0) {
+            n.prof.decode = blk.monoNs() - t_dec;
+        };
         // The block's own arena: kept with the block if it is imported (or the payload kept).
         const bar = try n.gpa.create(std.heap.ArenaAllocator);
         bar.* = .init(n.gpa);
@@ -499,6 +612,10 @@ pub const Node = struct {
             else => return .fail(rpc.invalid_params),
         };
         pl.checkParams(&np) catch return .fail(rpc.invalid_params);
+        n.prof.decode = @max(1, blk.monoNs() - t_dec);
+        n.prof.number = np.payload.block_number;
+        n.prof.txs = np.payload.transactions.len;
+        n.prof.gas = np.payload.gas_used;
         const cfg = n.spec.configAt(np.payload.timestamp) orelse return .fail(rpc.unsupported_fork);
         // V2 ⇔ Shanghai, V3 ⇔ Cancun, V4 ⇔ Prague / Osaka (and the BPO forks).
         const want: u8 = if (cfg.fork.atLeast(.prague)) 4 else if (cfg.fork.atLeast(.cancun)) 3 else 2;
@@ -548,6 +665,8 @@ pub const Node = struct {
         const ba = bar.allocator();
         const hash = np.payload.block_hash;
         const parent_hash = np.payload.parent_hash;
+        const prof = !n.draining; // the call's own payload (not a kept one imported after it)
+        const t_co = blk.monoNs();
         // Known parent: move the state there (side chain or not) and import.
         n.tree.checkout(parent_hash) catch |e| switch (e) {
             // A side chain forking below the changeset history: well-formed, not executable here.
@@ -563,7 +682,54 @@ pub const Node = struct {
         };
         const parent = n.tree.header(parent_hash).?.*;
         const anc = try n.tree.ancestry(ar, parent_hash);
-        const r = pl.newPayloadIn(n.gpa, ba, ar, cfg, n.st, &parent, np, anc.hashes, anc.base) catch |e| {
+        const db = n.st.backend;
+        const t_np = blk.monoNs();
+        const f_np = blk.majorFaults();
+        const rd0: statedb.Db.Reads = if (db) |d| d.reads else .{};
+        const sw0 = if (db) |d| d.timing.sync_wait else 0;
+        blk.exec_end_ns = 0;
+        var t_root_end: u64 = 0;
+        var f_root_end: u64 = 0;
+        var t_commit_end: u64 = 0;
+        defer if (prof) {
+            const t_end = blk.monoNs();
+            const p = &n.prof;
+            p.checkout = t_np - t_co;
+            p.block = pl.to_block_ns;
+            const ee = if (blk.exec_end_ns != 0) blk.exec_end_ns else t_end;
+            p.exec = (ee - t_np) -| p.block;
+            p.flt_exec = (if (blk.exec_end_ns != 0) blk.exec_end_majflt else blk.majorFaults()) - f_np;
+            if (db) |d| {
+                p.reads = (d.reads.accounts + d.reads.slots + d.reads.codes) - (rd0.accounts + rd0.slots + rd0.codes);
+                p.reads_ns = d.reads.ns - rd0.ns;
+                p.sync_wait = d.timing.sync_wait - sw0;
+            }
+            if (t_root_end != 0) {
+                p.root = t_root_end - ee;
+                p.flt_root = f_root_end - (f_np + p.flt_exec);
+                p.commit = t_commit_end -| t_root_end;
+            }
+        };
+        // Disk mode: prefetch workers execute the block speculatively beside the executor
+        // (`chain/prefetch.zig`), started once it is decoded and its header checked.
+        var armed: ?prefetch.Armed = if (db) |d| (if (n.disk and n.prefetch_threads > 0) prefetch.Armed{ .gpa = n.gpa, .db = d, .cfg = cfg, .hashes = anc.hashes, .hashes_base = anc.base, .threads = n.prefetch_threads } else null) else null;
+        if (armed) |*a| a.arm();
+        const r_or = pl.newPayloadIn(n.gpa, ba, ar, cfg, n.st, &parent, np, anc.hashes, anc.base);
+        if (blk.exec_end_ns != 0) {
+            t_root_end = blk.monoNs();
+            f_root_end = blk.majorFaults();
+        }
+        if (armed) |*a| {
+            const t_j = blk.monoNs();
+            const s = a.disarm();
+            if (prof) {
+                n.prof.pf_txs = s.txs;
+                n.prof.pf_records = s.records;
+                n.prof.join = blk.monoNs() - t_j;
+            }
+            if (t_root_end != 0) t_root_end = blk.monoNs(); // `commit` starts after the join
+        }
+        const r = r_or catch |e| {
             // Disk mode: a bytecode the store lacks (a snap-synced store missing a body) is no
             // verdict on the block: keep the payload, have the sync driver fetch the code
             // (GetByteCodes), import it then (`drainPending`). SYNCING meanwhile — never
@@ -585,6 +751,7 @@ pub const Node = struct {
                     try n.tree.commitBlock(b, r.rlp_len, n.st.last_receipts, .{});
                     n.disk_arenas.appendAssumeCapacity(.{ .arena = bar, .hash = hash });
                     keep = true;
+                    t_commit_end = blk.monoNs();
                 } else {
                     // The receipts live in `ar` (execution scratch): keep a copy with the block.
                     const rs = try ba.alloc([]const u8, n.st.last_receipts.len);
@@ -596,7 +763,9 @@ pub const Node = struct {
                     try n.chain.putBlock(b, rs);
                 }
                 n.pool.removeIncluded(b);
+                const t_dr = blk.monoNs();
                 try n.drainPending(ar);
+                if (prof) n.prof.drain = blk.monoNs() - t_dr;
                 return n.status(ar, .valid, hash, null);
             },
             .invalid => {
@@ -964,7 +1133,15 @@ pub const Node = struct {
             attrs = a;
         }
 
+        n.prof.kind = .fcu;
+        const sw0 = if (n.st.backend) |d| d.timing.sync_wait else 0;
+        defer if (n.st.backend) |d| {
+            n.prof.sync_wait = d.timing.sync_wait - sw0;
+        };
+        const t_dr = blk.monoNs();
         if (n.disk) try n.drainPending(ar); // a kept payload may be the head
+        n.prof.drain = blk.monoNs() - t_dr;
+        if (n.tree.header(head)) |h| n.prof.number = h.number;
         const old_head = n.tree.head;
         const old_fin = n.finalized;
         // Disk mode, no attributes: a head that is a canonical ancestor of ours (in the tree, or
@@ -1001,6 +1178,7 @@ pub const Node = struct {
                 h.* = n.tree.base;
             }
             // Move the state first: a reorg out of reach changes nothing.
+            const t_co = blk.monoNs();
             n.tree.checkout(head) catch |e| switch (e) {
                 error.ReorgTooDeep => {
                     n.stats.too_deep += 1;
@@ -1008,14 +1186,25 @@ pub const Node = struct {
                 },
                 else => return e,
             };
-            n.tree.setForkChoice(head, fc[0], fc[1]) catch |e| switch (e) {
+            const t_fc = blk.monoNs();
+            n.prof.checkout = t_fc - t_co;
+            // Persisted now, or (the payload's commit still syncing) later by the main loop
+            // (`flushForkChoice`): the CL's answer does not wait for the disk.
+            const deferred = n.tree.setForkChoiceLazy(head, fc[0], fc[1]) catch |e| switch (e) {
                 error.InvalidForkChoice => return .fail(rpc.invalid_forkchoice_state),
                 else => return e,
             };
+            if (deferred) {
+                n.stats.fc_deferred += 1;
+                n.fc_flush.store(true, .release);
+            }
             n.safe = safe;
             n.finalized = fin;
             n.freePrunedArenas();
+            const t_pool = blk.monoNs();
+            n.prof.commit = t_pool - t_fc;
             n.poolForkchoice(old_head, old_fin, fc[1]);
+            n.prof.pool = blk.monoNs() - t_pool;
         } else {
             for ([_]Hash{ safe, fin }) |h| {
                 if (std.mem.eql(u8, &h, &zero_hash)) continue;
@@ -1213,7 +1402,7 @@ pub const Node = struct {
         };
         const head = n.tree.header(n.tree.head).?.*;
         const cfg = n.spec.configAt(head.timestamp) orelse return .{ .err = .{ .code = rpc.server_error, .detail = "fork of the head not supported" } };
-        try n.tree.checkout(n.tree.head);
+        try n.poolState();
         const hash = n.pool.add(n.st, &cfg, &head, raw) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .err = .{ .code = rpc.server_error, .detail = pool_mod.reason(e) } },

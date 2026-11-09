@@ -200,6 +200,11 @@ pub const AccountChange = struct {
 
 pub const Head = struct { number: u64, hash: Hash, state_root: Hash };
 
+/// This thread's point reads (`getAccount` / `getStorage` / `getCode`) go through this read
+/// transaction instead of the write transaction: prefetch workers (`chain/prefetch.zig`)
+/// executing a block speculatively on the last commit.
+pub threadlocal var read_txn: ?lmdb.Txn = null;
+
 pub const Options = struct {
     /// Persist a branch record when its subtree has at least this many leaves.
     /// 64 vs 16: trie cache 3.5 vs 16.6 B/leaf, no measurable block-time
@@ -330,6 +335,22 @@ pub const Db = struct {
     commit_hook: ?CommitHook = null,
     /// Committed write transactions (diagnostics).
     commits: u64 = 0,
+    /// Point reads through `getAccount` / `getStorage` / `getCode` (the executor's cache
+    /// misses; diagnostics): counts and time spent (ns), summed.
+    reads: Reads = .{},
+
+    pub const Reads = struct {
+        accounts: u64 = 0,
+        slots: u64 = 0,
+        codes: u64 = 0,
+        ns: u64 = 0,
+
+        fn note(r: *Reads, which: *u64, t0: u64) void {
+            if (read_txn != null) return; // a prefetch worker's (diagnostics are the executor's)
+            which.* += 1;
+            r.ns += nowNs() - t0;
+        }
+    };
 
     pub const ChainDbis = struct { hdr: lmdb.Dbi, body: lmdb.Dbi, rcpt: lmdb.Dbi, blocks: lmdb.Dbi, canon: lmdb.Dbi, txidx: lmdb.Dbi };
 
@@ -553,17 +574,27 @@ pub const Db = struct {
         }
     }
 
+    /// `sync_rc` while the background sync runs.
+    const sync_running: c_int = 0x7fff_fff0;
+
     fn syncMain(env: lmdb.Env, rc: *c_int) void {
-        rc.* = lmdb.syncRaw(env);
+        @atomicStore(c_int, rc, lmdb.syncRaw(env), .release);
     }
 
     fn startSync(db: *Db) void {
         std.debug.assert(db.sync_thread == null);
         if (db.sync_rc.* != 0) return;
+        db.sync_rc.* = sync_running;
         db.sync_thread = std.Thread.spawn(.{}, syncMain, .{ db.env, db.sync_rc }) catch {
             syncMain(db.env, db.sync_rc);
             return;
         };
+    }
+
+    /// Overlapped sync: the last commit's background sync is still running (a write now
+    /// would wait for it, `waitSync`).
+    pub fn syncInFlight(db: *const Db) bool {
+        return db.sync_thread != null and @atomicLoad(c_int, db.sync_rc, .acquire) == sync_running;
     }
 
     /// Overlapped sync: before the first write of a transaction, wait until
@@ -609,13 +640,23 @@ pub const Db = struct {
     // Reads
     // ------------------------------------------------------------------
 
+    /// The transaction point reads use: this thread's `read_txn` if set (a prefetch
+    /// worker), else the write transaction.
+    fn readTxn(db: *Db) !lmdb.Txn {
+        return read_txn orelse db.tx();
+    }
+
     pub fn getAccount(db: *Db, key: *const Hash) !?Account {
-        const v = try (try db.tx()).get(db.acct, key) orelse return null;
+        const t0 = nowNs();
+        defer db.reads.note(&db.reads.accounts, t0);
+        const v = try (try db.readTxn()).get(db.acct, key) orelse return null;
         return try decodeAccount(v);
     }
 
     pub fn getStorage(db: *Db, akey: *const Hash, skey: *const Hash) !u256 {
-        const c = try (try db.tx()).cursor(db.stor);
+        const t0 = nowNs();
+        defer db.reads.note(&db.reads.slots, t0);
+        const c = try (try db.readTxn()).cursor(db.stor);
         defer c.close();
         const kv = try c.get(.get_both_range, akey, skey) orelse return 0;
         if (kv.val.len < 32 or !std.mem.eql(u8, kv.val[0..32], skey)) return 0;
@@ -624,7 +665,28 @@ pub const Db = struct {
 
     /// Points into the map: copy before the next write.
     pub fn getCode(db: *Db, code_hash: *const Hash) !?[]const u8 {
-        return (try db.tx()).get(db.code, code_hash);
+        const t0 = nowNs();
+        defer db.reads.note(&db.reads.codes, t0);
+        return (try db.readTxn()).get(db.code, code_hash);
+    }
+
+    /// Prefetch: read the branch records a root walk through the account (`storage`
+    /// null) or storage-trie leaf `key` would visit (paths of 1..`max_depth` nibbles), so
+    /// their pages are in memory when `apply` needs them. `t`: a read transaction.
+    pub fn touchRecordPath(db: *Db, t: lmdb.Txn, storage: ?*const Hash, key: *const Hash, max_depth: usize) void {
+        var buf: [32 + 64]u8 = undefined;
+        const pre: usize = if (storage) |k| blk: {
+            @memcpy(buf[0..32], k);
+            break :blk 32;
+        } else blk: {
+            buf[0] = 0;
+            break :blk 1;
+        };
+        const depth = @min(max_depth, 64);
+        for (0..depth) |i| buf[pre + i] = if (i % 2 == 0) key[i / 2] >> 4 else key[i / 2] & 0x0f;
+        const dbi = if (storage != null) db.strie else db.atrie;
+        var d: usize = 1;
+        while (d <= depth) : (d += 1) _ = t.get(dbi, buf[0 .. pre + d]) catch return;
     }
 
     /// Store bytecodes the state references but the store lacks (fetched from peers;
