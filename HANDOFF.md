@@ -1426,7 +1426,12 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    * Not done: the RPC server (`src/rpc`, other owner) has no `engine_newPayloadV2` route (nor V3) and prints the
      blob fields + requestsHash for every header (`eth_getBlockBy*` of a Shanghai block must omit
      blobGasUsed/excessBlobGas/parentBeaconBlockRoot); `src/p2p/eth.zig` `parseHeader` already takes 15–21 fields.
-     Block building (`builder.zig`) still assumes Cancun+ (no getPayloadV2).
+     Block building (`builder.zig`) still assumes Cancun+ (no getPayloadV2). → Done in item 10 (builder Shanghai /
+     Cancun, fcU V2, getPayload V2 / V3; the newPayloadV2 / V3 routes exist since 5e).
+10. ✅ **Hive conformance (P7, 11-09, agent 39)** — see the section "Hive (P7)" below.
+
+## Hive (P7, 11-09, agent 39)
+HIVE_SECTION_PLACEHOLDER
 
 ## Differential fuzzing (`zig build fuzz` → `zig-out/bin/zest-fuzz`, 11-07)
 Zig 0.17.1's built-in `zig build test --fuzz` fails here ("corrupted coverage file: pcs_len was zero"), so

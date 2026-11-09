@@ -1,5 +1,6 @@
-//! Block building (payload production) for `engine_forkchoiceUpdatedV3` with
-//! payloadAttributes (Prague / Osaka, incl. BPO forks).
+//! Block building (payload production) for `engine_forkchoiceUpdatedV2` / `V3` with
+//! payloadAttributes (Shanghai, Cancun, Prague, Osaka, incl. BPO forks: the header layout,
+//! the EIP-4788 / EIP-2935 calls and the EIP-7685 requests follow the fork at `timestamp`).
 //!
 //! `build` assembles a block on top of `parent`, whose post-state `st` holds
 //! (tracking enabled), from the attributes the consensus layer sends and a tx
@@ -151,8 +152,11 @@ fn uintLen(v: anytype) usize {
 /// (9 hashes, coinbase, bloom, nonce, with their prefixes) + the integers +
 /// extra data + the list header.
 fn headerLen(h: *const blk.Header) usize {
-    const payload = 586 + uintLen(h.difficulty) + uintLen(h.number) + uintLen(h.gas_limit) + uintLen(h.gas_used) +
+    var payload = 586 + uintLen(h.difficulty) + uintLen(h.number) + uintLen(h.gas_limit) + uintLen(h.gas_used) +
         uintLen(h.timestamp) + rlp.bytesLen(h.extra_data) + uintLen(h.base_fee) + uintLen(h.blob_gas_used) + uintLen(h.excess_blob_gas);
+    // Older layouts: no requests hash (Cancun), no beacon root and blob fields (Shanghai).
+    if (h.no_requests_hash) payload -= 33;
+    if (h.no_blob_fields) payload -= 33 + uintLen(h.blob_gas_used) + uintLen(h.excess_blob_gas);
     return rlp.headerLen(payload) + payload;
 }
 
@@ -204,10 +208,19 @@ fn buildUnchecked(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
         .requests_hash = undefined,
         .hash = undefined,
     };
+    // Shanghai: no blob fields, no beacon root; Cancun: no requests (the header layouts of `blk`).
+    const cancun = cfg.fork.atLeast(.cancun);
+    const prague = cfg.fork.atLeast(.prague);
+    h.no_blob_fields = !cancun;
+    h.no_requests_hash = !prague;
+    if (!cancun) {
+        h.excess_blob_gas = 0;
+        h.parent_beacon_block_root = @splat(0);
+    }
     const env = blk.blockEnv(cfg, &h, hashes, hashes_base);
 
-    _ = try blk.systemCall(gpa, ar, st, env, blk.beacon_roots_address, &h.parent_beacon_block_root);
-    _ = try blk.systemCall(gpa, ar, st, env, blk.history_storage_address, &h.parent_hash);
+    if (cancun) _ = try blk.systemCall(gpa, ar, st, env, blk.beacon_roots_address, &h.parent_beacon_block_root);
+    if (prague) _ = try blk.systemCall(gpa, ar, st, env, blk.history_storage_address, &h.parent_hash);
 
     // Withdrawals first (their size counts against EIP-7934 too).
     const ws = try ar.dupe(blk.Withdrawal, attrs.withdrawals);
@@ -290,7 +303,7 @@ fn buildUnchecked(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
         for (logs.items) |l| {
             blk.addToBloom(&bloom, &l.address);
             for (l.topics) |t| blk.addToBloom(&bloom, &t);
-            if (std.mem.eql(u8, &l.address, &blk.deposit_contract_address) and l.topics.len > 0 and
+            if (prague and std.mem.eql(u8, &l.address, &blk.deposit_contract_address) and l.topics.len > 0 and
                 std.mem.eql(u8, &l.topics[0], &blk.deposit_event_topic))
                 try blk.depositData(&deposits, ar, l.data);
         }
@@ -310,14 +323,20 @@ fn buildUnchecked(gpa: Allocator, ar: Allocator, cfg: *const blk.Config, st: *St
     for (ws) |w| try st.addBalance(w.address, @as(u256, w.amount_gwei) * 1_000_000_000);
     st.endTx();
 
-    const wr = try blk.systemCall(gpa, ar, st, env, blk.withdrawal_request_address, "") orelse return error.SystemContractEmpty;
-    if (!wr.ok) return error.SystemContractCallFailed;
-    const cr = try blk.systemCall(gpa, ar, st, env, blk.consolidation_request_address, "") orelse return error.SystemContractEmpty;
-    if (!cr.ok) return error.SystemContractCallFailed;
-
     var requests: std.ArrayList([]const u8) = .empty;
     var req_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    for ([_]struct { t: u8, d: []const u8 }{ .{ .t = 0, .d = deposits.items }, .{ .t = 1, .d = wr.output }, .{ .t = 2, .d = cr.output } }) |req| {
+    // EIP-7685 requests (Prague): deposits, then the EIP-7002 / EIP-7251 system calls.
+    var wr_out: []const u8 = "";
+    var cr_out: []const u8 = "";
+    if (prague) {
+        const wr = try blk.systemCall(gpa, ar, st, env, blk.withdrawal_request_address, "") orelse return error.SystemContractEmpty;
+        if (!wr.ok) return error.SystemContractCallFailed;
+        const cr = try blk.systemCall(gpa, ar, st, env, blk.consolidation_request_address, "") orelse return error.SystemContractEmpty;
+        if (!cr.ok) return error.SystemContractCallFailed;
+        wr_out = wr.output;
+        cr_out = cr.output;
+    }
+    for ([_]struct { t: u8, d: []const u8 }{ .{ .t = 0, .d = deposits.items }, .{ .t = 1, .d = wr_out }, .{ .t = 2, .d = cr_out } }) |req| {
         if (req.d.len == 0) continue;
         const one = try ar.alloc(u8, 1 + req.d.len);
         one[0] = req.t;
@@ -488,6 +507,52 @@ test "builder: block is valid under blk.execute, skips bad txs, returns the stat
     try testing.expectError(error.InvalidStateRoot, blk.execute(gpa, ar, &c.cfg, &c.st, &bad, &.{c.genesis.hash}, 0, built.rlp_len));
     try c.st.rollbackBlock();
     try testing.expectEqualSlices(u8, &pre_root, &(try c.st.commitRoot()));
+}
+
+test "builder: Shanghai and Cancun blocks (older header layouts, no 2935 call / requests) pass blk.execute" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const sk_a: [32]u8 = @splat(0x11);
+    const a = try pool_mod.testAddress(&sk_a);
+    for ([_]interp.Fork{ .shanghai, .cancun }) |fork| {
+        var c: Chain = undefined;
+        try testChain(&c, ar, &.{a});
+        defer c.st.deinit();
+        c.cfg.fork = fork;
+        c.cfg.blobs = if (fork == .cancun) .{ .target = 3, .max = 6, .update_fraction = 3_338_477 } else .{ .target = 0, .max = 0, .update_fraction = 0 };
+        var pool = pool_mod.Pool.init(gpa, .{});
+        defer pool.deinit();
+        const gwei: u256 = 1_000_000_000;
+        _ = try pool.add(&c.st, &c.cfg, &c.genesis, try pool_mod.signDynamicFee(ar, &sk_a, 1, 0, 2 * gwei, 10 * gwei, 21000, @splat(0x77), 5, ""));
+        const pre_root = try c.st.commitRoot();
+        const attrs: Attributes = .{ .timestamp = 1012, .prev_randao = @splat(0xaa), .fee_recipient = @splat(0xfe), .withdrawals = &.{.{ .index = 0, .validator_index = 1, .address = @splat(0x55), .amount_gwei = 32 }}, .parent_beacon_block_root = @splat(0xbb) };
+        var it = try pool.iterator(ar, &c.st, blk.baseFee(&c.genesis));
+        const built = try build(gpa, ar, &c.cfg, &c.st, &c.genesis, &attrs, .{}, &.{c.genesis.hash}, 0, &it);
+        try testing.expectEqualSlices(u8, &pre_root, &(try c.st.commitRoot()));
+        const h = &built.block.header;
+        try testing.expectEqual(@as(usize, 1), built.block.txs.len);
+        try testing.expectEqual(@as(usize, 0), built.requests.len);
+        try testing.expect(h.no_requests_hash);
+        try testing.expectEqual(fork == .shanghai, h.no_blob_fields);
+        // 17 (Shanghai) / 20 (Cancun) header fields; the hash is over that encoding.
+        const enc = try blk.encodeHeader(ar, h);
+        try testing.expectEqual(@as(usize, if (fork == .shanghai) 17 else 20), try (try (try rlp.decode(enc)).list()).count());
+        try testing.expectEqualSlices(u8, &P.keccak(enc), &h.hash);
+        try blk.validateHeader(&c.cfg, h, &c.genesis);
+        try blk.execute(gpa, ar, &c.cfg, &c.st, &built.block, &.{c.genesis.hash}, 0, built.rlp_len);
+        // No EIP-2935 write before Prague (the parent hash slot stays empty).
+        try testing.expect(!c.st.hasStorage(blk.history_storage_address));
+        try c.st.rollbackBlock();
+        if (fork == .cancun) {
+            // Cancun ran the 4788 call: another beacon root gives another state root.
+            var bad = built.block;
+            bad.header.parent_beacon_block_root[0] ^= 1;
+            try testing.expectError(error.InvalidStateRoot, blk.execute(gpa, ar, &c.cfg, &c.st, &bad, &.{c.genesis.hash}, 0, built.rlp_len));
+            try c.st.rollbackBlock();
+        }
+    }
 }
 
 test "builder: gas limit and empty source" {
