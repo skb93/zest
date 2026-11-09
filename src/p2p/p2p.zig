@@ -1,5 +1,5 @@
 //! devp2p: RLPx transport, the p2p base protocol, the eth wire protocol (Status + header/body
-//! download), discv4 discovery with ENRs, and Hoodi network parameters.
+//! download), discv4 discovery with ENRs, Hoodi + mainnet network parameters (`chains.zig`).
 
 pub const hex = @import("hex.zig");
 pub const secp = @import("secp.zig");
@@ -16,6 +16,8 @@ pub const disc = @import("disc.zig");
 pub const eth = @import("eth.zig");
 pub const session = @import("session.zig");
 pub const hoodi = @import("hoodi.zig");
+pub const mainnet = @import("mainnet.zig");
+pub const chains = @import("chains.zig");
 pub const serve = @import("serve.zig");
 pub const snap = @import("snap.zig");
 pub const peers = @import("peers.zig");

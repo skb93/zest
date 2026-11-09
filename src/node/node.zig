@@ -264,7 +264,7 @@ pub fn open(gpa: Allocator, io: Io, cfg: *const Config, o: *Opened) !void {
     o.fresh = (try o.db.getHead()) == null;
     if (o.fresh) {
         const base = cfg.chain.base orelse {
-            L.err("empty datadir and no way to create the chain base (snap sync is not implemented)", .{ .chain = cfg.chain.name });
+            L.err("empty datadir and no way to create the chain base (mainnet: snap-sync a store with zest-snap-sync --chain mainnet; the node does not run snap itself yet)", .{ .chain = cfg.chain.name });
             return error.NoBaseState;
         };
         const h0 = try base.load(base.ctx, gpa, o.base_arena.allocator(), &o.st);
@@ -631,14 +631,16 @@ pub fn hoodiChain() Chain {
 }
 
 /// Mainnet: the spec and devp2p network; no base state (zest cannot execute pre-Shanghai
-/// blocks, and snap sync is not implemented): only an existing datadir can be opened.
+/// blocks, and the node does not run snap sync itself: `zest-snap-sync --chain mainnet`): only an
+/// existing datadir can be opened.
 pub fn mainnetChain() Chain {
     return .{
         .name = "mainnet",
         .spec = spec_mod.mainnet,
         .genesis_hash = spec_mod.mainnet_genesis_hash,
         .base = null,
-        .net = .{ .network_id = p2p.forkid.mainnet_network_id, .schedule = &p2p.forkid.mainnet, .genesis_td = p2p.forkid.mainnet_genesis_td },
+        .net = p2p.chains.mainnet_chain.net(),
+        .bootnodes = &p2p.mainnet.bootnodes,
     };
 }
 

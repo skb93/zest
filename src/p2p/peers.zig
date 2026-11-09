@@ -53,6 +53,9 @@ pub const Config = struct {
     max_dialing: u32 = 8,
     max_peers: u32 = 10,
     max_dial_attempts: u32 = 300,
+    /// Budget of distinct nodes dialled (first dials); redials of nodes already tried (with the
+    /// backoffs below) still count against `max_dial_attempts` only. Default: no separate cap.
+    max_distinct_dials: u32 = std.math.maxInt(u32),
     dial_interval_ms: i64 = 250,
     /// With this many sessions up, dial only every `slow_dial_interval_ms` (keeps the dial
     /// budget for replacing peers instead of spending it all in the first minute).
@@ -90,7 +93,12 @@ pub const Config = struct {
     snap: bool = false,
     /// Only keep peers that negotiated snap/1 (others are disconnected and not redialled).
     require_snap: bool = false,
+    /// Requests a peer may have outstanding at once (1 … `max_pipeline`): with more than one,
+    /// the next request is on the wire while the peer works on / sends the previous answer.
+    pipeline: u32 = 1,
 };
+
+pub const max_pipeline = 4;
 
 pub const CandState = enum { idle, dialing, connected, banned };
 
@@ -191,12 +199,21 @@ pub const Slot = struct {
     timeouts: u32 = 0,
     timeouts_in_row: u32 = 0,
     bad: u32 = 0,
-    job: ?Job = null,
+    /// Assigned requests (≤ `Config.pipeline` in use), sent in assignment order.
+    jobs: [max_pipeline]?Job = @splat(null),
     quit: ?proto.DisconnectReason = null,
     ban: bool = false,
 
     pub fn client(self: *const Slot) []const u8 {
         return self.client_buf[0..self.client_len];
+    }
+
+    pub fn jobCount(self: *const Slot) usize {
+        var n: usize = 0;
+        for (self.jobs) |j| if (j != null) {
+            n += 1;
+        };
+        return n;
     }
 };
 
@@ -275,7 +292,7 @@ pub const Manager = struct {
         self.stop();
         for (self.completions.items) |c| if (c.result == .ok) self.gpa.free(c.result.ok.payload);
         self.completions.deinit(self.gpa);
-        for (self.slots) |*s| self.freeJob(s);
+        for (self.slots) |*s| self.freeJobs(s);
         self.gpa.free(self.slots);
         self.cands.deinit(self.gpa);
         for (self.clients.keys()) |k| self.gpa.free(k);
@@ -384,7 +401,7 @@ pub const Manager = struct {
             self.stats.attempts < self.cfg.max_dial_attempts and
             now - self.last_dial_start >= (if (self.established >= self.cfg.slow_after_peers) self.cfg.slow_dial_interval_ms else self.cfg.dial_interval_ms))
         {
-            const idx = self.pickCandidate(now) orelse break;
+            const idx = self.pickCandidate(now, self.stats.distinct < self.cfg.max_distinct_dials) orelse break;
             const c = &self.cands.values()[idx];
             const id = self.cands.keys()[idx];
             c.state = .dialing;
@@ -405,10 +422,11 @@ pub const Manager = struct {
         }
     }
 
-    fn pickCandidate(self: *Manager, now: i64) ?usize {
+    fn pickCandidate(self: *Manager, now: i64, allow_fresh: bool) ?usize {
         var best: ?usize = null;
         for (self.cands.values(), 0..) |c, i| {
             if (c.state != .idle) continue;
+            if (c.attempts == 0 and !allow_fresh) continue;
             if (c.attempts > 0 and (now < c.next_dial_ms or now - c.last_dial_ms < self.cfg.redial_min_ms)) continue;
             if (c.attempts == 0) return i; // fresh first, in discovery order
             if (best == null or c.next_dial_ms < self.cands.values()[best.?].next_dial_ms) best = i;
@@ -596,7 +614,7 @@ pub const Manager = struct {
     fn sessionLoop(self: *Manager, si: u32, peer: *session.Peer) void {
         const s = &self.slots[si];
         const gen = s.gen;
-        var out: ?Outstanding = null;
+        var outs: [max_pipeline]?Outstanding = @splat(null);
         var ping_at: ?i64 = null;
         var last_ping = self.nowMs();
         var sent_reason: ?proto.DisconnectReason = null;
@@ -615,9 +633,10 @@ pub const Manager = struct {
                     end = .quit;
                     break :loop;
                 }
-                if (s.job) |*j| if (!j.sent) {
+                for (&s.jobs) |*slot_job| if (slot_job.*) |*j| if (!j.sent) {
                     j.sent = true;
                     send = j.*;
+                    break;
                 };
             }
             const now = self.nowMs();
@@ -641,7 +660,10 @@ pub const Manager = struct {
                     break :loop;
                 };
                 self.gpa.free(q);
-                out = .{ .tag = j.tag, .id = id, .code = code, .sent_ms = now };
+                for (&outs) |*o| if (o.* == null) {
+                    o.* = .{ .tag = j.tag, .id = id, .code = code, .sent_ms = now };
+                    break;
+                };
                 self.lock();
                 self.stats.requests += 1;
                 self.unlock();
@@ -659,9 +681,9 @@ pub const Manager = struct {
                 end = .quit;
                 break :loop;
             };
-            if (out) |o| if (now - o.sent_ms > self.cfg.request_timeout_ms) {
+            for (&outs) |*oo| if (oo.*) |o| if (now - o.sent_ms > self.cfg.request_timeout_ms) {
                 self.complete(s, gen, o.tag, .timeout);
-                out = null;
+                oo.* = null;
             };
             if (peer.eth_version >= 69 and now - told_ms >= self.cfg.range_update_ms) if (self.cfg.provider) |p| {
                 told_ms = now;
@@ -704,7 +726,10 @@ pub const Manager = struct {
             }
             if (m.code < proto.MsgId.base) continue;
             const code = m.code - proto.MsgId.base;
-            if (out) |o| if (code == o.code) {
+            const awaited = for (outs) |oo| {
+                if (oo) |o| if (o.code == code) break true;
+            } else false;
+            if (awaited) {
                 const rid = eth.requestId(m.payload) catch {
                     sent_reason = .protocol_breach;
                     end = .quit;
@@ -713,13 +738,14 @@ pub const Manager = struct {
                     self.unlock();
                     break :loop;
                 };
-                if (rid == o.id) {
+                for (&outs) |*oo| if (oo.*) |o| if (o.code == code and o.id == rid) {
                     const copy = self.gpa.dupe(u8, m.payload) catch break :loop;
                     self.complete(s, gen, o.tag, .{ .ok = .{ .payload = copy, .latency_ms = self.nowMs() - o.sent_ms } });
-                    out = null;
-                }
-                continue; // stale id: a late answer to a timed-out request
-            };
+                    oo.* = null;
+                    break;
+                };
+                continue; // or a stale id: a late answer to a timed-out request
+            }
             if (peer.snap_version != 0 and code >= peer.snapRel(0)) {
                 // A snap request (we serve no state: empty answers, the spec's "don't have it"),
                 // or a stale snap response; snap/1 has nothing else.
@@ -794,7 +820,7 @@ pub const Manager = struct {
             self.stats.dc_sent[@intFromEnum(r)] += 1;
             self.unlock();
         };
-        if (out) |o| self.complete(s, gen, o.tag, .gone);
+        for (outs) |oo| if (oo) |o| self.complete(s, gen, o.tag, .gone);
         const remote_reason = peer.disconnect_reason;
         self.finishPeer(peer);
         self.lock();
@@ -806,10 +832,10 @@ pub const Manager = struct {
             self.stats.longest_session_ms = @max(self.stats.longest_session_ms, dur);
         }
         // A job assigned but never sent completes as gone.
-        if (s.job) |j| if (!j.sent) {
+        for (s.jobs) |jj| if (jj) |j| if (!j.sent) {
             self.pushCompletion(.{ .tag = j.tag, .slot = si, .gen = gen, .result = .gone });
         };
-        self.freeJob(s);
+        self.freeJobs(s);
         const c = self.cands.getPtr(s.key).?;
         const now = self.nowMs();
         if (s.ban) {
@@ -843,13 +869,24 @@ pub const Manager = struct {
         return .{ a, b };
     }
 
-    fn freeJob(self: *Manager, s: *Slot) void {
-        if (s.job) |j| switch (j.req) {
+    fn freeJobAt(self: *Manager, s: *Slot, i: usize) void {
+        if (s.jobs[i]) |j| switch (j.req) {
             .bodies, .receipts => |b| self.gpa.free(b),
             .snap => |r| r.free(self.gpa),
             .headers => {},
         };
-        s.job = null;
+        s.jobs[i] = null;
+    }
+
+    fn freeJobs(self: *Manager, s: *Slot) void {
+        for (0..max_pipeline) |i| self.freeJobAt(s, i);
+    }
+
+    fn freeJobTag(self: *Manager, s: *Slot, tag: u64) void {
+        for (s.jobs, 0..) |jj, i| if (jj) |j| if (j.tag == tag) {
+            self.freeJobAt(s, i);
+            return;
+        };
     }
 
     fn pushCompletion(self: *Manager, c: Completion) void {
@@ -867,7 +904,7 @@ pub const Manager = struct {
         if (r == .timeout) {
             self.stats.timeouts += 1;
         }
-        self.freeJob(s);
+        self.freeJobTag(s, tag);
         self.pushCompletion(.{ .tag = tag, .slot = @intCast(s - self.slots.ptr), .gen = gen, .result = r });
     }
 
@@ -879,13 +916,13 @@ pub const Manager = struct {
 
     // --- downloader interface --------------------------------------------------------------
 
-    /// Established peers with no job (best score first).
+    /// Established peers that can take another job (fewer than `Config.pipeline`; best score first).
     pub fn idlePeers(self: *Manager, out: []PeerInfo) []PeerInfo {
         self.lock();
         defer self.unlock();
         var n: usize = 0;
         for (self.slots, 0..) |*s, i| {
-            if (!s.used or s.quit != null or s.job != null) continue;
+            if (!s.used or s.quit != null or s.jobCount() >= self.pipelineDepth()) continue;
             if (n == out.len) break;
             out[n] = .{ .slot = @intCast(i), .gen = s.gen, .key = s.key, .eth_version = s.eth_version, .snap = s.snap, .earliest = s.earliest, .latest = s.latest, .score = s.score, .latency_ms = s.latency_ms };
             n += 1;
@@ -903,15 +940,22 @@ pub const Manager = struct {
         self.lock();
         defer self.unlock();
         const s = &self.slots[slot];
-        if (!s.used or s.gen != gen or s.quit != null or s.job != null) return false;
+        if (!s.used or s.gen != gen or s.quit != null or s.jobCount() >= self.pipelineDepth()) return false;
         const r: Request = switch (req) {
             .headers => req,
             .bodies => |b| .{ .bodies = self.gpa.dupe([32]u8, b) catch return false },
             .receipts => |b| .{ .receipts = self.gpa.dupe([32]u8, b) catch return false },
             .snap => |r| .{ .snap = r.dupe(self.gpa) catch return false },
         };
-        s.job = .{ .tag = tag, .req = r };
-        return true;
+        for (&s.jobs) |*j| if (j.* == null) {
+            j.* = .{ .tag = tag, .req = r };
+            return true;
+        };
+        unreachable; // jobCount < pipelineDepth ≤ max_pipeline
+    }
+
+    pub fn pipelineDepth(self: *const Manager) usize {
+        return @max(1, @min(self.cfg.pipeline, max_pipeline));
     }
 
     /// Move finished jobs into `out` (waits up to `ms` if there are none).
@@ -989,6 +1033,24 @@ pub const Manager = struct {
     }
 
     /// Snapshot of a slot (for reports).
+    /// Disconnect a peer that is of no use to us (e.g. stuck far behind the chain head) with
+    /// `useless_peer`; it is not redialled in this run. Ignored if the slot moved on.
+    pub fn dismiss(self: *Manager, slot: u32, gen: u32) void {
+        self.lock();
+        defer self.unlock();
+        const s = &self.slots[slot];
+        if (!s.used or s.gen != gen) return;
+        self.quitSlot(s, .useless_peer, true);
+        self.stats.evictions += 1;
+    }
+
+    /// A consistent copy of the counters (for progress lines while sessions run).
+    pub fn statsCopy(self: *Manager) Stats {
+        self.lock();
+        defer self.unlock();
+        return self.stats;
+    }
+
     pub fn slotCopy(self: *Manager, i: usize) Slot {
         self.lock();
         defer self.unlock();
@@ -1089,6 +1151,37 @@ test "manager: a peer whose eth/69 range misses what we need is disconnected and
     try testing.expectEqual(DialOutcome.useless_range, c.last.?);
     try testing.expectEqual(@as(u32, 1), c.attempts);
     try testing.expectEqual(@as(u32, 0), m.stats.established_total);
+}
+
+test "manager: distinct-dial budget: no new nodes beyond it, redials of tried ones continue" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var chain = try testpeer.Chain.init(gpa, 10);
+    defer chain.deinit();
+    const full_a = try testpeer.Server.start(gpa, io, &chain, .{ .behavior = .too_many_peers }, 0x54);
+    defer full_a.stop();
+    const full_b = try testpeer.Server.start(gpa, io, &chain, .{ .behavior = .too_many_peers }, 0x55);
+    defer full_b.stop();
+    var cfg = testConfig(@splat(0x63));
+    cfg.net = chain.network();
+    cfg.max_distinct_dials = 1;
+    cfg.max_dial_attempts = 100;
+    const m = try Manager.init(gpa, io, cfg);
+    defer m.deinit();
+    try testing.expect(m.addCandidate(full_a.node(), 1));
+    try testing.expect(m.addCandidate(full_b.node(), 1));
+    const t0 = m.nowMs();
+    while (m.nowMs() - t0 < 1200) {
+        m.tick();
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    m.stop();
+    try testing.expectEqual(@as(u32, 1), m.stats.distinct);
+    try testing.expect(m.stats.attempts >= 2); // the first node redialled after its backoff
+    const a = m.candidate(keccak(&full_a.node().id)).?;
+    const b = m.candidate(keccak(&full_b.node().id)).?;
+    try testing.expect(a.attempts >= 2);
+    try testing.expectEqual(@as(u32, 0), b.attempts);
 }
 
 test "manager: request timeout, max timeouts → drop; dial budget" {

@@ -223,6 +223,15 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    (fork point from a reverse header request once two peers disagree with our chain, changeset unwind,
    `Pipeline.rewind`): the second run resumed on that orphan, found the fork point, undid it and was back at the
    head in ~20 s (HANDOFF 7e).
+   ✅ **Mainnet as a chain parameter** (`src/p2p/mainnet.zig`, `src/p2p/chains.zig`; `--chain hoodi|mainnet` on
+   `zest-snap-sync` and `zest-p2p-sync`): mainnet network id / genesis / fork schedule (ForkID `0x07c9462e`), geth's
+   mainnet bootnodes and DNS list (`all.mainnet.ethdisco.net`), the ENR filter, Status and genesis check per chain; a
+   store is bound to its chain (meta `net/genesis`). Mainnet-scale fixes: pivot = second-highest announced head with a
+   header ≤ 15 min old (stuck nodes 18 days behind agreed on an old pivot), stuck peers dismissed, only empty account
+   answers move the pivot, 2 pipelined requests per peer, a distinct-node dial budget with redials, heal rounds
+   bounded + committed. **Live mainnet (11-08): the full state downloaded from mainnet peers in 3.8 h (431 M accounts,
+   1.58 B storage slots, 2.88 M codes; 182 GB), records built offline (77 min); healing resumable but not converged
+   within the 10 h budget — no root check / hand-off / following yet (HANDOFF 7f).**
    Next: fork choice from a consensus client (engine API) instead of "what two peers serve", header skeleton, tx
    gossip, an inbound listener.
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
@@ -408,7 +417,7 @@ zest --genesis genesis.json --datadir DIR …        zest --fixture case.json [-
 
 | flag | default | |
 |---|---|---|
-| `--network hoodi\|mainnet`, `--genesis FILE`, `--fixture FILE [--case N]` | (one required) | Hoodi's genesis.json is built in; mainnet opens only an existing datadir (no snap sync yet) |
+| `--network hoodi\|mainnet`, `--genesis FILE`, `--fixture FILE [--case N]` | (one required) | Hoodi's genesis.json is built in; mainnet opens only an existing datadir (the mainnet state comes from `zest-snap-sync --chain mainnet` + `zest-p2p-sync --chain mainnet --follow 1`, HANDOFF 7f) |
 | `--datadir DIR` | (required) | created if missing; restart = same head, safe, finalized |
 | `--authrpc.addr / .port / .jwtsecret` | 127.0.0.1:8551, `DIR/jwt.hex` (created 0600) | Engine API |
 | `--http`, `--http.addr / .port` | off; 127.0.0.1:8545 | user JSON-RPC (`eth_`/`net_`/`web3_`, no JWT; incl. `eth_getProof`) |
