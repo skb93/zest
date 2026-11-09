@@ -1775,7 +1775,9 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    **Stretch 2 (14:23–, binary a43 `b641c6af…`):** reopened at 26,377,134 (`clean=false`: the crash lost the last
    overlapped commit, as designed), re-executed 26,377,135, then **26,377,136 (the crash block) and on** through the
    pipeline backfill — no missing code met (`zest_engine_codes_missing_total` 0) — caught up ~900 blocks behind
-   Lighthouse in ~35 min, then VALID again.
+   Lighthouse in ~35 min, then VALID again: synced at 14:49 (lag 0, safe / finalized following), reth cross-check
+   14:55 block 26,378,062 hash + state root + WETH balance **match**; Lighthouse "execution engine upcheck" errors
+   **0** after 14:50 (stretch 1, before the lock-free probes: 817 in 3 h 20 min).
    **Gates (11-09, ReleaseFast, nice 19, cores 36,38, with the soak running):** `zig build test -Dvectors=…` 266 / 266;
    blocktest Osaka `--verify-root --witness` 21,667 / 21,667; enginetest Osaka `--verify-root --negative` 21,686 /
    21,686 (22,889 valid payloads, 49,768 negative copies); zest-nodetest 6 / 6 (12 restarts); zest-import mainnet-50
