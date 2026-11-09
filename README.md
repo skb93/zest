@@ -232,6 +232,12 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    bounded + committed. **Live mainnet (11-08): the full state downloaded from mainnet peers in 3.8 h (431 M accounts,
    1.58 B storage slots, 2.88 M codes; 182 GB), records built offline (77 min); healing resumable but not converged
    within the 10 h budget — no root check / hand-off / following yet (HANDOFF 7f).**
+   ✅ **Mainnet node driven by its own Lighthouse (11-09, HANDOFF 7h)**: the `zest` node on the snapped + handed-off
+   store, Lighthouse v8.3.3 (checkpoint-synced, no validator) driving it: 978 blocks VALID in 3 h 20 min, head = the
+   CL's at every sample, reth cross-checks all matching — then a bytecode the snapped store lacked crashed it. Fixed:
+   a missing code is a recoverable read (SYNCING, GetByteCodes from peers, retried; never INVALID), two snap bugs that
+   lost codes (resume skipped saved code tasks; heal codes not persisted), `zest-snap-sync --check-codes 1 [--repair 1]`
+   (mainnet store: 131 of 2.97 M code hashes had no body).
    ✅ **A devp2p citizen (11-09, HANDOFF 7g)**: an inbound listener (`--p2p.listen`, off by default; inbound slot cap,
    per-IP / pending / throttle limits, handshake timeout, bans; discv4 advertises tcp/udp only when listening),
    eth/68 tx gossip (announce → fetch → `Pool.add` → re-announce / √n broadcast, never back to the source, blob txs
@@ -414,6 +420,11 @@ devp2p (discovery, peer manager, serving headers/bodies/receipts), the sync pipe
 ```sh
 # Hoodi, driven by a consensus client (its --execution-endpoint = http://127.0.0.1:8551, same JWT file)
 zest --network hoodi --datadir /data/zest-hoodi --authrpc.jwtsecret /data/jwt.hex
+# mainnet on a snapped + handed-off store (HANDOFF 7f, 7h), driven by its own Lighthouse (no validator client)
+zest --network mainnet --datadir /data/zest-mainnet --db.map-gb 1024 --authrpc.port 18551 --authrpc.jwtsecret jwt.hex \
+     --http --metrics --history postmerge
+lighthouse bn --network mainnet --checkpoint-sync-url https://mainnet.checkpoint.sigp.io \
+     --execution-endpoint http://127.0.0.1:18551 --execution-jwt jwt.hex
 # Hoodi without a CL: follow the peers' best block
 zest --network hoodi --datadir /data/zest-hoodi --sync-target latest --enrs enrs.txt --http --metrics
 # a geth-style genesis.json, or (tests) an EEST engine fixture's genesis + pre-state
@@ -438,7 +449,7 @@ zest import --datadir DIR --genesis genesis.json chain.rlp blocks/0001.rlp …
 | `--p2p.allow-private-inbound`, `--p2p.max-per-ip N`, `--txpool.accountslots N` | off, 2, 64 | inbound from private / loopback sources (Hive's docker network; they skip the per-IP throttle); connections per source IP; pooled txs per sender |
 | `--txgossip on\|off` | on | eth/68 tx gossip: announcements / fetches / broadcasts in and out of the pool (every tx validated by the pool first), GetPooledTransactions served; gossiped txs reach `newPendingTransactions` |
 | `--serve on\|off` | on | serve headers / bodies / receipts and snap/1 (head state) |
-| `--sync-target cl\|latest`, `--sync-max-block N` | cl | `cl`: the CL's forkchoiceUpdated / newPayload set the target (SYNCING + backfill from peers); `latest`: the peers' best |
+| `--sync-target cl\|latest`, `--sync-max-block N` | cl | `cl`: the CL's forkchoiceUpdated / newPayload set the target (SYNCING + backfill from peers); `latest`: the peers' best. A CL *behind* us (fresh checkpoint sync, restart): its newPayloads for blocks we have are VALID, a forkchoiceUpdated to a canonical ancestor of our head (no attributes) is VALID and changes nothing (as geth) |
 | `--db.sync overlap\|full\|none`, `--db.map-gb` | overlap, 64 | overlap = fsync in the background (a crash may lose the last commit, never more) |
 | `--log.level`, `--cores 18,22`, `--status-secs` | info, all, 30 | `key=value` lines on stderr; `--cores` pins every thread |
 

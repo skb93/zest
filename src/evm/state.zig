@@ -17,6 +17,9 @@
 //!    storage root); a read the witness cannot prove (missing node, malformed
 //!    node, bytecode needed but not supplied) is recorded in `read_error` and
 //!    `blk.execute` turns the block into `error.StateStore`. Never read as zero.
+//!    Disk mode does the same for an account whose bytecode is not in the
+//!    store (a snap-synced store missing a code body: `error.CodeMissing`,
+//!    the hash in `ReadError.node`); the node fetches it from peers and retries.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -43,8 +46,9 @@ pub const Account = struct {
     /// Disk mode: storage root in the database when loaded.
     storage_root: Hash = trie.empty_root,
     /// Witness mode: the bytecode behind `code_hash` was not supplied (witnesses
-    /// omit code that execution never loads). `code` is empty; reading it
-    /// through `State.code`/`codeOf` is an unprovable read.
+    /// omit code that execution never loads); disk mode: the store has no body
+    /// for `code_hash`. `code` is empty; reading it through `State.code`/`codeOf`
+    /// is a failed read (`read_error`).
     code_missing: bool = false,
 
     /// EIP-161 emptiness. Uses the code *hash*: a witness-loaded account may
@@ -65,14 +69,14 @@ pub const ReadError = struct {
     addr: Address,
     key: u256 = 0,
     err: anyerror,
-    /// `error.MissingTrieNode`: the node the proof needed.
+    /// `error.MissingTrieNode`: the node the proof needed; `.code`: the code hash.
     node: Hash = P.zero_hash,
 
     pub fn format(e: ReadError, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (e.what) {
             .account => try w.print("unprovable read of account {x}", .{&e.addr}),
             .slot => try w.print("unprovable read of slot {x} of {x}", .{ e.key, &e.addr }),
-            .code => try w.print("bytecode of {x} needed but not in the witness", .{&e.addr}),
+            .code => try w.print("bytecode {x} of {x} needed but not available", .{ &e.node, &e.addr }),
         }
         try w.print(" ({t}", .{e.err});
         if (e.err == error.MissingTrieNode) try w.print(" {x}", .{&e.node});
@@ -168,7 +172,9 @@ pub const State = struct {
     /// Witness mode: bytecode by hash (null: none supplied).
     witness_codes: ?*const CodeMap = null,
     /// Witness mode: first read the witness could not prove. Sticky: once set,
-    /// every block executed on this state fails with `error.StateStore`.
+    /// every block executed on this state fails with `error.StateStore`. Disk
+    /// mode: a bytecode missing from the store (cleared by `blk.execute` at the
+    /// start of every block).
     read_error: ?ReadError = null,
     /// Witness mode: proof lookups done (cache misses), for diagnostics.
     witness_reads: struct { accounts: usize = 0, slots: usize = 0 } = .{},
@@ -264,21 +270,25 @@ pub const State = struct {
             return null;
         };
         const gop = s.accounts.getOrPut(s.gpa, addr) catch |e| fatal(e);
+        const body = s.loadCode(db, &da.code_hash);
         gop.value_ptr.* = .{
             .nonce = da.nonce,
             .balance = da.balance,
             .code_hash = da.code_hash,
-            .code = s.loadCode(db, &da.code_hash),
+            .code = body orelse "",
+            .code_missing = body == null,
             .fresh = false,
             .storage_root = da.storage_root,
         };
         return gop.value_ptr;
     }
 
-    fn loadCode(s: *State, db: *statedb.Db, h: *const Hash) []const u8 {
+    /// null: the store has no body for `h` (snap-synced stores can lack one; reading
+    /// it is then a failed read, not a crash — live mainnet 11-09 panicked here).
+    fn loadCode(s: *State, db: *statedb.Db, h: *const Hash) ?[]const u8 {
         if (std.mem.eql(u8, h, &P.empty_code_hash)) return "";
         if (s.code_cache.get(h.*)) |c| return c;
-        const raw = (db.getCode(h) catch |e| fatal(e)) orelse std.debug.panic("missing code for hash {x}", .{h});
+        const raw = (db.getCode(h) catch |e| fatal(e)) orelse return null;
         const c = s.arena.allocator().dupe(u8, raw) catch |e| fatal(e);
         s.code_cache.put(s.gpa, h.*, c) catch |e| fatal(e);
         return c;
@@ -401,8 +411,23 @@ pub const State = struct {
 
     /// `a.code` for the account `a` of `addr` (checked like `code`).
     pub inline fn codeOf(s: *State, addr: Address, a: *const Account) []const u8 {
-        if (a.code_missing) s.failRead(.{ .what = .code, .addr = addr, .err = error.CodeNotInWitness });
+        if (a.code_missing) s.failRead(.{ .what = .code, .addr = addr, .err = if (s.backend != null) error.CodeMissing else error.CodeNotInWitness, .node = a.code_hash });
         return a.code;
+    }
+
+    /// Disk mode: the bytecode hash the last block needed but the store lacks
+    /// (`read_error` of kind `.code`), else null.
+    pub fn missingCode(s: *const State) ?Hash {
+        const e = s.read_error orelse return null;
+        if (e.what != .code or e.err != error.CodeMissing) return null;
+        return e.node;
+    }
+
+    /// Disk mode, between blocks: forget the cached accounts and bytecodes
+    /// (tests: the store was edited under the state).
+    pub fn dropCaches(s: *State) void {
+        s.dropCache();
+        s.code_cache.clearRetainingCapacity();
     }
 
     /// EXTCODEHASH semantics: 0 for dead accounts.

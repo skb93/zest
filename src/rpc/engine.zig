@@ -170,6 +170,9 @@ pub const Pending = struct {
     hash: Hash,
     parent: Hash,
     number: u64,
+    /// Parent known, but executing it needs this bytecode, missing from the store: retried
+    /// once the code is there (`drainPending`).
+    code: ?Hash = null,
 };
 
 /// Per-method request count and time (for `/metrics`).
@@ -257,7 +260,7 @@ pub const Node = struct {
     /// Subscriptions + polling filters (`subs.zig`): fed by `leave`.
     subs: subs_mod.Hub = undefined,
     /// Diagnostics.
-    stats: struct { new_payload: usize = 0, fcu: usize = 0, valid: usize = 0, invalid: usize = 0, syncing: usize = 0, accepted: usize = 0, built: usize = 0, rebuilt: usize = 0, txs_added: usize = 0, pending_imported: usize = 0, too_deep: usize = 0 } = .{},
+    stats: struct { new_payload: usize = 0, fcu: usize = 0, valid: usize = 0, invalid: usize = 0, syncing: usize = 0, accepted: usize = 0, built: usize = 0, rebuilt: usize = 0, txs_added: usize = 0, pending_imported: usize = 0, too_deep: usize = 0, old_head: usize = 0, codes_missing: usize = 0, codes_fetched: usize = 0 } = .{},
     /// Disk mode (`openDisk`).
     disk: bool = false,
     chain_db: chaindata.ChainDb = undefined,
@@ -269,6 +272,9 @@ pub const Node = struct {
     cold_arena: std.heap.ArenaAllocator = undefined,
     /// SYNCING: payloads with an unknown parent, oldest first.
     pending: std.ArrayList(Pending) = .empty,
+    /// Disk mode: bytecodes blocks needed but the store lacks (`wantCode`), fetched by the
+    /// sync driver (`takeMissingCodes` / `codesArrived`).
+    missing_codes: std.AutoArrayHashMapUnmanaged(Hash, void) = .empty,
     sync_hook: ?SyncHook = null,
     /// Set when a read hit expired history (`chaindb` `HistoryExpired`): the user RPC answers 4444.
     expired_hit: bool = false,
@@ -283,6 +289,9 @@ pub const Node = struct {
     peer_count: std.atomic.Value(u32) = .init(0),
     sync_start: std.atomic.Value(u64) = .init(0),
     sync_highest: std.atomic.Value(u64) = .init(0),
+    /// The head's number as of the last `leave` (maxInt = not published yet): `eth_syncing`
+    /// answers from it without the node lock (`lockFree`).
+    head_number: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     /// Requests per method (both ports).
     rpc_stats: [stat_names.len]MethodStat = @splat(.{}),
 
@@ -328,6 +337,7 @@ pub const Node = struct {
         // `on_leave` may read the store (e.g. headers below the root): before closing.
         n.subs.onLeave(n);
         if (n.on_leave) |h| h.f(h.ctx, n);
+        if (n.tree.header(n.tree.head)) |h| n.head_number.store(h.number, .monotonic);
         n.closeTxn();
         if (n.cold.count() + n.cold_hdr.count() > max_cold) {
             n.cold.clearRetainingCapacity();
@@ -351,6 +361,7 @@ pub const Node = struct {
             n.gpa.destroy(p.arena);
         }
         n.pending.deinit(n.gpa);
+        n.missing_codes.deinit(n.gpa);
         for (n.disk_arenas.items) |d| {
             d.arena.deinit();
             n.gpa.destroy(d.arena);
@@ -397,6 +408,15 @@ pub const Node = struct {
     fn call(ctx: *anyopaque, ar: Allocator, method: []const u8, params: []const json.Value) Outcome {
         const n: *Node = @ptrCast(@alignCast(ctx));
         const t0 = std.Io.Clock.awake.now(n.io).nanoseconds;
+        // Without the node lock: the CL's liveness probes. Lighthouse's upcheck (`eth_syncing`)
+        // and `engine_exchangeCapabilities` / `engine_getClientVersionV1` time out after 1 s;
+        // queued behind a newPayload holding the lock (mainnet: 0.5–2 s on two cores) they
+        // did, and the CL marked the EL offline between blocks (live, 11-09).
+        if (lockFree(n, ar, method, params)) |r| {
+            const o: Outcome = r catch .fail(rpc.internal_error);
+            n.recordCall(method, t0, o == .err);
+            return o;
+        }
         n.enter();
         defer n.leave();
         const o: Outcome = n.dispatch(ar, method, params) catch |e| switch (e) {
@@ -405,6 +425,21 @@ pub const Node = struct {
         };
         n.recordCall(method, t0, o == .err);
         return o;
+    }
+
+    /// The methods `call` answers without the node lock (null: take it). They read only
+    /// constants and atomics: the capabilities, the client version, and `eth_syncing` from
+    /// `head_number` (published by `leave`) + `sync_start` / `sync_highest`.
+    fn lockFree(n: *Node, ar: Allocator, method: []const u8, params: []const json.Value) ?Allocator.Error!Outcome {
+        if (std.mem.eql(u8, method, "engine_exchangeCapabilities")) return exchangeCapabilities(ar, params);
+        if (std.mem.eql(u8, method, "engine_getClientVersionV1")) return n.getClientVersion(ar, params);
+        if (std.mem.eql(u8, method, "eth_syncing")) {
+            const head = n.head_number.load(.monotonic);
+            if (head == std.math.maxInt(u64)) return null;
+            if (params.len != 0) return Outcome.fail(rpc.invalid_params);
+            return eth.syncingAt(ar, head, n.sync_start.load(.monotonic), n.sync_highest.load(.monotonic));
+        }
+        return null;
     }
 
     pub const Method = enum {
@@ -489,19 +524,15 @@ pub const Node = struct {
             // Unknown parent: keep the payload, ask the sync driver for its parent.
             if (n.disk and np.payload.block_number > 0) {
                 if (n.pendingIndex(hash) == null) {
-                    try n.pending.ensureUnusedCapacity(n.gpa, 1);
-                    if (n.pending.items.len >= max_pending) {
-                        const old = n.pending.orderedRemove(0);
-                        old.arena.deinit();
-                        n.gpa.destroy(old.arena);
-                    }
-                    n.pending.appendAssumeCapacity(.{ .arena = bar, .np = np, .hash = hash, .parent = parent_hash, .number = np.payload.block_number });
+                    try n.keepPending(bar, np, null);
                     keep = true;
                 }
                 if (n.sync_hook) |hk| hk.target(hk.ctx, parent_hash, np.payload.block_number - 1);
             }
             return n.status(ar, .syncing, null, null);
         }
+        // Kept because a bytecode it needs is missing (and still is): no point executing again.
+        if (n.pendingIndex(hash)) |i| if (n.pending.items[i].code) |c| if (!n.haveCode(c)) return n.status(ar, .syncing, null, null);
         keep = true; // `importPayload` owns `bar` from here
         return n.importPayload(ar, bar, &np, &cfg);
     }
@@ -532,7 +563,18 @@ pub const Node = struct {
         };
         const parent = n.tree.header(parent_hash).?.*;
         const anc = try n.tree.ancestry(ar, parent_hash);
-        const r = try pl.newPayloadIn(n.gpa, ba, ar, cfg, n.st, &parent, np, anc.hashes, anc.base);
+        const r = pl.newPayloadIn(n.gpa, ba, ar, cfg, n.st, &parent, np, anc.hashes, anc.base) catch |e| {
+            // Disk mode: a bytecode the store lacks (a snap-synced store missing a body) is no
+            // verdict on the block: keep the payload, have the sync driver fetch the code
+            // (GetByteCodes), import it then (`drainPending`). SYNCING meanwhile — never
+            // INVALID for a canonical block.
+            const h = if (e == error.StateStore) n.st.missingCode() else null;
+            if (h == null) return e;
+            try n.wantCode(h.?);
+            try n.keepPending(bar, np.*, h.?);
+            keep = true;
+            return n.status(ar, .syncing, null, null);
+        };
         switch (r.status) {
             .valid => {
                 const b = try ba.create(blk.Block);
@@ -651,7 +693,7 @@ pub const Node = struct {
                     n.gpa.destroy(p.arena);
                     continue;
                 }
-                if (n.tree.get(p.parent) == null) {
+                if (n.tree.get(p.parent) == null or (p.code != null and !n.haveCode(p.code.?))) {
                     i += 1;
                     continue;
                 }
@@ -666,6 +708,78 @@ pub const Node = struct {
                 progress = true;
             }
         }
+    }
+
+    /// Keep a payload (taking `arena`, which holds `np`) for later: its parent is unknown
+    /// (`code` null) or executing it needs the bytecode `code`, missing from the store. A kept
+    /// payload with the same hash is replaced; beyond `max_pending` the oldest is dropped.
+    fn keepPending(n: *Node, arena: *std.heap.ArenaAllocator, np: pl.NewPayload, code: ?Hash) !void {
+        const hash = np.payload.block_hash;
+        try n.pending.ensureUnusedCapacity(n.gpa, 1);
+        if (n.pendingIndex(hash)) |i| {
+            const old = n.pending.orderedRemove(i);
+            if (old.arena != arena) {
+                old.arena.deinit();
+                n.gpa.destroy(old.arena);
+            }
+        } else if (n.pending.items.len >= max_pending) {
+            const old = n.pending.orderedRemove(0);
+            old.arena.deinit();
+            n.gpa.destroy(old.arena);
+        }
+        n.pending.appendAssumeCapacity(.{ .arena = arena, .np = np, .hash = hash, .parent = np.payload.parent_hash, .number = np.payload.block_number, .code = code });
+    }
+
+    /// Disk mode: is the bytecode `h` in the store?
+    pub fn haveCode(n: *Node, h: Hash) bool {
+        const db = n.st.backend orelse return true;
+        return (db.getCode(&h) catch return false) != null;
+    }
+
+    /// Lock held: a block needs the bytecode `h`, which the store lacks — queue it for the
+    /// sync driver (GetByteCodes from snap peers: `takeMissingCodes` / `codesArrived`).
+    pub fn wantCode(n: *Node, h: Hash) !void {
+        const g = try n.missing_codes.getOrPut(n.gpa, h);
+        if (!g.found_existing) {
+            n.stats.codes_missing += 1;
+            std.log.warn("bytecode 0x{x} missing from the store: fetching it from peers", .{&h});
+        }
+    }
+
+    /// Lock held: up to `out.len` wanted bytecode hashes (they stay wanted until they arrive).
+    pub fn takeMissingCodes(n: *Node, out: []Hash) []Hash {
+        var k: usize = 0;
+        for (n.missing_codes.keys()) |h| {
+            if (k == out.len) break;
+            if (n.haveCode(h)) continue; // arrived another way (e.g. a block deployed it)
+            out[k] = h;
+            k += 1;
+        }
+        return out[0..k];
+    }
+
+    /// Lock held: bytecodes fetched for wanted hashes (each checked: keccak = a wanted
+    /// hash; others ignored) — stored in one committed transaction, then the kept payloads
+    /// that waited for them are imported. Returns how many were stored.
+    pub fn codesArrived(n: *Node, codes: []const []const u8) !usize {
+        const db = n.st.backend orelse return 0;
+        var stored: usize = 0;
+        var hs: [256]Hash = undefined;
+        var good: [256][]const u8 = undefined;
+        for (codes) |c| {
+            if (stored == hs.len) break;
+            const h = P.keccak(c);
+            if (!n.missing_codes.contains(h)) continue;
+            hs[stored] = h;
+            good[stored] = c;
+            stored += 1;
+        }
+        if (stored == 0) return 0;
+        try db.putMissingCodes(hs[0..stored], good[0..stored]);
+        for (hs[0..stored]) |h| _ = n.missing_codes.swapRemove(h);
+        n.stats.codes_fetched += stored;
+        n.drainPendingLocked();
+        return stored;
     }
 
     /// Lock held: import kept payloads (the sync driver, after it executed blocks).
@@ -853,6 +967,20 @@ pub const Node = struct {
         if (n.disk) try n.drainPending(ar); // a kept payload may be the head
         const old_head = n.tree.head;
         const old_fin = n.finalized;
+        // Disk mode, no attributes: a head that is a canonical ancestor of ours (in the tree, or
+        // canonical below its root) — a CL resyncing from a checkpoint behind us (a fresh
+        // checkpoint sync, a CL restart) — is VALID and changes nothing, like geth ("Ignoring
+        // beacon update to old head"). Moving there would unwind the state block by block and
+        // re-execute every block forward again as the CL catches up, holding the node lock for
+        // minutes (live: 122 blocks on mainnet → every Engine API call timed out). A real reorg
+        // to an ancestor arrives as a payload on it, then fcU to that payload: the normal path.
+        if (n.disk and attrs == null and !std.mem.eql(u8, &head, &old_head)) {
+            const ancestor = if (n.tree.get(head) != null) n.isAncestor(head, old_head) else try n.canonicalBelowRoot(head);
+            if (ancestor) {
+                n.stats.old_head += 1;
+                return fcuResult(ar, .valid, head);
+            }
+        }
         const head_node = n.tree.get(head) orelse {
             if (n.invalid.get(head)) |lvh| return fcuResult(ar, .invalid, lvh);
             if (n.sync_hook) |hk| {
@@ -1261,6 +1389,67 @@ test "engine: routing and forkchoice edge cases on a genesis-only chain" {
         }
     }
     try testing.expectEqualSlices(u8, &g.hash, &n.tree.head);
+}
+
+test "engine: the CL's liveness probes (eth_syncing, exchangeCapabilities, getClientVersion) answer while the node lock is held" {
+    // Lighthouse's upcheck gives them 1 s; a mainnet newPayload holds the lock for 0.5–2 s.
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const osaka_only = [_]spec_mod.Activation{.{ .name = "Osaka", .time = 0, .rules = .osaka, .blobs = .{ .target = 6, .max = 9, .update_fraction = 5_007_716 } }};
+    const spec: spec_mod.ChainSpec = .{ .chain_id = 7, .forks = &osaka_only };
+    var st = State.init(gpa);
+    defer st.deinit();
+    var g = std.mem.zeroes(blk.Header);
+    g.ommers_hash = blk.empty_ommers_hash;
+    g.state_root = try st.stateRoot(gpa);
+    g.transactions_root = trie.empty_root;
+    g.receipts_root = trie.empty_root;
+    g.withdrawals_root = trie.empty_root;
+    g.gas_limit = 30_000_000;
+    g.timestamp = 100;
+    g.extra_data = "";
+    g.hash = P.keccak(try blk.encodeHeader(ar, &g));
+    const n = try Node.create(gpa, testing.io, spec, &st, g);
+    defer n.destroy();
+    const h = n.handler();
+    n.enter();
+    n.leave(); // publishes the head's number
+    n.sync_highest.store(5, .monotonic); // a sync target above the head: eth_syncing is an object
+    const Probe = struct {
+        fn run(hd: rpc.Handler, done: *std.atomic.Value(u32), ok: *std.atomic.Value(u32)) void {
+            var a = std.heap.ArenaAllocator.init(testing.allocator);
+            defer a.deinit();
+            const bodies = [_][]const u8{
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_syncing\",\"params\":[]}",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_exchangeCapabilities\",\"params\":[[]]}",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_getClientVersionV1\",\"params\":[{\"code\":\"LH\",\"name\":\"l\",\"version\":\"1\",\"commit\":\"0x00000000\"}]}",
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_syncing\",\"params\":[1]}",
+            };
+            const wants = [_][]const u8{ "\"currentBlock\":\"0x0\",\"highestBlock\":\"0x5\"", "\"result\":[\"engine_newPayloadV2\"", "\"code\":\"ZS\"", "-32602" };
+            for (bodies, wants) |b, w| {
+                const got = (rpc.handle(a.allocator(), b, hd) catch null) orelse continue;
+                if (std.mem.indexOf(u8, got, w) != null) _ = ok.fetchAdd(1, .monotonic);
+            }
+            done.store(1, .release);
+        }
+    };
+    var done = std.atomic.Value(u32).init(0);
+    var ok = std.atomic.Value(u32).init(0);
+    n.enter(); // held, as by a newPayload executing
+    const t = try std.Thread.spawn(.{}, Probe.run, .{ h, &done, &ok });
+    const t0 = std.Io.Clock.awake.now(testing.io).nanoseconds;
+    while (done.load(.acquire) == 0 and std.Io.Clock.awake.now(testing.io).nanoseconds - t0 < 2 * std.time.ns_per_s)
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    const answered = done.load(.acquire) == 1;
+    n.leave();
+    t.join();
+    try testing.expect(answered);
+    try testing.expectEqual(@as(u32, 4), ok.load(.monotonic));
+    // No sync target: false.
+    n.sync_highest.store(0, .monotonic);
+    try testing.expect(std.mem.indexOf(u8, (try rpc.handle(ar, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_syncing\",\"params\":[]}", h)).?, "\"result\":false") != null);
 }
 
 test "engine: sendRawTransaction → forkchoiceUpdated(attributes) → getPayload → newPayload → forkchoiceUpdated" {

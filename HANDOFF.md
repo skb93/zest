@@ -1705,6 +1705,84 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    2 connections per IP, 16 handshakes, 5 s handshake, 30 s per-IP throttle; discv4 then answers unsolicited packets
    from public addresses only and advertises the port.
 
+   **7h. Mainnet, driven by its own Lighthouse: the `zest` node on the snapped store (11-09, agent 43):**
+   Setup (nothing of the validator ensemble touched; every process a transient unit on cores 36,38):
+   | unit | what |
+   |---|---|
+   | `zest-cl` | Lighthouse **v8.3.3-57c2abc** (sigp release `lighthouse-v8.3.3-x86_64-unknown-linux-gnu.tar.gz`, sha256 `951eec41…906d6b` = GitHub's asset digest; `gpg --verify` of the `.asc`: good signature by `15E6 6D94 1F69 7E28 F493 81F4 2641 6DC3 F306 74B0` (Sigma Prime, the key named in the release notes)), `/home/eth/zest-cl/bin/lighthouse bn --network mainnet`, no VC, no keys, datadir `/home/eth/zest-cl/data`; checkpoint sync from `mainnet.checkpoint.sigp.io` — finalized epoch 487,988 root `0x00355750…26ea81e` (slot 15,615,616, exec block 26,376,013), the same root from `mainnet-checkpoint-sync.attestant.io` (both checkpointz `/checkpointz/v1/status`); p2p 9400 tcp/udp + QUIC 9401 (UFW drops inbound, no forward: outbound only), `--disable-upnp`, `--target-peers 50`, HTTP API 127.0.0.1:15052, metrics 127.0.0.1:15054; `Nice=10 CPUQuota=200% MemoryMax=10G MemorySwapMax=0 IOWeight=20`; script `/mnt/data6/zest-mainnet/bin/start-cl.sh` |
+   | `zest-node` | `zest --network mainnet --datadir /mnt/data6/zest-mainnet/db --db.map-gb 1024`, Engine API 127.0.0.1:18551 with a new JWT `/home/eth/zest-cl/jwt.hex` (0600 eth, shared with zest-cl only), user RPC 127.0.0.1:18545, metrics 127.0.0.1:16060, `--p2p on` outbound only (no `--p2p.listen`), `--maxpeers 8 --maxdialing 2 --maxdials 700000`, `--history postmerge`; `Nice=10 CPUQuota=200% MemoryMax=12G MemorySwapMax=0`; script `bin/start-node.sh` |
+   | `zest-soak` | `bin/soak-monitor.py` (64 MiB cap): every 5 min `soak/soak.csv` + `soak/monitor.log` (CL head / finalized, zest head / safe / finalized + lag, payload statuses, newPayload latency from Lighthouse's `execution_layer_request_times` histogram, RSS / CPU of both, DB size, host swap); every 30 min `soak/reth-check.csv` (zest's block at head − 2 and the WETH balance at zest's head vs the local reth over its IPC socket, read-only, ≥ 61 s between requests); STOPs zest-node + zest-cl on: Vero ≠ "no active or pending validators", `/mnt/data6` < 15 % free, host swap + 3 GiB, any INVALID, a finalized block ≠ reth's, > 64 blocks behind a synced CL for 60 min; `bin/soak-summary.py` prints the totals |
+   **Open path:** the hand-off store opened as is — `Tree.open` restored 128 blocks above the hand-off base
+   (26,375,656; the follower had stopped at 26,376,135), `clean=true`, 1.7 s. No store fix needed.
+   **Found live and fixed** (each with a unit test that fails without it):
+   (1) **fcU to a canonical ancestor unwound the state.** The checkpoint-synced CL started 122 blocks *behind* zest
+   (exec 26,376,013 vs 26,376,135) and sent fcU(head = its checkpoint block): zest unwound 122 mainnet blocks through
+   the changesets, then re-executed them one per fcU as the CL caught up — ~51 s in the first fcU, every Engine API
+   call (incl. the CL's upcheck) waiting on the node lock, Lighthouse "Failed to update execution head … timed out"
+   for ~3 min. Now (disk mode, no payload attributes) a head that is a canonical ancestor of ours — in the tree, or
+   canonical below its root — is VALID and changes nothing (geth: "Ignoring beacon update to old head");
+   `zest_engine_forkchoice_old_head_total`. Test: `sync: CL targets …` (fcU 299 and 3 with the head at 301 → VALID,
+   head + state still 301, no sync job). A real reorg to an ancestor arrives as a payload on it (normal path).
+   (2) **The CL's liveness probes queued behind newPayload.** Lighthouse's upcheck (`eth_syncing`) and
+   `engine_exchangeCapabilities` / `engine_getClientVersionV1` time out after 1 s; with a mainnet newPayload holding
+   the node lock for 0.5–2 s (more under load) they failed ~every few slots ("Error during execution engine
+   upcheck", then "Execution engine online" again). Now answered without the lock (`Node.lockFree`: constants +
+   atomics; `eth_syncing` from `head_number`, published by `leave`). Test: "engine: the CL's liveness probes …"
+   (lock held by the test thread, the probes answer from another within 2 s; mutated = fails).
+   **Pairing, stretch 1 (08:28–11:48 UTC, the 08:27 binary without the fixes above):** zest followed Lighthouse
+   from 26,376,157 to **26,377,135 (978 blocks driven, 999 newPayloads VALID, 0 INVALID / SYNCING / ACCEPTED)**,
+   zest's head = the CL's execution head at every 5-min sample (lag 0), finalized following the CL's (26,376,077 →
+   26,377,068), no reorgs in Lighthouse's log. newPayload as Lighthouse measures it (its histogram, interpolated):
+   **p50 668 ms, p90 1.5 s, p99 3.2 s** over 1,001 calls (5-min intervals: p50 median 636 ms, p99 median 1.9 s,
+   worst 4.8 s with zest's own gates building on the same two cores); fcU p50 724 ms / p99 3.8 s. zest RSS 1.3–4.9
+   GiB (mostly mmapped store pages), CPU 12–18 % of one core; Lighthouse 4.2–4.9 GiB, 57–80 %. Store 197.22 →
+   197.63 GiB. reth cross-checks (7, every 30 min): block hash, state root and the WETH balance at zest's head all
+   **match**. Then at **11:48:26, block 26,377,136: `panic: missing code for hash b01c14a0…5830d0`** in
+   `State.loadCode` ← EXTCODESIZE ← newPayload: the snapped store lacked a bytecode (the state root commits to
+   code hashes only, so VERIFIED could not see it). Lighthouse stayed up (el_offline).
+   (3) **A missing bytecode is now a recoverable store error, not a crash.** Disk mode: `State.load` marks the
+   account `code_missing` (as witness mode does), a read of its code records `read_error` (`error.CodeMissing`,
+   hash in `ReadError.node`; `State.missingCode()`), `blk.execute` → `error.StateStore` (cleared at the start of each
+   block in disk mode; `newPayloadIn` now rolls the state back on StateStore too). Engine API: the payload is kept
+   (`Pending.code`), the hash queued (`Node.wantCode`), answer **SYNCING** (never INVALID); a resend is SYNCING
+   without executing while the code is still missing. Sync driver: `codeStep` asks a snap peer (GetByteCodes, ≤ 64
+   hashes, one request at a time; the node now always negotiates snap/1), `Node.codesArrived` checks keccak = a
+   wanted hash, stores them (`Db.putMissingCodes`: own committed txn, no changeset) and imports the kept payloads.
+   Pipeline (backfill): `Options.code_hook` — the executor reports the hash and re-executes the same block once the
+   store has it (no pipeline failure). Metrics `zest_engine_codes_missing_total`, `_codes_fetched_total`,
+   `_codes_wanted`. Test "sync: a store missing a bytecode …": the request contracts' code deleted from the store;
+   newPayload(1) SYNCING twice, served → imported, VALID; then deleted again + fcU(20): the pipeline waits at block
+   2, code fetched, 2..20 executed, root exact; 0 INVALID. Mutation (missing code → error instead of SYNCING):
+   internal error, test fails.
+   (4) **`Pipeline.resync` did not reset the decoder cursor** (found by that test): after Engine API imports, a
+   backfill fed blocks the decoder never looked at (it waited for the old head + 1) — the pipeline hung silently.
+   Now `dec_next` moves with `put_next` (as `rewind` does).
+   (5) **Why the store lacked codes — two snap bugs:** (a) `loadProgress` started its cursor at `snap/st/`, but
+   `snap/code/…` keys sort *before* it: **saved code tasks were never reloaded** on a resume (every heal / snap run
+   after the first was a resume); (b) healing queued the codes of healed accounts only in memory (no `snap/code/`
+   task): lost when a run stopped after a committed round, or when the last round ended early (item cap / pivot
+   move) with them queued. Fixed: the cursor starts at `snap/`; healed accounts go through `wantCode` (task saved in
+   the round's transaction); `finish` runs `drainCodes` before the base commit. Test "snap sync: bytecodes found
+   while healing survive a stopped run …": pivot move + 40-item committed rounds while the peers withhold codes →
+   run 1 stops at its deadline, run 2 resumes, every code present, `missingCodes` = 0; then two bodies deleted →
+   found and repaired by `drainCodes`. Mutations: either fix reverted → codes missing, test fails (`drainCodes` in
+   `finish` alone is a safety net: reverting only it is not caught — rounds wait for their codes unless cut short).
+   (6) **`zest-snap-sync --check-codes 1 [--repair 1]`** (`snap.missingCodes`: one cursor pass over the account
+   table, distinct code hashes in a set; repair = `drainCodes` + commit + re-check; script `bin/check-codes.sh`).
+   **On the mainnet store (13:56, zest-node stopped): 431,251,886 accounts, 94,283,889 with code, 2,971,753 distinct
+   code hashes, 131 without a body** (781 s, < 0.5 GiB); `--repair 1` (14:09): **131 / 131 fetched in one
+   GetByteCodes request** (776 KB, 101 dials, 1 session), committed, re-checked: 0 missing.
+   **Stretch 2 (14:23–, binary a43 `b641c6af…`):** reopened at 26,377,134 (`clean=false`: the crash lost the last
+   overlapped commit, as designed), re-executed 26,377,135, then **26,377,136 (the crash block) and on** through the
+   pipeline backfill — no missing code met (`zest_engine_codes_missing_total` 0) — caught up ~900 blocks behind
+   Lighthouse in ~35 min, then VALID again: synced at 14:49 (lag 0, safe / finalized following), reth cross-check
+   14:55 block 26,378,062 hash + state root + WETH balance **match**; Lighthouse "execution engine upcheck" errors
+   **0** after 14:50 (stretch 1, before the lock-free probes: 817 in 3 h 20 min).
+   **Gates (11-09, ReleaseFast, nice 19, cores 36,38, with the soak running):** `zig build test -Dvectors=…` 266 / 266;
+   blocktest Osaka `--verify-root --witness` 21,667 / 21,667; enginetest Osaka `--verify-root --negative` 21,686 /
+   21,686 (22,889 valid payloads, 49,768 negative copies); zest-nodetest 6 / 6 (12 restarts); zest-import mainnet-50
+   ok 50; 0 zmm instructions in every binary.
+
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
      checked against execution-specs `forks/cancun` vs `forks/prague` (fork.py, transactions.py, vm/interpreter.py,
@@ -2104,6 +2182,12 @@ mismatches all InvalidBlockHash), block 2.40M (2.28M blocks re-encoded identical
 * DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).
 
 ## Gotchas
+- **A matching state root does not mean every bytecode is there** (11-09, item 7h): the trie commits to code
+  *hashes*. Check a snapped store with `zest-snap-sync --check-codes 1` (mainnet: 13 min for 431 M accounts).
+  LMDB keys sort bytewise: `snap/code/…` < `snap/st/…` — a cursor over a key family starts at the common prefix.
+- **A CL can be behind the EL** (checkpoint sync, restart): fcU to a canonical ancestor is VALID and changes nothing
+  (geth semantics); and the CL's liveness probes (`eth_syncing`, exchangeCapabilities, getClientVersion) must never
+  wait on the node lock (Lighthouse gives them 1 s).
 - **Mainnet peers** (11-08, item 7f): outbound-only, nearly every node is full (`too_many_peers` ~88 % of dials); the
   nodes with free slots are crawlers and **stuck nodes** (e.g. Geth at a head 18 days old) — two of them once agreed on
   an old pivot header. Never trust announced heads or a two-peer header alone: the pivot is the second-highest announced

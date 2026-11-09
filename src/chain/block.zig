@@ -407,6 +407,8 @@ pub fn depositData(out: *std.ArrayList(u8), ar: Allocator, data: []const u8) !vo
 /// value: a verdict drawn from unproven state is no verdict.
 pub fn execute(gpa: Allocator, ar: Allocator, cfg: *const Config, st: *State, block: *const Block, hashes: []const Hash, hashes_base: u64, raw_len: usize) ExecError!void {
     st.last_receipts = &.{};
+    // Disk mode: a missing bytecode of an earlier attempt (fetched since) is not this run's.
+    if (st.backend != null) st.read_error = null;
     executeUnchecked(gpa, ar, cfg, st, block, hashes, hashes_base, raw_len) catch |e| {
         if (st.read_error != null) return error.StateStore;
         return e;
