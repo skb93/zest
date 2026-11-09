@@ -51,6 +51,7 @@ pub const targets = [_]T.Target{
     .{ .name = "payload", .run = payloadTarget, .max_len = 2048, .alloc_ratio = 0, .help = "newPayloadV4 fromJson/checkParams/toBlock on mutated EEST payloads: blockHash oracle, round trip" },
     .{ .name = "ws", .run = wsTarget, .max_len = 4096, .alloc_ratio = 64, .alloc_base = 8 << 20, .help = "WebSocket frame decoder (server side): generated streams (fragments, control frames, caps) decode exactly; mutated / lying-length streams never panic or over-allocate; handshake classifier" },
     .{ .name = "block", .run = blockTarget, .max_len = 2048, .alloc_ratio = 64, .alloc_base = 8 << 20, .help = "decodeBlock/decodeHeader/eth.parseHeader on mutated fixture blocks (20/21-field): re-encode identical" },
+    .{ .name = "txgossip", .run = @import("gossip.zig").txGossipTarget, .max_len = 4096, .alloc_ratio = 0, .help = "eth/68 NewPooledTransactionHashes/GetPooledTransactions/(Pooled)Transactions + snap/1 requests: accepted ⇒ canonical; the gossip state machine (3 peers, churn) vs a fake pool: caps, own messages decode" },
 };
 
 const seed_blocks = @embedFile("seeds/blocks.hex");
@@ -157,7 +158,7 @@ fn treeMutate(g: *Gen, ar: Allocator, n: ref.Node, depth: usize) !ref.Node {
 }
 
 /// A mutant of an RLP encoding: byte-level or tree-level (re-encoded canonically).
-fn rlpMutant(g: *Gen, ar: Allocator, enc: []const u8) ![]u8 {
+pub fn rlpMutant(g: *Gen, ar: Allocator, enc: []const u8) ![]u8 {
     if (g.chance(1, 2)) {
         if (refNode(ar, enc)) |n| {
             var m = n;
@@ -1027,7 +1028,7 @@ fn enrTarget(ctx: *Ctx, input: []const u8) !void {
 // ---------------------------------------------------------------------------
 
 /// Oracle for an accepted message: the zest re-encoding is a prefix-tree of the input.
-fn checkPrefix(ctx: *Ctx, ar: Allocator, what: []const u8, input: []const u8, re: []const u8) !void {
+pub fn checkPrefix(ctx: *Ctx, ar: Allocator, what: []const u8, input: []const u8, re: []const u8) !void {
     const got = ref.decode(ar, re) catch return fail(ctx, "{s}: re-encoding is not canonical RLP", .{what});
     const loose = ref.decodePrefixLoose(ar, input) catch return fail(ctx, "{s}: accepted input that is not RLP: {x}", .{ what, input });
     if (loose.rest.len != 0) return fail(ctx, "{s}: accepted trailing bytes", .{what});

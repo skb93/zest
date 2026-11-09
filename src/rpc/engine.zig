@@ -271,6 +271,9 @@ pub const Node = struct {
     draining: bool = false,
     /// Called by `leave` with the lock still held (e.g. publish the head to the p2p side).
     on_leave: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, n: *Node) void } = null,
+    /// Called (lock held) after `eth_sendRawTransaction` pooled a tx: the p2p tx gossip
+    /// propagates it (`node.zig` `NodeTxPool.onLocalTx`).
+    on_local_tx: ?struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, n: *Node, hash: Hash) void } = null,
     /// Set by the node binary: established devp2p sessions; sync progress
     /// (`sync_highest` 0 = no target) for `eth_syncing`.
     peer_count: std.atomic.Value(u32) = .init(0),
@@ -996,6 +999,7 @@ pub const Node = struct {
         };
         n.stats.txs_added += 1;
         n.subs.pendingTx(hash);
+        if (n.on_local_tx) |h| h.f(h.ctx, n, hash);
         return .{ .result = try std.fmt.allocPrint(ar, "\"0x{x}\"", .{&hash}) };
     }
 

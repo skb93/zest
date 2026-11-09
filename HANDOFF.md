@@ -1470,6 +1470,115 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    2,232 + 2,700 s + the 16 s hand-off ≈ 82 min. DB `/home/eth/zest-vectors/agent36-db`: 35 GB (`du`), head 3,976,074
    `0xbc352af8…`, resumable with `zest-p2p-sync --db … --follow 1`.
 
+   **7f. A full devp2p citizen: inbound listener, eth/68 tx gossip, snap/1 serving (11-09, agent 41):**
+   | file | what |
+   |---|---|
+   | `p2p/peers.zig` (+) | listener (`Config.listen`, accept thread, `inboundMain`: RLPx recipient → Hello → Status → the same `sessionLoop`), limits (`max_inbound` = ⌊2·max_peers/3⌋, dialled ≤ max_peers − max_inbound while listening, `max_pending_inbound` 16, `max_per_ip` 2, `inbound_throttle_ms` 30 s, `handshake_timeout_ms` 5 s, bans / own key / duplicates refused before Hello, private sources only with `allow_private`), `InboundOutcome` stats, `Slot.inbound`, `Candidate.no_dial`, `banKey`, `inboundCounts`, `maxInbound` / `maxOutbound`; tx gossip in the session loop (`Config.txpool`, `gossip_ms`), snap/1 answers from `Config.snap_server` |
+   | `p2p/txgossip.zig` (new) | eth/68 codecs (NewPooledTransactionHashes, GetPooledTransactions, PooledTransactions, Transactions, `txIdent` = hash + type of a wire-form tx incl. the blob network form), `TxPool` interface, bounded `HashSet`, `Gossip` (per-peer known sets + queues, tracked announcements, fetcher, propagation, serving, stats) — policy in its header |
+   | `p2p/txpool.zig` (new) | `chain/pool.zig` ↔ gossip glue: `isFault` (which rejections are the sender's fault), `outcome`, `wireForm` (blob txs re-encoded in network form), `infoOf` (announced size = wire size, incl. sidecar, computed without encoding), `pendingInfos`, `Locked` (pool + fixed head behind a mutex: tests/tools) |
+   | `p2p/snapserve.zig` (new) | `Server` interface + `DiskServer` (snap/1 from `statedb`, head state only, geth handler semantics / limits — its header) |
+   | `p2p/session.zig` (+) | `Peer.acceptStream` (recipient handshake on an accepted stream), Hello `listen_port` both ways, `Peer.inbound` |
+   | `p2p/disc.zig` (+) | `Options.listen_tcp` / `enr_eth`: only when listening, the ENR carries tcp/udp (+ ip once learnt from a Pong, seq+1; + `eth`), Pings announce the TCP port, unsolicited Ping/FindNode/ENRRequest answered from contactable (public) endpoints |
+   | `db/statedb.zig` (+, additive, read-only) | `proveAccountTxn` / `proveStorageTxn` (the EIP-1186 proof walk on a caller's read transaction), `nodeAtTxn` (RLP of the node starting at a nibble path, geth `GetNode` semantics) — `proveIn` now calls `proveInTxn(db.tx(), …)` |
+   | `rpc/engine.zig` (+, the pending-tx hook) | `Node.on_local_tx`: called after `eth_sendRawTransaction` pooled a tx (the node propagates it); gossiped txs reach `newPendingTransactions` through `subs.pendingTx` from `node.zig` |
+   | `node/node.zig`, `node/discovery.zig`, `tools/zest.zig` (+) | `--p2p.listen ADDR:PORT` (TCP + discv4 UDP on the same port; non-loopback needs `--allow-non-loopback`), `--txgossip on|off` (default on), `NodeTxPool` (pool adapter: `Pool.add` against the head under the node lock, like eth_sendRawTransaction; lookups under the bare mutex), snap/1 serving with `--serve on` (default), metrics `zest_p2p_inbound_*`, `zest_p2p_snap_served_total`, `zest_txgossip_*`, a `txgossip` status line, shutdown summary (sessions by length, disconnect reasons, rejection reasons) |
+   | `p2p/listen_test.zig`, `sync/snapserve_test.zig`, `test/fuzz/gossip.zig` (new) | the tests below, fuzz target `txgossip` |
+
+   **Inbound.** Accept thread → admit (source IPv4 public or `allow_private`; pending / per-IP / throttle caps;
+   refused = closed before reading) → handshake thread: `Conn.accept` (first use on real sockets; every read under
+   `handshake_timeout_ms`), the remote key from the auth → refused before Hello if banned, our own, already connected /
+   being dialled (`already_connected`), or no inbound room (`too_many_peers`, geth's post-handshake check) → Hello (we
+   announce our listening port) → Status (same network / genesis / EIP-2124 checks as dials; no block-range filter) →
+   capacity re-checked → slot (`inbound`), candidate entry (dialable only if its Hello named a port on a public address)
+   → `sessionLoop`. **Not opened on the host**: no live inbound test (Sam's call, see "Opening a real inbound port").
+
+   **Tx gossip** (`txgossip.zig` header has the full policy): announce → (arrive 500 ms) → GetPooledTransactions to an
+   announcer (≤ 256 hashes / 128 KiB, one in flight per peer, 5 s timeout, next announcer on miss) → delivered txs
+   checked against the request + announced type/size → `TxPool.add` (= `Pool.add`, blob txs through the blob pool's KZG
+   checks) → only accepted txs propagate: ⌊√n⌋ peers that lack it get the full tx (plain ≤ 4 KiB), the rest an
+   announcement, blob / large txs announcement only; known sets (32,768 per peer) mark the source on receipt, so a tx
+   never goes back to whoever sent or announced it; finished hashes in a 16,384 `recent` set (not refetched). Faults:
+   malformed message / unrequested or mismatched delivery / blob tx in Transactions → `protocol_breach` + ban; a tx
+   rejected for the sender's fault (`txpool.isFault`: encoding, signature, chain id, sidecar / KZG) → score −10 (two →
+   evicted at −20); state-dependent rejections (nonce, fees, funds, pool full) → nothing. A new session gets ≤ 512 of our
+   pooled hashes announced. Served: GetPooledTransactions from the pool (unknown hashes skipped, ≤ 256 txs / 2 MiB).
+   Local txs (`eth_sendRawTransaction`) propagate through `on_local_tx`. Locking: node lock → gossip lock only (the
+   gossip never calls the pool while holding its own lock).
+
+   **snap/1 serving**: head state only (the root in the read snapshot's `meta "head"`); other roots → empty answers.
+   geth serves its last 128 states, so a geth-style syncer whose pivot is ~64 blocks behind will find nothing here and
+   move on; serving the last ~128 roots needs an overlay of the last k changesets on the store's `Walk` (its `Job`
+   overlay already exists) — not done. Proofs: `proveAccountTxn` / `proveStorageTxn`; GetTrieNodes: `nodeAtTxn`.
+
+   **Tests** (`zig build test`): `listen:` two zest managers dial a third (inbound cap 2 of max_peers 3: the third gets
+   `too_many_peers` before Hello), a banned key refused, per-IP cap 1, a 60 s throttle, private sources refused without
+   `allow_private`, a silent TCP client times out in the handshake (300 ms) and frees its slot. `gossip:` A — B — C in a
+   line plus a scripted peer S (testpeer) at B: A pools a small tx (broadcast in full), a 6 KB tx and an Osaka blob tx
+   with a cell-proof sidecar (both announced → fetched; the blob tx verified by B's and C's blob pools); all three reach
+   every pool, A never gets anything back (0 announcements, 0 txs), C gets each once (no `known`, no duplicate
+   announcement); S's wrong-chain-id tx = fault (S at −10, `bad_txs` 1), its unfunded tx = no fault, neither reaches C.
+   The safety switches are load-bearing: `unsafe_forget_source` → A gets its txs back; `unsafe_skip_validation` → C
+   hears of S's txs (asserted as regular tests). `snap serving:` zest's own `snap.Syncer` (6 KB / 4 KB budgets, a
+   3,000-slot trie chunked) syncs 2,500 accounts from a listening zest manager answering from `DiskServer` over a real
+   LMDB store: root exact (and from scratch), every account / slot / code, 0 heal rounds, 0 bad; GetTrieNodes: a walk
+   from the root requesting every hashed child by path gets each node with the referenced hash (account trie + the big
+   storage trie, record_min 2^40 / 8 / 2), every path inside an extension → nothing, an absent path → nothing, a foreign
+   root → empty, a 3-byte account in a storage path set → BadRequest. `listening:` (disc) ENR without tcp/udp unless
+   listening; with: tcp/udp/eth, ip after a Pong (seq 2); an unsolicited ping is answered + bonded on the same port, the
+   ENR fetched by the other side; a listener without `allow_private` ignores loopback. `txgossip:` codecs (every
+   truncation rejected), `HashSet`; `txpool:` network-form size = encoder.
+   `txgossip:` fetcher rules on a bare `Gossip` — a delivery with another type or size than announced, an unrequested
+   or duplicated tx → breach; not delivered → asked from the next announcer, then pooled.
+
+   **Mutations** (code edited, filtered unit tests run, reverted; all 7 caught): M1 the source never marked as knowing
+   a tx (announce + delivery + broadcast) → gossip test (A got 3 back); M2 propagate without pool validation → gossip
+   test (C heard of S's bad txs); M3 AccountRange without the last-key proof → the snap sync times out (ranges never
+   verify); M4 GetTrieNodes synthesising a node inside an extension → the trie-walk test; M5 inbound cap ignored and M6
+   per-IP cap ignored → listen test; M7 deliveries not checked against the announced type/size → fetcher test (the
+   first M7 attempt did not compile, `if (false)` left a capture unused; redone).
+   **Fuzz** (`zest-fuzz txgossip`, `test/fuzz/gossip.zig`): codecs (accepted ⇒ re-encodes byte for byte), the gossip
+   state machine (3 peers, random announcements / broadcasts / deliveries for its own or random request ids / serve
+   requests / session churn / propagations vs a fake pool; caps hold, every message it emits decodes, no leak) and
+   snap/1 requests. 300 s, seed 41: **34.6 M iterations, 0 failures** (15.9 M announcements, 7.8 M requests, 9.6 M tx
+   lists accepted, 5.66 M state-machine runs, 7.5 M snap requests). A first run flagged 20 snap requests with trailing
+   list fields: `snap.decodeRequest` allows those by design (forward compatibility, as eth) — the oracle was wrong, now
+   the re-encoding must be a prefix-tree of the input (`net.checkPrefix`), as for Hello.
+
+   **Live Hoodi (11-09, outbound only — no listener, ephemeral UDP; `zest --network hoodi --sync-target latest
+   --txgossip on --serve on`, ≤ 8 dials at once, ≤ 10 sessions, ≤ 600 dials, public IPv4 only, 308-ENR EIP-1459 list; a
+   copy of agent36-db, deleted afterwards — 35 GB freed; `nice -n 19 taskset -c 2,10`), 1,800 s:** caught up from
+   3,976,074 to the head (3,978,987) in ~3 min, then followed it to 3,979,113 (3,039 blocks executed, all roots exact;
+   `stopped cleanly`, at_head). Tx gossip over the whole run: **47,433 hashes announced to us** (10,976 new → tracked),
+   3,648 GetPooledTransactions (10,809 txs delivered, 49 not delivered, 0 fetch timeouts), 1,024 txs received by
+   broadcast; **pool: 2,841 accepted (368 blob txs, fetched in network form with sidecars and KZG-verified by the blob
+   pool), 550 already known, 8,442 rejected — FeeCapBelowBaseFee 6,002, SenderLimit (64 per sender) 1,571, NonceGap
+   (blob txs must be gapless) 900, AccountReserved 6; 0 for the sender's fault, 0 protocol breaches**; pool size at the
+   end 2,472. Out: 7,523 hashes announced, 820 txs broadcast, 12 GetPooledTransactions served (788 txs). In the 25 min
+   after catching up: +32,521 announced, +3,403 fetched, +880 broadcast, +2,075 accepted (+363 blob), +1,742 rejected.
+   (FeeCapBelowBaseFee is zest's pool policy — geth keeps such txs queued — so most rejections are policy, not invalid
+   txs.) snap/1: offered, 0 requests (nobody snap-synced from us). **Retention, honestly:** 522 dials → 15 sessions
+   (< 1 min 7, 1–5 min 3, ≥ 5 min 5, longest 1,778 s = the whole run); peers disconnected us with too_many_peers 5,
+   useless_peer 2; 3–6 sessions at a time. Agent 36's run (no tx gossip, 37 min) had 14 sessions, 11 ≥ 5 min: **no
+   measurable retention gain from gossiping / serving** in this run — the dial-out problem is slot scarcity
+   (too_many_peers at Hello), which only an inbound port changes.
+
+   **Gates (11-09, before the commit):** `zig build test -Dvectors=…` exit 0; blocktest Osaka `--witness` 21,667 / 21,667;
+   `--db --cold --verify-root --unwind` 21,667 / 21,667; enginetest `--negative` 21,686 / 21,686 (22,889 valid payloads);
+   `zest-import mainnet-50` ok 50; `zest-p2p-sync --source src8k` 8,000 blocks, head state root = header; zmm 0.
+   Not done: Hive devp2p eth + snap suites against this code (they need the Hive agent's client definition and CLI
+   flags, which were not on main yet — the best acceptance test once merged).
+
+   **Opening a real inbound port (needs Sam's approval; nothing was opened):** 30303 / 30323 / 30333 are taken by the
+   live ELs, so e.g. **30343 TCP + UDP**. (1) MikroTik (WAN = ether5): `/ip firewall nat add chain=dstnat
+   in-interface=ether5 protocol=tcp dst-port=30343 action=dst-nat to-addresses=192.168.86.69 to-ports=30343` and the same
+   with `protocol=udp` (+ a forward accept if the filter chain drops by default). (2) Host UFW: `ufw allow 30343/tcp`,
+   `ufw allow 30343/udp` — zest is a host process, so UFW applies; DOCKER-USER is only involved if zest is ever run in a
+   container with a published port (Docker-published ports bypass UFW: then an ACCEPT for that port in DOCKER-USER
+   instead). (3) zest: `--p2p.listen 0.0.0.0:30343 --allow-non-loopback` (the RPC listeners stay on 127.0.0.1 unless
+   their own addresses are changed), Hoodi only, `--cores` on the zest pair. Limits that then apply: inbound ≤ ⌊2·maxpeers/3⌋,
+   2 connections per IP, 16 handshakes, 5 s handshake, 30 s per-IP throttle; discv4 then answers unsolicited packets
+   from public addresses only and advertises the port.
+
 8. ✅ **Cancun rules + Hoodi from genesis (11-08)**.
    * **Cancun** = `Fork.cancun` (before `.prague`, so `atLeast(.prague)` is the gate). Differences from Prague, each
      checked against execution-specs `forks/cancun` vs `forks/prague` (fork.py, transactions.py, vm/interpreter.py,
@@ -1784,6 +1893,11 @@ mismatches all InvalidBlockHash), block 2.40M (2.28M blocks re-encoded identical
 * DUPSORT sub-trees are not in per-table `mdb_stat`; measure with `copyCompact` (see bench).
 
 ## Gotchas
+- **Tx gossip** (11-09): an announced size is the *wire* size (`type ‖ payload`; a blob tx's network form incl. the
+  sidecar) — a delivered tx of another size or type is a breach (geth drops the peer too). A blob tx's hash is
+  keccak(`0x03 ‖ rlp(body)`), not keccak of the network form (`txgossip.txIdent`). Never call the pool while holding the
+  gossip lock (the node's pool adapter takes the node lock; the executor holds it per block). Validation runs against our
+  head: while we are catching up, most announced txs are rejected (nonce too low) — not the peers' fault.
 - **Following the head** (11-08): post-merge there is no NewBlock / NewBlockHashes to wait for, and eth/69 peers send
   BlockRangeUpdate only every few dozen blocks, so the announced heads lag the tip: the downloader polls
   (`Config.follow`: GetBlockHeaders from `last + 1` every second, round robin) and, in follow mode, does not filter

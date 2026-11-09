@@ -664,7 +664,115 @@ pub const Db = struct {
     /// encoding is the builder's level-0 buffer); the walk never places the
     /// key's path inside an opaque item, so each such node is fully known.
     fn proveIn(db: *Db, ar: Allocator, job: *const Job, key: *const Hash, out: *std.ArrayList([]const u8)) !void {
-        var w: Walk = .{ .db = db, .t = try db.tx(), .ar = ar, .job = job };
+        return db.proveInTxn(try db.tx(), ar, job, key, out);
+    }
+
+    // --- read-only variants on a caller's transaction (snap/1 serving, `p2p/snapserve.zig`;
+    // additive, agent 41, 2026-11-09). `t` may be any read transaction of this environment
+    // (MDB_NOTLS: any thread); nothing here touches `db.txn`, the workers or the pending
+    // changeset, so session threads can serve while the executor commits blocks.
+
+    /// `proveAccount` against `t`'s snapshot.
+    pub fn proveAccountTxn(db: *Db, t: lmdb.Txn, ar: Allocator, key: *const Hash, out: *std.ArrayList([]const u8)) !void {
+        const cur: ?Account = if (try t.get(db.acct, key)) |v| try decodeAccount(v) else null;
+        const ch = [1]AccountChange{.{ .key = key.*, .account = cur }};
+        const sroots = [1]?Hash{null};
+        const changed = [1]Hash{key.*};
+        const job: Job = .{ .sp = .accounts, .changed = &changed, .accounts = &ch, .sroots = &sroots };
+        try db.proveInTxn(t, ar, &job, key, out);
+    }
+
+    /// `proveStorage` against `t`'s snapshot.
+    pub fn proveStorageTxn(db: *Db, t: lmdb.Txn, ar: Allocator, akey: *const Hash, skey: *const Hash, out: *std.ArrayList([]const u8)) !void {
+        var v: u256 = 0;
+        {
+            const c = try t.cursor(db.stor);
+            defer c.close();
+            if (try c.get(.get_both_range, akey, skey)) |kv| {
+                if (kv.val.len >= 32 and std.mem.eql(u8, kv.val[0..32], skey)) v = beInt(kv.val[32..]);
+            }
+        }
+        const sl = [1]SlotChange{.{ .key = skey.*, .value = v }};
+        const changed = [1]Hash{skey.*};
+        const job: Job = .{ .sp = .{ .storage = akey }, .changed = &changed, .slots = &sl };
+        try db.proveInTxn(t, ar, &job, skey, out);
+    }
+
+    /// RLP of the trie node that starts at nibble `path` of the account trie (`storage` null)
+    /// or of `storage`'s storage trie, as stored in `t`'s snapshot (geth `trie.GetNode`
+    /// semantics: null when no node starts exactly there — no key with that prefix, or `path`
+    /// ends inside an extension or leaf key). Like a proof: the walk runs with the first key
+    /// under `path` as the only "changed" key (overlaid with its own value), so every record on
+    /// the way down is descended and the node at `path` is built from known children.
+    pub fn nodeAtTxn(db: *Db, t: lmdb.Txn, ar: Allocator, storage: ?*const Hash, path: []const u8) !?[]const u8 {
+        if (path.len > 64) return null;
+        for (path) |n| if (n > 15) return null;
+        const lb = Walk.lowerBound(path);
+        var key: Hash = undefined;
+        var job: Job = undefined;
+        if (storage) |akey| {
+            const c = try t.cursor(db.stor);
+            defer c.close();
+            const kv = try c.get(.get_both_range, akey, &lb) orelse return null;
+            if (kv.val.len < 32) return error.Corrupt;
+            key = kv.val[0..32].*;
+            if (!Walk.hasNibblePrefix(&key, path)) return null;
+            const sl = try ar.alloc(SlotChange, 1);
+            sl[0] = .{ .key = key, .value = beInt(kv.val[32..]) };
+            const ch = try ar.alloc(Hash, 1);
+            ch[0] = key;
+            job = .{ .sp = .{ .storage = akey }, .changed = ch, .slots = sl };
+        } else {
+            const c = try t.cursor(db.acct);
+            defer c.close();
+            const kv = try c.get(.set_range, &lb, null) orelse return null;
+            if (kv.key.len != 32) return error.Corrupt;
+            key = kv.key[0..32].*;
+            if (!Walk.hasNibblePrefix(&key, path)) return null;
+            const ac = try ar.alloc(AccountChange, 1);
+            ac[0] = .{ .key = key, .account = try decodeAccount(kv.val) };
+            const sr = try ar.alloc(?Hash, 1);
+            sr[0] = null;
+            const ch = try ar.alloc(Hash, 1);
+            ch[0] = key;
+            job = .{ .sp = .accounts, .changed = ch, .accounts = ac, .sroots = sr };
+        }
+        var w: Walk = .{ .db = db, .t = t, .ar = ar, .job = &job };
+        defer w.deinit();
+        try w.emitAll();
+        var b = bld.Builder.init(ar);
+        b.min_built = std.math.maxInt(u64);
+        defer b.deinit();
+        const kn = bld.nibbles(&key);
+        var items: []const bld.Item = w.items.items;
+        var depth: usize = 0;
+        while (items.len > 0) {
+            if (depth == path.len) {
+                if (items.len == 1 and items[0].ref != null and items[0].path.len == depth) return error.OpaqueOnProofPath;
+                _ = try b.node(items, depth, 0);
+                return try ar.dupe(u8, b.scratch.items[0].items);
+            }
+            if (items.len == 1) return null; // `path` ends inside a leaf's key
+            const p0 = items[0].path[depth..];
+            const lcp = std.mem.indexOfDiff(u8, p0, items[items.len - 1].path[depth..]) orelse return error.Corrupt;
+            if (lcp > 0) {
+                if (depth + lcp > path.len) return null; // inside an extension
+                depth += lcp;
+                continue;
+            }
+            const nib = kn[depth];
+            var lo: usize = 0;
+            while (lo < items.len and items[lo].path[depth] < nib) lo += 1;
+            var hi = lo;
+            while (hi < items.len and items[hi].path[depth] == nib) hi += 1;
+            items = items[lo..hi];
+            depth += 1;
+        }
+        return null;
+    }
+
+    fn proveInTxn(db: *Db, t: lmdb.Txn, ar: Allocator, job: *const Job, key: *const Hash, out: *std.ArrayList([]const u8)) !void {
+        var w: Walk = .{ .db = db, .t = t, .ar = ar, .job = job };
         defer w.deinit();
         try w.emitAll();
         var b = bld.Builder.init(ar);

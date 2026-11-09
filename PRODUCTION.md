@@ -54,7 +54,13 @@ mainnet last, and mainnet only as a non-validating follower.
       p99 7.0 s) until a real 1-block Hoodi reorg orphaned our head; reorgs ≤ 64 deep are now followed (fork-point
       search + `Pipeline.rewind`; run 2 recovered from that very orphan in ~20 s).
       Open: fork choice from a consensus client (the follower's head = what two peers serve), reorgs > 64 blocks
-- [~] Serving peers: ✅ GetBlockHeaders/Bodies/Receipts from the chain DB (eth/69 receipts, 1024 items / 2 MiB), Status = our head, eth/69 BlockRangeUpdate (agent 26, `p2p/serve.zig`); open: tx gossip (eth/68 announcements), inbound listener
+- [~] Serving peers: ✅ GetBlockHeaders/Bodies/Receipts from the chain DB (eth/69 receipts, 1024 items / 2 MiB), Status = our head, eth/69 BlockRangeUpdate (agent 26, `p2p/serve.zig`);
+      ✅ inbound listener (`--p2p.listen`, off by default: inbound ≤ ⌊2·max_peers/3⌋, per-IP / pending / throttle caps,
+      handshake timeout, bans; discv4 answers + advertises tcp/udp in the ENR only when listening), ✅ eth/68 tx gossip
+      (announce / fetch / broadcast to √n / serve, per-peer known sets, every tx through `Pool.add` before it is passed on,
+      blob txs fetched in network form + KZG-verified, penalties), ✅ snap/1 serving from the disk store (head state only)
+      — 11-09, agent 41, HANDOFF 7f. Open: a real inbound port (Sam's approval: router dst-nat + UFW), snap serving of the
+      last ~128 states (changeset overlay), Hive devp2p eth/snap suites against this code
 
 ## P4 — Engine API
 - [x] HTTP + JWT, newPayloadV4, forkchoiceUpdatedV3, getBlobs (no pool), capabilities, client version
@@ -114,6 +120,7 @@ mainnet last, and mainnet only as a non-validating follower.
 - [x] Fuzz every network-facing decoder (11-08: 12 `zest-fuzz` targets — Snappy, RLPx handshake + frames,
       discv4, ENR, p2p/eth messages, ForkID, JSON-RPC, JWT, HTTP, newPayload, block RLP; 2 pre-auth HTTP crashes,
       Snappy over-allocation, BlockBodies padding, ForkID rule 1a fixed; HANDOFF "Network-facing decoders")
+- [x] eth/68 tx gossip decoders + the gossip state machine + snap/1 requests fuzzed (11-09, agent 41: `zest-fuzz txgossip`; HANDOFF 7f)
 - [x] WebSocket frame decoder + handshake fuzzed (11-09, agent 40: `zest-fuzz ws`, 8.1 M inputs, 0 failures; HANDOFF 5h)
 - [ ] External-style security review of p2p/RPC/engine attack surface; JSON-RPC batch-size / nesting caps;
       re-fuzz decoders the peer manager / downloader / user RPC add (snap/1, receipts, tx gossip)

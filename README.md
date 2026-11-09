@@ -223,8 +223,13 @@ data directory. Priorities, in order: correctness, block-processing latency, dis
    (fork point from a reverse header request once two peers disagree with our chain, changeset unwind,
    `Pipeline.rewind`): the second run resumed on that orphan, found the fork point, undid it and was back at the
    head in ~20 s (HANDOFF 7e).
-   Next: fork choice from a consensus client (engine API) instead of "what two peers serve", header skeleton, tx
-   gossip, an inbound listener.
+   ✅ **A devp2p citizen (11-09, HANDOFF 7f)**: an inbound listener (`--p2p.listen`, off by default; inbound slot cap,
+   per-IP / pending / throttle limits, handshake timeout, bans; discv4 advertises tcp/udp only when listening),
+   eth/68 tx gossip (announce → fetch → `Pool.add` → re-announce / √n broadcast, never back to the source, blob txs
+   fetched in network form and KZG-checked, penalties for bad txs), snap/1 serving from the disk store (head state;
+   zest's own snap syncer syncs a zest-served state root-exact over loopback).
+   Next: fork choice from a consensus client (engine API) instead of "what two peers serve", header skeleton, snap
+   serving of the last ~128 states, a real inbound port (Sam's call).
 7. **Consensus** — SSZ, beacon state transition, fork choice, libp2p + gossipsub (no Zig libp2p exists: largest risk).
 8. **Combined node** — in-process EL⇄CL, checkpoint sync, Hoodi testnet first. Until zest's own CL exists, the
    Engine API server (milestone 5) is the EL⇄CL path: an external CL could drive zest on a testnet once state
@@ -416,7 +421,10 @@ zest --genesis genesis.json --datadir DIR …        zest --fixture case.json [-
 | `--ws.api eth,net,web3[,debug]` | eth,net,web3 | namespaces of the WebSocket port |
 | `--http.api eth,net,web3[,debug]` | eth,net,web3 | namespaces of the user port; `debug` adds `debug_traceTransaction`, `debug_traceBlockByNumber/Hash`, `debug_traceCall` (struct logger, callTracer, prestateTracer; 5 s / 1 M entries / 128 MiB per request; never on the Engine API port). Disk mode: proofs and traces at the head's state only (`traceCall`, `getProof` at latest); historical → -32000 "historical state not available" |
 | `--metrics`, `--metrics.addr / .port` | off; 127.0.0.1:6060 | `GET /metrics`, loopback only |
-| `--p2p on\|off`, `--maxpeers`, `--maxdialing`, `--maxdials` | on, 10, 8, 600 | outbound only (no TCP listener); discv4 + `--enrs FILE` (EIP-1459 list from `tools/enrtree-fetch.py`), `--bootnodes enode://…` |
+| `--p2p on\|off`, `--maxpeers`, `--maxdialing`, `--maxdials` | on, 10, 8, 600 | discv4 + `--enrs FILE` (EIP-1459 list from `tools/enrtree-fetch.py`), `--bootnodes enode://…`; outbound only unless `--p2p.listen` |
+| `--p2p.listen ADDR:PORT` | off | devp2p TCP listener + discv4 on the same UDP port (ENR then advertises tcp/udp); inbound ≤ ⌊2·maxpeers/3⌋, ≤ 2 per IP, 16 handshakes at once, 5 s handshake timeout, 30 s per-IP throttle; non-loopback needs `--allow-non-loopback` (and an opened port: HANDOFF 7f) |
+| `--txgossip on\|off` | on | eth/68 tx gossip: announcements / fetches / broadcasts in and out of the pool (every tx validated by the pool first), GetPooledTransactions served; gossiped txs reach `newPendingTransactions` |
+| `--serve on\|off` | on | serve headers / bodies / receipts and snap/1 (head state) |
 | `--sync-target cl\|latest`, `--sync-max-block N` | cl | `cl`: the CL's forkchoiceUpdated / newPayload set the target (SYNCING + backfill from peers); `latest`: the peers' best |
 | `--db.sync overlap\|full\|none`, `--db.map-gb` | overlap, 64 | overlap = fsync in the background (a crash may lose the last commit, never more) |
 | `--log.level`, `--cores 18,22`, `--status-secs` | info, all, 30 | `key=value` lines on stderr; `--cores` pins every thread |

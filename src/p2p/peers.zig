@@ -29,6 +29,30 @@
 //! `max_timeouts` in a row → drop), bad data → disconnect + ban. A peer at or below
 //! `evict_score` is disconnected (`useless_peer`); when all slots are full and fresh
 //! candidates wait, the worst peer with a negative score is evicted.
+//!
+//! Listening (`Config.listen`, off by default; `--p2p.listen` in the node): one accept thread
+//! (poll with a 200 ms tick, so `stop` is prompt), then per connection a thread that runs the
+//! RLPx recipient handshake, Hello and Status and enters the same session loop as a dialled
+//! peer. Limits (geth `p2p/server.go` semantics where it has them):
+//!   * inbound sessions ≤ `max_inbound` (default ⌊2·max_peers/3⌋), dialled sessions ≤
+//!     `max_peers − max_inbound` while listening (geth `DialRatio` 3), all ≤ `max_peers`;
+//!     a full node answers `Disconnect(too_many_peers)` after the handshake (as geth);
+//!   * ≤ `max_pending_inbound` (16) handshakes at once, ≤ `max_per_ip` (2) connections per
+//!     source IP (handshakes + sessions), one accepted connection per IP per
+//!     `inbound_throttle_ms` (30 s, geth `inboundThrottleTime`); over any of these the socket is
+//!     closed before a byte is read;
+//!   * the whole handshake (auth, Hello, Status) within `handshake_timeout_ms` (5 s);
+//!   * a banned key, our own key, or a key already connected / being dialled is refused
+//!     (`useless_peer` / `already_connected`); the same Status checks as for dials (network,
+//!     genesis, fork id), but no block-range filter (an inbound peer wants our data);
+//!   * private / loopback sources only with `allow_private` (tests).
+//! An inbound peer becomes a candidate that is never dialled unless its Hello announced a
+//! listening port on a public address.
+//!
+//! Transaction gossip (`Config.txpool`, `txgossip.zig`): eth/68 announcements, fetches,
+//! broadcasts and GetPooledTransactions serving, driven from the session loop (every
+//! `gossip_ms`); faults: protocol breaches → disconnect + ban, invalid txs → score −10.
+//! snap/1 serving (`Config.snap_server`, `snapserve.zig`): requests answered from the state.
 
 const std = @import("std");
 const secp = @import("secp.zig");
@@ -40,6 +64,8 @@ const session = @import("session.zig");
 const v4 = @import("discv4.zig");
 const serve = @import("serve.zig");
 const snap = @import("snap.zig");
+pub const txgossip = @import("txgossip.zig");
+pub const snapserve = @import("snapserve.zig");
 const keccak = @import("../keccak.zig").hash;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -90,6 +116,21 @@ pub const Config = struct {
     snap: bool = false,
     /// Only keep peers that negotiated snap/1 (others are disconnected and not redialled).
     require_snap: bool = false,
+    /// Answer snap/1 requests from this server (else empty answers). Needs `snap`.
+    snap_server: ?snapserve.Server = null,
+    /// TCP listener address (null = outbound only). Port 0 = any (see `Manager.listen_port`).
+    listen: ?Io.net.IpAddress = null,
+    /// Inbound session cap while listening (null: ⌊2·max_peers/3⌋).
+    max_inbound: ?u32 = null,
+    max_pending_inbound: u32 = 16,
+    max_per_ip: u32 = 2,
+    inbound_throttle_ms: i64 = 30_000,
+    handshake_timeout_ms: i64 = 5_000,
+    /// eth/68 tx gossip through this pool (null: announcements ignored, requests answered empty).
+    txpool: ?txgossip.TxPool = null,
+    gossip: txgossip.Options = .{},
+    /// Gossip work (announce / broadcast / fetch) at most this often per session.
+    gossip_ms: i64 = 100,
 };
 
 pub const CandState = enum { idle, dialing, connected, banned };
@@ -129,6 +170,29 @@ pub const Candidate = struct {
     next_dial_ms: i64 = 0,
     last: ?DialOutcome = null,
     sessions: u32 = 0,
+    /// Learnt from an inbound connection without a dialable endpoint: never dialled.
+    no_dial: bool = false,
+    inbound_sessions: u32 = 0,
+};
+
+pub const InboundOutcome = enum {
+    /// Refused at accept (before any byte was read).
+    over_pending,
+    over_per_ip,
+    throttled,
+    private_source,
+    /// RLPx auth/ack failed or timed out.
+    rlpx_failed,
+    banned,
+    self_or_dup,
+    hello_failed,
+    status_failed,
+    wrong_network,
+    wrong_fork,
+    no_shared_eth,
+    /// Handshake fine, inbound slots full → `too_many_peers`.
+    full,
+    established,
 };
 
 pub const Request = union(enum) {
@@ -194,6 +258,9 @@ pub const Slot = struct {
     job: ?Job = null,
     quit: ?proto.DisconnectReason = null,
     ban: bool = false,
+    inbound: bool = false,
+    /// Txs it sent that the pool rejected for the sender's fault.
+    bad_txs: u32 = 0,
 
     pub fn client(self: *const Slot) []const u8 {
         return self.client_buf[0..self.client_len];
@@ -237,6 +304,14 @@ pub const Stats = struct {
     /// Session lengths at their end: < 1 min, 1–5 min, ≥ 5 min; the longest (ms).
     sessions_by_len: [3]u32 = @splat(0),
     longest_session_ms: i64 = 0,
+    /// Inbound connections by outcome; accepted TCP connections.
+    inbound: [@typeInfo(InboundOutcome).@"enum".field_names.len]u32 = @splat(0),
+    accepted: u32 = 0,
+    /// Tx gossip faults: protocol breaches (→ ban) and invalid txs (score −10).
+    tx_breaches: u32 = 0,
+    bad_txs: u32 = 0,
+    /// snap/1 requests answered from `snap_server` (vs empty answers).
+    snap_served: u32 = 0,
 };
 
 pub const Manager = struct {
@@ -259,20 +334,71 @@ pub const Manager = struct {
     last_dial_start: i64 = std.math.minInt(i64) / 2,
     stats: Stats = .{},
     clients: std.StringArrayHashMapUnmanaged(ClientStat) = .empty,
+    /// Listening: the TCP port bound (0 = not listening), sessions / handshakes in progress
+    /// by direction, connections per source IP, last accept per source IP.
+    listen_port: u16 = 0,
+    listener: ?Io.net.Server = null,
+    listening: bool = false,
+    established_in: u32 = 0,
+    pending_in: u32 = 0,
+    ip_conns: std.AutoHashMapUnmanaged([4]u8, u32) = .empty,
+    ip_last: std.AutoHashMapUnmanaged([4]u8, i64) = .empty,
+    gossip: ?*txgossip.Gossip = null,
 
     pub fn init(gpa: Allocator, io: Io, cfg: Config) !*Manager {
         const m = try gpa.create(Manager);
         errdefer gpa.destroy(m);
         const pk = try secp.publicKey(&cfg.sk);
         const slots = try gpa.alloc(Slot, cfg.max_peers);
+        errdefer gpa.free(slots);
         for (slots) |*s| s.* = .{};
         m.* = .{ .gpa = gpa, .io = io, .cfg = cfg, .pubkey = pk, .self_id = keccak(&pk), .slots = slots };
+        if (cfg.txpool) |tp| m.gossip = try txgossip.Gossip.init(gpa, io, tp, cfg.max_peers, cfg.gossip);
+        errdefer if (m.gossip) |g| g.deinit();
+        if (cfg.listen) |addr| _ = try m.listen(addr);
         return m;
+    }
+
+    /// Start accepting devp2p connections on `addr` (port 0 = any); returns the bound port.
+    /// `init` calls it for `Config.listen`. The caller enforces the loopback policy.
+    pub fn listen(self: *Manager, addr: Io.net.IpAddress) !u16 {
+        std.debug.assert(self.listener == null);
+        var srv = try addr.listen(self.io, .{});
+        self.lock();
+        defer self.unlock();
+        self.listen_port = srv.socket.address.getPort();
+        self.listener = srv;
+        self.listening = true;
+        self.threads += 1;
+        const t = std.Thread.spawn(.{}, acceptMain, .{self}) catch |e| {
+            self.threads -= 1;
+            srv.deinit(self.io);
+            self.listener = null;
+            self.listening = false;
+            return e;
+        };
+        t.detach();
+        return self.listen_port;
+    }
+
+    /// Inbound session cap (listening only).
+    pub fn maxInbound(self: *const Manager) u32 {
+        if (!self.listening) return 0;
+        return @min(self.cfg.max_peers, self.cfg.max_inbound orelse self.cfg.max_peers * 2 / 3);
+    }
+
+    /// Dialled session cap: all slots when not listening, else what inbound leaves (≥ 1).
+    pub fn maxOutbound(self: *const Manager) u32 {
+        if (!self.listening) return self.cfg.max_peers;
+        return @max(1, self.cfg.max_peers - self.maxInbound());
     }
 
     /// Stops first (idempotent) if `stop` was not called.
     pub fn deinit(self: *Manager) void {
         self.stop();
+        if (self.gossip) |g| g.deinit();
+        self.ip_conns.deinit(self.gpa);
+        self.ip_last.deinit(self.gpa);
         for (self.completions.items) |c| if (c.result == .ok) self.gpa.free(c.result.ok.payload);
         self.completions.deinit(self.gpa);
         for (self.slots) |*s| self.freeJob(s);
@@ -369,7 +495,7 @@ pub const Manager = struct {
             if (s.score < 0 and (worst == null or s.score < self.slots[worst.?].score)) worst = i;
         }
         var fresh_waiting = false;
-        for (self.cands.values()) |c| if (c.state == .idle and c.attempts == 0) {
+        for (self.cands.values()) |c| if (c.state == .idle and c.attempts == 0 and !c.no_dial) {
             fresh_waiting = true;
             break;
         };
@@ -379,8 +505,9 @@ pub const Manager = struct {
                 self.stats.evictions += 1;
             };
         }
-        // New dials.
+        // New dials (dialled sessions + dials in flight ≤ the outbound cap).
         while (self.dialing < self.cfg.max_dialing and self.established < self.cfg.max_peers and
+            self.established - self.established_in + self.dialing < self.maxOutbound() and
             self.stats.attempts < self.cfg.max_dial_attempts and
             now - self.last_dial_start >= (if (self.established >= self.cfg.slow_after_peers) self.cfg.slow_dial_interval_ms else self.cfg.dial_interval_ms))
         {
@@ -408,7 +535,7 @@ pub const Manager = struct {
     fn pickCandidate(self: *Manager, now: i64) ?usize {
         var best: ?usize = null;
         for (self.cands.values(), 0..) |c, i| {
-            if (c.state != .idle) continue;
+            if (c.state != .idle or c.no_dial) continue;
             if (c.attempts > 0 and (now < c.next_dial_ms or now - c.last_dial_ms < self.cfg.redial_min_ms)) continue;
             if (c.attempts == 0) return i; // fresh first, in discovery order
             if (best == null or c.next_dial_ms < self.cands.values()[best.?].next_dial_ms) best = i;
@@ -438,6 +565,7 @@ pub const Manager = struct {
             return .{ .fail = .rlpx_failed };
         };
         peer.want_snap = self.cfg.snap;
+        peer.our_listen_port = self.listen_port;
         peer.hello(self.cfg.client_id, self.pubkey) catch |e| {
             const r: DialOutcome = switch (e) {
                 error.Disconnected => .disconnect_at_hello,
@@ -551,31 +679,10 @@ pub const Manager = struct {
                         c.next_dial_ms = now + self.cfg.redial_min_ms;
                         full_peer = p;
                     } else {
-                        const si = for (self.slots, 0..) |s, i| {
-                            if (!s.used) break i;
-                        } else unreachable;
-                        const s = &self.slots[si];
-                        const gen = s.gen +% 1;
-                        s.* = .{ .used = true, .gen = gen, .key = id, .node = node, .eth_version = p.eth_version, .snap = p.snap_version != 0, .connected_ms = now };
-                        s.client_len = @min(p.client_id.len, s.client_buf.len);
-                        @memcpy(s.client_buf[0..s.client_len], p.client_id[0..s.client_len]);
-                        if (p.eth_version >= 69) {
-                            s.earliest = p.status.earliest;
-                            s.latest = p.status.latest;
-                        } else {
-                            s.earliest = 0;
-                            s.latest = std.math.maxInt(u64);
-                        }
                         self.stats.outcomes[@intFromEnum(DialOutcome.established)] += 1;
-                        self.stats.established_total += 1;
-                        self.established += 1;
-                        c.state = .connected;
                         c.last = .established;
-                        c.sessions += 1;
-                        c.fails = 0;
                         if (self.clientStat(p.client_id)) |cs| cs.dials_ok += 1;
-                        slot_i = @intCast(si);
-                        self.log("peer {f}:{d} \"{s}\" eth/{d} blocks {d}..{d}", .{ node.ip, node.tcp, p.client_id, p.eth_version, s.earliest, s.latest });
+                        slot_i = self.takeSlot(id, node, p, now);
                     }
                 },
             }
@@ -591,6 +698,241 @@ pub const Manager = struct {
         self.unlock();
     }
 
+    /// Lock held, a slot is free: the session of `p` (key id, endpoint `node`) gets one.
+    fn takeSlot(self: *Manager, id: Id, node: v4.Node, p: *session.Peer, now: i64) u32 {
+        const c = self.cands.getPtr(id).?;
+        const si = for (self.slots, 0..) |s, i| {
+            if (!s.used) break i;
+        } else unreachable;
+        const s = &self.slots[si];
+        const gen = s.gen +% 1;
+        s.* = .{ .used = true, .gen = gen, .key = id, .node = node, .eth_version = p.eth_version, .snap = p.snap_version != 0, .connected_ms = now, .inbound = p.inbound };
+        s.client_len = @min(p.client_id.len, s.client_buf.len);
+        @memcpy(s.client_buf[0..s.client_len], p.client_id[0..s.client_len]);
+        if (p.eth_version >= 69) {
+            s.earliest = p.status.earliest;
+            s.latest = p.status.latest;
+        } else {
+            s.earliest = 0;
+            s.latest = std.math.maxInt(u64);
+        }
+        self.stats.established_total += 1;
+        self.established += 1;
+        if (p.inbound) self.established_in += 1;
+        c.state = .connected;
+        c.sessions += 1;
+        if (p.inbound) c.inbound_sessions += 1;
+        c.fails = 0;
+        self.log("peer {f}:{d} \"{s}\" eth/{d} blocks {d}..{d}{s}", .{ node.ip, node.tcp, p.client_id, p.eth_version, s.earliest, s.latest, if (p.inbound) " (inbound)" else "" });
+        return @intCast(si);
+    }
+
+    // --- listener --------------------------------------------------------------------------
+
+    fn acceptMain(self: *Manager) void {
+        const linux = std.os.linux;
+        const fd = self.listener.?.socket.handle;
+        while (true) {
+            self.lock();
+            const stop_now = self.stopping;
+            self.unlock();
+            if (stop_now) break;
+            var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+            const rc = linux.poll(&pfd, 1, 200);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) continue;
+            const stream = self.listener.?.accept(self.io) catch continue;
+            self.admit(stream);
+        }
+        self.lock();
+        self.listener.?.deinit(self.io);
+        self.listener = null;
+        self.threads -= 1;
+        self.cond.broadcast(self.io);
+        self.unlock();
+    }
+
+    fn ipKey(addr: Io.net.IpAddress) [4]u8 {
+        return switch (addr) {
+            .ip4 => |a| a.bytes,
+            .ip6 => |a| a.bytes[12..16].*,
+        };
+    }
+
+    /// Accept-time limits; on success a handshake thread owns the stream.
+    fn admit(self: *Manager, stream: Io.net.Stream) void {
+        const addr = stream.socket.address;
+        const ip = ipKey(addr);
+        const now = self.nowMs();
+        self.lock();
+        self.stats.accepted += 1;
+        const refuse: ?InboundOutcome = blk: {
+            const v4ip: v4.Ip = .v4(ip);
+            if (addr != .ip4 or (!self.cfg.allow_private and !v4ip.isPublicV4())) break :blk .private_source;
+            if (self.pending_in >= self.cfg.max_pending_inbound) break :blk .over_pending;
+            if ((self.ip_conns.get(ip) orelse 0) >= self.cfg.max_per_ip) break :blk .over_per_ip;
+            if (self.ip_last.get(ip)) |t| if (now - t < self.cfg.inbound_throttle_ms) break :blk .throttled;
+            break :blk null;
+        };
+        if (refuse) |r| {
+            self.stats.inbound[@intFromEnum(r)] += 1;
+            self.unlock();
+            stream.close(self.io);
+            return;
+        }
+        if (self.ip_last.count() > 4096) self.pruneIpLast(now);
+        self.ip_last.put(self.gpa, ip, now) catch {};
+        const gop = self.ip_conns.getOrPut(self.gpa, ip) catch {
+            self.unlock();
+            stream.close(self.io);
+            return;
+        };
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* += 1;
+        self.pending_in += 1;
+        self.threads += 1;
+        self.unlock();
+        const t = std.Thread.spawn(.{}, inboundMain, .{ self, stream, ip }) catch {
+            stream.close(self.io);
+            self.lock();
+            self.pending_in -= 1;
+            self.releaseIp(ip);
+            self.threads -= 1;
+            self.unlock();
+            return;
+        };
+        t.detach();
+    }
+
+    fn pruneIpLast(self: *Manager, now: i64) void {
+        var i: usize = 0;
+        var it = self.ip_last.iterator();
+        var drop: [256][4]u8 = undefined;
+        while (it.next()) |e| {
+            if (now - e.value_ptr.* >= self.cfg.inbound_throttle_ms and i < drop.len) {
+                drop[i] = e.key_ptr.*;
+                i += 1;
+            }
+        }
+        for (drop[0..i]) |k| _ = self.ip_last.remove(k);
+    }
+
+    fn releaseIp(self: *Manager, ip: [4]u8) void {
+        if (self.ip_conns.getPtr(ip)) |n| {
+            n.* -|= 1;
+            if (n.* == 0) _ = self.ip_conns.remove(ip);
+        }
+    }
+
+    fn countIn(self: *Manager, o: InboundOutcome) void {
+        self.lock();
+        defer self.unlock();
+        self.stats.inbound[@intFromEnum(o)] += 1;
+    }
+
+    fn inboundMain(self: *Manager, stream: Io.net.Stream, ip: [4]u8) void {
+        var slot_i: ?u32 = null;
+        var peer_opt: ?*session.Peer = null;
+        defer {
+            self.lock();
+            self.releaseIp(ip);
+            self.threads -= 1;
+            self.cond.broadcast(self.io);
+            self.unlock();
+        }
+        {
+            defer {
+                self.lock();
+                self.pending_in -= 1;
+                self.unlock();
+            }
+            const port = stream.socket.address.getPort();
+            const peer = session.Peer.acceptStream(self.gpa, self.io, stream, self.cfg.sk, self.cfg.handshake_timeout_ms) catch {
+                self.countIn(.rlpx_failed);
+                return;
+            };
+            const id = keccak(&peer.remote);
+            // Before Hello (geth's post-handshake checks): banned / own / already connected keys,
+            // and no inbound room.
+            var stopping = false;
+            const pre: ?InboundOutcome = blk: {
+                self.lock();
+                defer self.unlock();
+                stopping = self.stopping;
+                if (self.stopping) break :blk .full;
+                if (std.mem.eql(u8, &id, &self.self_id)) break :blk .self_or_dup;
+                if (self.cands.get(id)) |c| switch (c.state) {
+                    .banned => break :blk .banned,
+                    .dialing, .connected => break :blk .self_or_dup,
+                    .idle => {},
+                };
+                if (self.established >= self.cfg.max_peers or self.established_in >= self.maxInbound()) break :blk .full;
+                break :blk null;
+            };
+            if (pre) |o| {
+                self.countIn(o);
+                peer.disconnect(switch (o) {
+                    .self_or_dup => .already_connected,
+                    .full => if (stopping) .client_quitting else .too_many_peers,
+                    else => .useless_peer,
+                });
+                self.finishPeer(peer);
+                return;
+            }
+            peer.want_snap = self.cfg.snap;
+            peer.our_listen_port = self.listen_port;
+            peer.hello(self.cfg.client_id, self.pubkey) catch |e| {
+                if (peer.disconnect_reason) |dr| self.countDc(&self.stats.dc_dial, dr);
+                self.countIn(if (e == error.NoSharedEth) .no_shared_eth else .hello_failed);
+                self.finishPeer(peer);
+                return;
+            };
+            const now_s: u64 = @intCast(@divFloor(Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_s));
+            const ours: ?serve.Head = if (self.cfg.provider) |p| p.head() else null;
+            const verdict = peer.exchangeStatusAt(self.cfg.net, now_s, ours) catch |e| {
+                const wrong = e == error.WrongNetwork or e == error.WrongGenesis;
+                self.countIn(if (wrong) .wrong_network else .status_failed);
+                if (wrong) peer.disconnect(.useless_peer);
+                self.finishPeer(peer);
+                return;
+            };
+            if (verdict != .ok and !(self.cfg.accept_chain_forks and forkid.isChainHash(self.cfg.net.schedule, peer.status.fork_id.hash))) {
+                self.countIn(.wrong_fork);
+                peer.disconnect(.useless_peer);
+                self.finishPeer(peer);
+                return;
+            }
+            const v4ip: v4.Ip = .v4(ip);
+            const node: v4.Node = .{ .ip = v4ip, .tcp = peer.listen_port, .udp = 0, .id = peer.remote };
+            _ = port;
+            self.lock();
+            const full = self.stopping or self.established >= self.cfg.max_peers or self.established_in >= self.maxInbound();
+            const dup = if (self.cands.get(id)) |c| c.state != .idle else false;
+            if (full or dup) {
+                self.stats.inbound[@intFromEnum(if (dup) InboundOutcome.self_or_dup else InboundOutcome.full)] += 1;
+                self.unlock();
+                peer.disconnect(if (dup) .already_connected else .too_many_peers);
+                self.finishPeer(peer);
+                return;
+            }
+            const gop = self.cands.getOrPut(self.gpa, id) catch {
+                self.unlock();
+                self.finishPeer(peer);
+                return;
+            };
+            if (!gop.found_existing) {
+                const dialable = peer.listen_port != 0 and (self.cfg.allow_private or v4ip.isPublicV4()) and
+                    !(self.blocked_ip != null and self.blocked_ip.?.eql(v4ip));
+                gop.value_ptr.* = .{ .node = node, .no_dial = !dialable };
+            }
+            self.stats.inbound[@intFromEnum(InboundOutcome.established)] += 1;
+            if (self.clientStat(peer.client_id)) |cs| cs.dials_ok += 1;
+            slot_i = self.takeSlot(id, gop.value_ptr.node, peer, self.nowMs());
+            self.unlock();
+            peer_opt = peer;
+        }
+        if (slot_i) |si| self.sessionLoop(si, peer_opt.?);
+    }
+
     const Outstanding = struct { tag: u64, id: u64, code: u64, sent_ms: i64 };
 
     fn sessionLoop(self: *Manager, si: u32, peer: *session.Peer) void {
@@ -604,6 +946,10 @@ pub const Manager = struct {
         // eth/69: the latest block we told this peer about (Status or BlockRangeUpdate).
         var told: ?u64 = if (self.cfg.provider) |p| (if (p.head()) |h| h.number else null) else null;
         var told_ms = self.nowMs();
+        // Tx gossip: eth/68+ sessions only (eth/69 keeps the eth/68 tx messages).
+        const gsp: ?*txgossip.Gossip = if (peer.eth_version >= 68) self.gossip else null;
+        if (gsp) |g| g.peerUp(si, gen, s.key) catch {};
+        var gossip_at: i64 = 0;
         loop: while (true) {
             // Pick up a quit order or a new job.
             var send: ?Job = null;
@@ -675,6 +1021,19 @@ pub const Manager = struct {
                     self.unlock();
                 };
             };
+            if (gsp) |g| if (now - gossip_at >= self.cfg.gossip_ms) {
+                gossip_at = now;
+                var o = g.outbound(si, gen);
+                defer o.free(self.gpa);
+                if (o.announce) |x| peer.sendEth(eth.Code.new_pooled_transaction_hashes, x) catch break :loop;
+                if (o.txs) |x| peer.sendEth(eth.Code.transactions, x) catch break :loop;
+                if (o.request) |x| peer.sendEth(eth.Code.get_pooled_transactions, x) catch break :loop;
+                if (o.timed_out) {
+                    self.lock();
+                    s.score -= 5;
+                    self.unlock();
+                }
+            };
             const ready = peer.waitReadable(20) catch break :loop;
             if (!ready) continue;
             const m = peer.readMsg(self.cfg.frame_timeout_ms) catch break :loop;
@@ -720,8 +1079,73 @@ pub const Manager = struct {
                 }
                 continue; // stale id: a late answer to a timed-out request
             };
+            if (gsp) |g| {
+                const fault: ?txgossip.Fault = switch (code) {
+                    eth.Code.new_pooled_transaction_hashes => g.onAnnounce(si, gen, m.payload),
+                    eth.Code.transactions => g.onTransactions(si, gen, m.payload),
+                    eth.Code.pooled_transactions => g.onPooled(si, gen, m.payload),
+                    eth.Code.get_pooled_transactions => blk: {
+                        const a = g.serve(m.payload) catch |e| switch (e) {
+                            error.BadMessage => break :blk .breach,
+                            else => break :loop,
+                        };
+                        defer self.gpa.free(a);
+                        peer.sendEth(eth.Code.pooled_transactions, a) catch break :loop;
+                        break :blk .none;
+                    },
+                    else => null,
+                };
+                if (fault) |f| {
+                    switch (f) {
+                        .none => {},
+                        .breach => {
+                            sent_reason = .protocol_breach;
+                            end = .quit;
+                            self.lock();
+                            s.ban = true;
+                            self.stats.tx_breaches += 1;
+                            self.unlock();
+                            break :loop;
+                        },
+                        .bad_tx => {
+                            self.lock();
+                            s.score -= 10;
+                            s.bad_txs += 1;
+                            self.stats.bad_txs += 1;
+                            self.unlock();
+                        },
+                    }
+                    continue;
+                }
+            }
             if (peer.snap_version != 0 and code >= peer.snapRel(0)) {
-                // A snap request (we serve no state: empty answers, the spec's "don't have it"),
+                if (self.cfg.snap_server) |srv| if (code < peer.snapRel(snap.length)) {
+                    const a = srv.answer(self.gpa, code - peer.snapRel(0), m.payload) catch |e| switch (e) {
+                        error.BadRequest, error.BadMessage => {
+                            sent_reason = .protocol_breach;
+                            end = .quit;
+                            self.lock();
+                            s.ban = true;
+                            self.unlock();
+                            break :loop;
+                        },
+                        else => blk: {
+                            self.lock();
+                            self.stats.serve_errors += 1;
+                            self.unlock();
+                            break :blk null;
+                        },
+                    };
+                    if (a) |ans| {
+                        defer self.gpa.free(ans.payload);
+                        peer.sendSnap(ans.code, ans.payload) catch break :loop;
+                        self.lock();
+                        self.stats.snap_served += 1;
+                        self.unlock();
+                        continue;
+                    }
+                };
+                // A snap request we cannot serve (the spec's "don't have it": empty answers),
                 // or a stale snap response; snap/1 has nothing else.
                 if (code < peer.snapRel(snap.length)) {
                     if (snap.emptyAnswer(self.gpa, code - peer.snapRel(0), m.payload) catch null) |a| {
@@ -788,6 +1212,7 @@ pub const Manager = struct {
             self.stats.gossip_skipped += 1;
             self.unlock();
         }
+        if (gsp) |g| g.peerDown(si, gen);
         if (end == .quit) if (sent_reason) |r| {
             peer.disconnect(r);
             self.lock();
@@ -822,6 +1247,8 @@ pub const Manager = struct {
                 c.too_many += 1;
                 c.next_dial_ms = now + self.backoff(self.cfg.too_many_backoff_ms, c.too_many);
             }
+            // An inbound-only identity has no endpoint to redial: forget it (bans are kept).
+            if (c.no_dial) _ = self.cands.swapRemove(s.key);
         }
         self.log("peer {f}:{d} \"{s}\" gone ({s}{s}) after {d} s: served {d}, empty {d}, timeouts {d}, bad {d}, score {d}", .{
             s.node.ip,                                      s.node.tcp,                                                 s.client(),
@@ -832,6 +1259,7 @@ pub const Manager = struct {
         });
         s.used = false;
         self.established -= 1;
+        if (s.inbound) self.established_in -= 1;
         self.cond.broadcast(self.io);
     }
 
@@ -979,6 +1407,23 @@ pub const Manager = struct {
             const to: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
             self.cond.waitTimeout(self.io, &self.mu, to) catch {};
         }
+    }
+
+    /// Ban a node key for the life of the manager (dials and inbound connections refused).
+    pub fn banKey(self: *Manager, key: secp.PublicKey) void {
+        self.lock();
+        defer self.unlock();
+        const id = keccak(&key);
+        const gop = self.cands.getOrPut(self.gpa, id) catch return;
+        if (!gop.found_existing) gop.value_ptr.* = .{ .node = .{ .ip = .v4(.{ 0, 0, 0, 0 }), .udp = 0, .tcp = 0, .id = key }, .no_dial = true };
+        gop.value_ptr.state = .banned;
+    }
+
+    /// Inbound sessions / handshakes in progress (tests, metrics).
+    pub fn inboundCounts(self: *Manager) struct { established: u32, pending: u32 } {
+        self.lock();
+        defer self.unlock();
+        return .{ .established = self.established_in, .pending = self.pending_in };
     }
 
     /// Copy of a candidate's record.
@@ -1141,4 +1586,8 @@ test "manager: request timeout, max timeouts → drop; dial budget" {
     }
     m.stop();
     try testing.expect(m.stats.attempts <= 2);
+}
+
+test {
+    _ = @import("listen_test.zig");
 }

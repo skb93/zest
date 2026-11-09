@@ -7,7 +7,7 @@
 //!        [--ws] [--ws.addr 127.0.0.1] [--ws.port 8546] [--ws.api eth,net,web3[,debug]]
 //!        [--metrics] [--metrics.addr 127.0.0.1] [--metrics.port 6060]
 //!        [--p2p on|off] [--maxpeers 10] [--maxdials 600] [--maxdialing 8] [--enrs FILE]
-//!        [--bootnodes enode://…,enode://…] [--serve on|off]
+//!        [--bootnodes enode://…,enode://…] [--serve on|off] [--p2p.listen ADDR:PORT] [--txgossip on|off]
 //!        [--sync-target cl|latest] [--sync-max-block N]
 //!        [--db.sync overlap|full|none] [--db.map-gb 64] [--history full|postmerge|keep-last:N|since:N]
 //!        [--log.level error|warn|info|debug|trace] [--cores 18,22] [--status-secs 30]
@@ -16,7 +16,8 @@
 //!
 //! Defaults: Engine API on 127.0.0.1:8551 (JWT secret `<datadir>/jwt.hex`, created if
 //! missing), user RPC, WebSocket RPC and metrics off (on: 127.0.0.1:8545 / 127.0.0.1:8546 / 127.0.0.1:6060), p2p on (outbound
-//! only: no TCP listener, discovery from an ephemeral UDP port), sync target `cl` (follow the
+//! only: no TCP listener, discovery from an ephemeral UDP port; `--p2p.listen` adds the TCP listener and
+//! discv4 on the same UDP port, announced in the ENR), eth/68 tx gossip on, sync target `cl` (follow the
 //! consensus client's forkchoiceUpdated; `latest` follows the peers' best without a CL).
 //! Every listener must be loopback unless `--allow-non-loopback`. `--fixture` (an EEST
 //! blockchain_tests_engine file; the first runnable case or `--case`) is for tests: its
@@ -40,6 +41,7 @@ fn usage() noreturn {
         \\            [--ws] [--ws.addr A] [--ws.port P] [--ws.api eth,net,web3[,debug]]
         \\            [--metrics] [--metrics.addr A] [--metrics.port P]
         \\            [--p2p on|off] [--maxpeers N] [--maxdials N] [--maxdialing N] [--enrs FILE] [--bootnodes LIST] [--serve on|off]
+        \\            [--p2p.listen ADDR:PORT] [--txgossip on|off]
         \\            [--sync-target cl|latest] [--sync-max-block N] [--db.sync overlap|full|none] [--db.map-gb N]
         \\            [--history full|postmerge|keep-last:N|since:N]
         \\            [--log.level LEVEL] [--cores LIST] [--status-secs N] [--gas-limit N] [--extra-data HEX]
@@ -97,6 +99,7 @@ pub fn main(init: std.process.Init) !u8 {
     var cores: ?[]const u8 = null;
     var level: zest.node.log.Level = .info;
     var bootnodes: std.ArrayList(zest.p2p.discv4.Node) = .empty;
+    var p2p_listen: ?[]const u8 = null;
     var cfg: node.node.Config = .{ .datadir = undefined, .chain = undefined };
     var map_gb: usize = 64;
 
@@ -147,7 +150,7 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (eql(a, "--metrics.port")) {
             met = true;
             met_port = std.fmt.parseInt(u16, val(args, &i), 10) catch usage();
-        } else if (eql(a, "--p2p")) cfg.p2p = onOff(val(args, &i)) else if (eql(a, "--serve")) cfg.serve = onOff(val(args, &i)) else if (eql(a, "--maxpeers")) {
+        } else if (eql(a, "--p2p.listen")) p2p_listen = val(args, &i) else if (eql(a, "--txgossip")) cfg.tx_gossip = onOff(val(args, &i)) else if (eql(a, "--p2p")) cfg.p2p = onOff(val(args, &i)) else if (eql(a, "--serve")) cfg.serve = onOff(val(args, &i)) else if (eql(a, "--maxpeers")) {
             cfg.max_peers = @max(1, @min(std.fmt.parseInt(u32, val(args, &i), 10) catch usage(), 50));
         } else if (eql(a, "--maxdials")) {
             cfg.max_dials = std.fmt.parseInt(u32, val(args, &i), 10) catch usage();
@@ -217,7 +220,15 @@ pub fn main(init: std.process.Init) !u8 {
     if (http) cfg.http = parse(http_addr, http_port);
     if (ws_on) cfg.ws = parse(ws_addr, ws_port);
     if (met) cfg.metrics = parse(met_addr, met_port);
-    for ([_]?Io.net.IpAddress{ cfg.authrpc, cfg.http, cfg.ws, cfg.metrics }) |maybe| if (maybe) |ad| {
+    if (p2p_listen) |pl| {
+        const colon = std.mem.lastIndexOfScalar(u8, pl, ':') orelse {
+            std.debug.print("zest: --p2p.listen wants ADDR:PORT\n", .{});
+            return 2;
+        };
+        const port = std.fmt.parseInt(u16, pl[colon + 1 ..], 10) catch usage();
+        cfg.p2p_listen = parse(pl[0..colon], port);
+    }
+    for ([_]?Io.net.IpAddress{ cfg.authrpc, cfg.http, cfg.ws, cfg.metrics, cfg.p2p_listen }) |maybe| if (maybe) |ad| {
         if (!cfg.allow_non_loopback and !zest.rpc.server.isLoopback(ad)) {
             L.err("refusing a non-loopback listener (pass --allow-non-loopback)", .{ .addr = ad });
             return 1;

@@ -1625,3 +1625,7 @@ test "snap sync: the pivot moves mid-download, healing converges on the new root
     try testing.expect(st.pivots >= 2);
     try testing.expect(st.heal_accounts > 0);
 }
+
+test {
+    _ = @import("snapserve_test.zig");
+}

@@ -20,6 +20,9 @@ pub const serve = @import("serve.zig");
 pub const snap = @import("snap.zig");
 pub const peers = @import("peers.zig");
 pub const testpeer = @import("testpeer.zig");
+pub const txgossip = @import("txgossip.zig");
+pub const snapserve = @import("snapserve.zig");
+pub const txpool = @import("txpool.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

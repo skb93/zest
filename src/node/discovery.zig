@@ -1,7 +1,8 @@
 //! Discovery thread for the node (same loop as `zest-p2p-sync`'s): discv4 from the network's
 //! bootnodes (random-target lookups, ENR requests), feeding the peer manager with nodes whose
 //! ENR `eth` fork id is a fork hash of our chain. The UDP socket is bound to an ephemeral
-//! port on all interfaces (replies only: no fixed listening port is announced).
+//! port on all interfaces (replies only: no fixed listening port is announced) unless the node
+//! listens (`bind` / `listen_tcp`: the listening port, announced in the ENR).
 
 const std = @import("std");
 const p2p = @import("../p2p/p2p.zig");
@@ -33,6 +34,12 @@ pub const Discovery = struct {
     schedule: *const forkid.Schedule,
     bootnodes: []const Bootnode,
     max_nodes: usize = 3000,
+    /// UDP bind address (default: any interface, ephemeral port). With `listen_tcp` set (the
+    /// node listens: `--p2p.listen`) this is the listening port and discv4 answers inbound
+    /// packets and advertises tcp/udp (+ `enr_eth`) in its ENR (`disc.Options.listen_tcp`).
+    bind: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
+    listen_tcp: u16 = 0,
+    enr_eth: ?forkid.ForkId = null,
     stop_flag: std.atomic.Value(bool) = .init(false),
     mu: Io.Mutex = .init,
     st: Stats = .{},
@@ -77,8 +84,7 @@ pub const Discovery = struct {
 
     fn loop(self: *Discovery) !void {
         const gpa = self.gpa;
-        const bind: Io.net.IpAddress = .{ .ip4 = .unspecified(0) };
-        var svc = try disc.Service.init(gpa, self.io, self.sk, bind, .{ .max_nodes = self.max_nodes });
+        var svc = try disc.Service.init(gpa, self.io, self.sk, self.bind, .{ .max_nodes = self.max_nodes, .listen_tcp = self.listen_tcp, .enr_eth = self.enr_eth });
         defer svc.deinit();
         var boot_ids: std.ArrayList([32]u8) = .empty;
         defer boot_ids.deinit(gpa);

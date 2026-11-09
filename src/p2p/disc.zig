@@ -25,6 +25,14 @@ pub const Options = struct {
     allow_private: bool = false,
     /// Stop adding nodes learnt from Neighbors once this many are known.
     max_nodes: usize = 200,
+    /// We listen for devp2p TCP on this port (0 = outbound only). Then — and only then — our
+    /// ENR carries `tcp` + `udp` (+ `ip` once the external address is known from Pongs, + the
+    /// `eth` fork id if given), Pings announce the TCP port, and Ping / FindNode / ENRRequest
+    /// from nodes we never contacted are answered (from public endpoints only, unless
+    /// `allow_private`), like any discv4 listener.
+    listen_tcp: u16 = 0,
+    /// `eth` ENR entry (fork id) while listening.
+    enr_eth: ?@import("forkid.zig").ForkId = null,
 };
 
 pub const Peer = struct {
@@ -91,16 +99,104 @@ pub const Service = struct {
         const pubkey = try secp.publicKey(&sk);
         const sock = try bind.bind(io, .{ .mode = .dgram, .protocol = .udp });
         errdefer sock.close(io);
-        return .{
+        var s: Service = .{
             .gpa = gpa,
             .io = io,
             .sock = sock,
             .sk = sk,
             .pubkey = pubkey,
             .table = .init(&pubkey),
-            .our_enr = try enr.encode(gpa, &sk, 1, &.{}),
+            .our_enr = &.{},
             .opts = opts,
         };
+        s.our_enr = try s.encodeOurEnr();
+        return s;
+    }
+
+    /// Our record at `enr_seq`: id + key only, or (listening) + ip / tcp / udp / eth.
+    fn encodeOurEnr(self: *const Service) ![]u8 {
+        if (self.opts.listen_tcp == 0) return enr.encode(self.gpa, &self.sk, self.enr_seq, &.{});
+        var ip_v: [5]u8 = undefined;
+        var tcp_v: [3]u8 = undefined;
+        var udp_v: [3]u8 = undefined;
+        var eth_v: [16]u8 = undefined;
+        var pairs: [4]enr.Pair = undefined;
+        var n: usize = 0;
+        if (self.external_ip) |ip| if (ip.len == 4) {
+            ip_v[0] = 0x84;
+            @memcpy(ip_v[1..5], ip.b[0..4]);
+            pairs[n] = .{ .key = "ip", .value = &ip_v };
+            n += 1;
+        };
+        pairs[n] = .{ .key = "tcp", .value = portRlp(&tcp_v, self.opts.listen_tcp) };
+        n += 1;
+        pairs[n] = .{ .key = "udp", .value = portRlp(&udp_v, self.localPort()) };
+        n += 1;
+        if (self.opts.enr_eth) |f| {
+            // [[fork-hash, fork-next]]
+            var inner: [14]u8 = undefined;
+            inner[0] = 0x84;
+            @memcpy(inner[1..5], &f.hash);
+            var nb: [8]u8 = undefined;
+            std.mem.writeInt(u64, &nb, f.next, .big);
+            const lz = for (nb, 0..) |b, i| {
+                if (b != 0) break i;
+            } else 8;
+            var len: usize = 5;
+            const nx = nb[lz..];
+            if (nx.len == 0) {
+                inner[len] = 0x80;
+                len += 1;
+            } else if (nx.len == 1 and nx[0] < 0x80) {
+                inner[len] = nx[0];
+                len += 1;
+            } else {
+                inner[len] = @intCast(0x80 + nx.len);
+                @memcpy(inner[len + 1 ..][0..nx.len], nx);
+                len += 1 + nx.len;
+            }
+            eth_v[0] = @intCast(0xc0 + len + 1);
+            eth_v[1] = @intCast(0xc0 + len);
+            @memcpy(eth_v[2..][0..len], inner[0..len]);
+            pairs[n] = .{ .key = "eth", .value = eth_v[0 .. len + 2] };
+            n += 1;
+        }
+        return enr.encode(self.gpa, &self.sk, self.enr_seq, pairs[0..n]);
+    }
+
+    fn portRlp(buf: *[3]u8, p: u16) []const u8 {
+        if (p == 0) {
+            buf[0] = 0x80;
+            return buf[0..1];
+        }
+        if (p < 0x80) {
+            buf[0] = @intCast(p);
+            return buf[0..1];
+        }
+        if (p < 0x100) {
+            buf[0] = 0x81;
+            buf[1] = @intCast(p);
+            return buf[0..2];
+        }
+        buf[0] = 0x82;
+        std.mem.writeInt(u16, buf[1..3], p, .big);
+        return buf[0..3];
+    }
+
+    /// Listening: the external address became known → new record (seq + 1).
+    fn refreshEnr(self: *Service) void {
+        if (self.opts.listen_tcp == 0) return;
+        self.enr_seq += 1;
+        const e = self.encodeOurEnr() catch {
+            self.enr_seq -= 1;
+            return;
+        };
+        self.gpa.free(self.our_enr);
+        self.our_enr = e;
+    }
+
+    pub fn listening(self: *const Service) bool {
+        return self.opts.listen_tcp != 0;
     }
 
     pub fn deinit(self: *Service) void {
@@ -157,7 +253,7 @@ pub const Service = struct {
     }
 
     fn ourEndpoint(self: *const Service) v4.Endpoint {
-        return .{ .ip = Ip.fromAddress(self.sock.address), .udp = self.localPort(), .tcp = 0 };
+        return .{ .ip = Ip.fromAddress(self.sock.address), .udp = self.localPort(), .tcp = self.opts.listen_tcp };
     }
 
     pub fn ping(self: *Service, id: *const Id) !void {
@@ -215,7 +311,13 @@ pub const Service = struct {
         var p = self.peers.getPtr(id);
         const known_ep = if (p) |x| x.ping_sent != 0 and x.node.ip.eql(from_ip) and x.node.udp == from_port else false;
         if (!known_ep) {
-            if (!self.opts.accept_unsolicited) {
+            if (!self.opts.accept_unsolicited and !self.listening()) {
+                self.stats.unsolicited += 1;
+                return;
+            }
+            // A listener still never talks to private / loopback / our own endpoints.
+            const from_node: Node = .{ .ip = from_ip, .udp = from_port, .tcp = 0, .id = d.sender };
+            if (!self.contactable(&from_node)) {
                 self.stats.unsolicited += 1;
                 return;
             }
@@ -245,7 +347,10 @@ pub const Service = struct {
                 peer.pong_at = now;
                 peer.enr_seq = x.enr_seq;
                 self.stats.pongs += 1;
-                if (self.external_ip == null and x.to.ip.len == 4 and x.to.ip.isPublicV4()) self.external_ip = x.to.ip;
+                if (self.external_ip == null and x.to.ip.len == 4 and x.to.ip.isPublicV4()) {
+                    self.external_ip = x.to.ip;
+                    self.refreshEnr();
+                }
             },
             .find_node => |x| {
                 if (!peer.bonded()) return error.NotBonded;
@@ -494,4 +599,66 @@ test "unsolicited packets are ignored by an outbound-only service" {
     try c.ping(&nid);
     try testing.expectEqual(@as(u64, 0), c.stats.pkts_out);
     try testing.expectEqual(@as(usize, 0), c.table.len());
+}
+
+test "listening: the ENR advertises tcp/udp (+ eth) only when listening; unsolicited discovery answered on the same port, public sources only" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const lo: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    // Outbound only: no endpoint in the record.
+    var plain = try Service.init(gpa, io, @splat(0x71), lo, .{ .allow_private = true });
+    defer plain.deinit();
+    const r0 = try enr.decode(plain.our_enr);
+    try testing.expect(r0.tcp == null and r0.udp == null and r0.ip4 == null and r0.eth == null);
+    // Listening on TCP 30399 (the UDP socket is the discovery port).
+    const fid: @import("forkid.zig").ForkId = .{ .hash = .{ 0x23, 0xaa, 0x13, 0x51 }, .next = 1_762_955_544 };
+    var a = try Service.init(gpa, io, @splat(0x72), lo, .{ .allow_private = true, .listen_tcp = 30399, .enr_eth = fid });
+    defer a.deinit();
+    const r1 = try enr.decode(a.our_enr);
+    try testing.expectEqual(@as(?u16, 30399), r1.tcp);
+    try testing.expectEqual(@as(?u16, a.localPort()), r1.udp);
+    try testing.expectEqual(fid, r1.eth.?);
+    try testing.expect(r1.ip4 == null); // external address not known yet
+    // The external address (from a Pong) goes into a new record.
+    a.external_ip = .v4(.{ 203, 0, 113, 7 });
+    a.refreshEnr();
+    const r2 = try enr.decode(a.our_enr);
+    try testing.expectEqual([4]u8{ 203, 0, 113, 7 }, r2.ip4.?);
+    try testing.expectEqual(@as(u64, 2), r2.seq);
+    a.external_ip = null;
+    // B (never pinged by A) pings A, bonds, asks for A's ENR: all answered on A's port.
+    var b = try Service.init(gpa, io, @splat(0x73), lo, .{ .allow_private = true });
+    defer b.deinit();
+    const aid = (try b.addNode(.{ .ip = .v4(.{ 127, 0, 0, 1 }), .udp = a.localPort(), .tcp = 0, .id = a.pubkey }, false)).?;
+    try b.ping(&aid);
+    var i: usize = 0;
+    while (i < 20 and !b.peers.getPtr(aid).?.bonded()) : (i += 1) {
+        try a.pollUntil(a.nowMs() + 30);
+        try b.pollUntil(b.nowMs() + 30);
+    }
+    try testing.expect(b.peers.getPtr(aid).?.bonded());
+    try testing.expect(a.stats.pings_answered >= 1);
+    // A pinged B back (bonding both ways), so B answers it; let B ask for A's record.
+    i = 0;
+    while (i < 10) : (i += 1) {
+        try a.pollUntil(a.nowMs() + 20);
+        try b.pollUntil(b.nowMs() + 20);
+    }
+    try b.requestEnr(&aid);
+    i = 0;
+    while (i < 20 and b.peers.getPtr(aid).?.enr == null) : (i += 1) {
+        try a.pollUntil(a.nowMs() + 30);
+        try b.pollUntil(b.nowMs() + 30);
+    }
+    const got = b.peers.getPtr(aid).?.enr.?;
+    try testing.expectEqual(@as(?u16, 30399), got.tcp);
+    try testing.expectEqual(@as(?u16, a.localPort()), got.udp);
+    // A listener without allow_private ignores loopback sources.
+    var c = try Service.init(gpa, io, @splat(0x74), lo, .{ .listen_tcp = 30398 });
+    defer c.deinit();
+    const cid = (try b.addNode(.{ .ip = .v4(.{ 127, 0, 0, 1 }), .udp = c.localPort(), .tcp = 0, .id = c.pubkey }, false)).?;
+    try b.ping(&cid);
+    try c.pollUntil(c.nowMs() + 200);
+    try testing.expectEqual(@as(u64, 1), c.stats.unsolicited);
+    try testing.expectEqual(@as(u64, 0), c.stats.pkts_out);
 }

@@ -146,6 +146,12 @@ pub const Peer = struct {
     requests_answered: u32 = 0,
     gossip_skipped: u32 = 0,
     disconnect_reason: ?proto.DisconnectReason = null,
+    /// TCP port we announce in Hello (our listener; 0 = not listening).
+    our_listen_port: u16 = 0,
+    /// The peer's Hello `listen_port` (its own listener, 0 = none).
+    listen_port: u16 = 0,
+    /// The peer dialled us (`acceptStream`).
+    inbound: bool = false,
 
     /// TCP connect + RLPx handshake. The returned peer is heap-allocated (the connection keeps
     /// pointers into it); `close` frees it.
@@ -164,6 +170,44 @@ pub const Peer = struct {
         errdefer gpa.destroy(self);
         try self.begin(gpa, io, stream, remote, sk, timeout_ms);
         return self;
+    }
+
+    /// Listen side: the RLPx recipient handshake on an accepted stream (owned by the peer from
+    /// here on, closed on failure too). The remote key is learnt from the auth message; every
+    /// read is bounded by `timeout_ms`.
+    pub fn acceptStream(gpa: Allocator, io: Io, stream: Io.net.Stream, sk: secp.SecretKey, timeout_ms: i64) !*Peer {
+        const self = gpa.create(Peer) catch |e| {
+            stream.close(io);
+            return e;
+        };
+        self.init0(gpa, io, stream, undefined, timeout_ms);
+        self.inbound = true;
+        self.conn = Conn.accept(gpa, io, &self.tr.interface, &self.sw.interface, sk) catch |e| {
+            stream.close(io);
+            gpa.destroy(self);
+            return e;
+        };
+        self.remote = self.conn.remote_pub;
+        return self;
+    }
+
+    fn init0(self: *Peer, gpa: Allocator, io: Io, stream: Io.net.Stream, remote: secp.PublicKey, timeout_ms: i64) void {
+        var seed: [8]u8 = undefined;
+        io.random(&seed); // request ids only (not secret)
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .stream = stream,
+            .tr = undefined,
+            .sw = undefined,
+            .conn = undefined,
+            .remote = remote,
+            .next_id = std.mem.readInt(u64, &seed, .little) >> 16,
+            .timeout_ms = timeout_ms,
+        };
+        self.tr = .init(io, self.stream, &self.rbuf);
+        self.sw = self.stream.writer(io, &self.wbuf);
+        self.tr.setTimeout(timeout_ms);
     }
 
     fn begin(self: *Peer, gpa: Allocator, io: Io, stream: Io.net.Stream, remote: secp.PublicKey, sk: secp.SecretKey, timeout_ms: i64) !void {
@@ -216,7 +260,7 @@ pub const Peer = struct {
     /// Hello exchange (copies the peer's client id and caps), eth version negotiation.
     pub fn hello(self: *Peer, client_id: []const u8, our_pub: secp.PublicKey) !void {
         const ours: []const proto.Cap = if (self.want_snap) &our_caps_snap else &our_caps;
-        const h = try proto.encodeHello(self.gpa, .{ .version = proto.p2p_version, .client_id = client_id, .caps = ours, .listen_port = 0, .id = our_pub });
+        const h = try proto.encodeHello(self.gpa, .{ .version = proto.p2p_version, .client_id = client_id, .caps = ours, .listen_port = self.our_listen_port, .id = our_pub });
         defer self.gpa.free(h);
         try self.conn.write(proto.MsgId.hello, h);
         self.tr.setTimeout(self.timeout_ms);
@@ -229,6 +273,7 @@ pub const Peer = struct {
         var caps_tmp: [proto.max_caps]proto.Cap = undefined;
         const ph = try proto.decodeHello(m.payload, &caps_tmp);
         if (!std.mem.eql(u8, &ph.id, &self.remote)) return error.UnexpectedIdentity;
+        self.listen_port = std.math.cast(u16, ph.listen_port) orelse 0;
         const n = @min(ph.client_id.len, self.client_id_buf.len);
         @memcpy(self.client_id_buf[0..n], ph.client_id[0..n]);
         self.client_id = self.client_id_buf[0..n];

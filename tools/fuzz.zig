@@ -238,6 +238,7 @@ fn usage() noreturn {
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+    targets.global_io = io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 2) usage();

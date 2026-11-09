@@ -81,6 +81,10 @@ pub const Config = struct {
     metrics: ?Io.net.IpAddress = null,
     allow_non_loopback: bool = false,
     p2p: bool = true,
+    /// devp2p TCP listener + discv4 UDP on the same port (`--p2p.listen`); null = outbound only.
+    p2p_listen: ?Io.net.IpAddress = null,
+    /// eth/68 tx gossip into / out of the node's pool (`--txgossip`).
+    tx_gossip: bool = true,
     max_peers: u32 = 10,
     max_dialing: u32 = 8,
     max_dials: u32 = 600,
@@ -381,6 +385,19 @@ const MetricsCtx = struct {
             try metrics.counter(w, "zest_p2p_tcp_in_bytes_total", "devp2p bytes received.", st.bytes_in);
             try metrics.counter(w, "zest_p2p_tcp_out_bytes_total", "devp2p bytes sent.", st.bytes_out);
             try metrics.counter(w, "zest_p2p_served_requests_total", "GetBlockHeaders/Bodies/Receipts answered.", st.served[0] + st.served[1] + st.served[2]);
+            try metrics.gauge(w, "zest_p2p_inbound_peers", "Established inbound sessions.", mg.inboundCounts().established);
+            try metrics.counter(w, "zest_p2p_inbound_accepted_total", "TCP connections accepted.", st.accepted);
+            try metrics.counter(w, "zest_p2p_snap_served_total", "snap/1 requests answered from the state.", st.snap_served);
+            if (mg.gossip) |g| {
+                const gs = g.statsCopy();
+                try metrics.counter(w, "zest_txgossip_announced_hashes_total", "Tx hashes announced to us.", gs.ann_hashes_in);
+                try metrics.counter(w, "zest_txgossip_fetched_total", "Txs delivered by PooledTransactions.", gs.delivered);
+                try metrics.counter(w, "zest_txgossip_broadcast_in_total", "Txs received in Transactions messages.", gs.txs_in);
+                try metrics.counter(w, "zest_txgossip_added_total", "Received txs the pool accepted.", gs.added);
+                try metrics.counter(w, "zest_txgossip_rejected_total", "Received txs the pool rejected.", gs.rejected);
+                try metrics.counter(w, "zest_txgossip_announced_out_total", "Tx hashes we announced.", gs.ann_hashes_out);
+                try metrics.counter(w, "zest_txgossip_served_txs_total", "Txs served by GetPooledTransactions.", gs.serve_txs);
+            }
         } else try metrics.gauge(w, "zest_p2p_peers", "Established devp2p sessions.", 0);
         const n = m.o.node;
         try metrics.counter(w, "zest_engine_new_payload_total", "engine_newPayload calls.", n.stats.new_payload);
@@ -418,6 +435,69 @@ const MetricsCtx = struct {
 fn nowMs(io: Io) i64 {
     return @intCast(@divFloor(Io.Clock.awake.now(io).nanoseconds, std.time.ns_per_ms));
 }
+
+/// The node's tx pool behind the gossip (`p2p/txgossip.zig` `TxPool`): every received tx is
+/// validated by `Pool.add` against the head state under the node lock, exactly like
+/// `eth_sendRawTransaction`; pooled ones are announced to `newPendingTransactions`
+/// subscribers (`subs.pendingTx`, flushed by `leave`). Lookups take the bare mutex (no state
+/// reads, no LMDB transaction).
+pub const NodeTxPool = struct {
+    node: *engine.Node,
+    gossip: ?*p2p.txgossip.Gossip = null,
+
+    pub fn iface(self: *NodeTxPool) p2p.txgossip.TxPool {
+        return .{ .ptr = self, .vt = &.{ .has = has, .add = add, .get = get, .pending = pending } };
+    }
+
+    fn has(ptr: *anyopaque, h: *const Hash) bool {
+        const self: *NodeTxPool = @ptrCast(@alignCast(ptr));
+        const n = self.node;
+        n.mutex.lockUncancelable(n.io);
+        defer n.mutex.unlock(n.io);
+        return n.pool.get(h.*) != null;
+    }
+
+    fn add(ptr: *anyopaque, raw: []const u8) p2p.txgossip.AddOutcome {
+        const self: *NodeTxPool = @ptrCast(@alignCast(ptr));
+        const n = self.node;
+        n.enter();
+        defer n.leave();
+        const head = n.tree.header(n.tree.head).?.*;
+        const cfg = n.spec.configAt(head.timestamp) orelse return .{ .result = .rejected, .reason = "fork of the head not supported" };
+        n.tree.checkout(n.tree.head) catch return .{ .result = .rejected, .reason = "state unavailable" };
+        const r = p2p.txpool.outcome(n.pool.add(n.st, &cfg, &head, raw));
+        if (r.result == .added) {
+            n.stats.txs_added += 1;
+            n.subs.pendingTx(r.hash);
+        }
+        return r;
+    }
+
+    fn get(ptr: *anyopaque, ar: Allocator, h: *const Hash) ?[]const u8 {
+        const self: *NodeTxPool = @ptrCast(@alignCast(ptr));
+        const n = self.node;
+        n.mutex.lockUncancelable(n.io);
+        defer n.mutex.unlock(n.io);
+        const e = n.pool.get(h.*) orelse return null;
+        return p2p.txpool.wireForm(ar, e);
+    }
+
+    fn pending(ptr: *anyopaque, out: []p2p.txgossip.TxInfo) usize {
+        const self: *NodeTxPool = @ptrCast(@alignCast(ptr));
+        const n = self.node;
+        n.mutex.lockUncancelable(n.io);
+        defer n.mutex.unlock(n.io);
+        return p2p.txpool.pendingInfos(&n.pool, out);
+    }
+
+    /// `engine.Node.on_local_tx` (node lock held): a tx from `eth_sendRawTransaction` → peers.
+    pub fn onLocalTx(ctx: *anyopaque, n: *engine.Node, h: Hash) void {
+        const self: *NodeTxPool = @ptrCast(@alignCast(ctx));
+        const g = self.gossip orelse return;
+        const e = n.pool.get(h) orelse return;
+        g.propagate(p2p.txpool.infoOf(h, e));
+    }
+};
 
 /// Run the node until SIGINT / SIGTERM. Returns the process exit code.
 pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
@@ -477,15 +557,17 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
         log.info("WebSocket RPC listening", .{ .addr = a, .port = ws_srv.?.port, .debug = cfg.ws_api.debug });
     }
 
-    // devp2p: outbound only.
+    // devp2p: dials out; listens only with --p2p.listen.
     var mgr: ?*peers.Manager = null;
     var disc_state: ?discovery.Discovery = null;
+    var ntp: NodeTxPool = .{ .node = node };
+    var snap_srv: p2p.snapserve.DiskServer = .{ .db = &o.db };
     const p2p_on = cfg.p2p and cfg.chain.net != null;
     if (cfg.p2p and cfg.chain.net == null) log.warn("p2p off: no devp2p network known for this chain", .{ .chain = cfg.chain.name });
     if (p2p_on) {
         const sk = try p2p.secp.generateSecretKey(io);
         const head_n = (publ.get().head orelse unreachable).number;
-        mgr = try peers.Manager.init(gpa, io, .{
+        mgr = peers.Manager.init(gpa, io, .{
             .net = cfg.chain.net.?,
             .sk = sk,
             .client_id = "zest/v0.5.0",
@@ -495,7 +577,20 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
             .need_from = head_n + 1,
             .need_to = head_n + 1,
             .provider = if (cfg.serve) publ.provider() else null,
-        });
+            .snap = cfg.serve,
+            .snap_server = if (cfg.serve) snap_srv.server() else null,
+            .listen = cfg.p2p_listen,
+            .txpool = if (cfg.tx_gossip) ntp.iface() else null,
+        }) catch |e| {
+            log.err("p2p start failed", .{ .listen = cfg.p2p_listen, .err = e });
+            return 1;
+        };
+        if (mgr.?.gossip) |g| {
+            ntp.gossip = g;
+            node.enter();
+            node.on_local_tx = .{ .ctx = &ntp, .f = NodeTxPool.onLocalTx };
+            node.leave();
+        }
         for (cfg.extra_bootnodes) |b| _ = mgr.?.addCandidate(b, 0);
         if (cfg.enrs_path) |path| {
             const text = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20)) catch |e| blk: {
@@ -508,14 +603,28 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
             }
         }
         disc_state = .{ .gpa = gpa, .io = io, .sk = sk, .mgr = mgr.?, .schedule = cfg.chain.net.?.schedule, .bootnodes = cfg.chain.bootnodes };
+        if (cfg.p2p_listen) |la| {
+            // discv4 on the same port (UDP), advertising it + the TCP port in the ENR.
+            var ua = la;
+            ua.setPort(mgr.?.listen_port);
+            disc_state.?.bind = ua;
+            disc_state.?.listen_tcp = mgr.?.listen_port;
+            const h = publ.get().head.?;
+            disc_state.?.enr_eth = p2p.forkid.forkId(cfg.chain.net.?.schedule, h.number, h.time);
+        }
         try disc_state.?.start();
-        log.info("p2p started", .{ .max_peers = cfg.max_peers, .max_dials = cfg.max_dials, .serve = cfg.serve, .listen = "none (outbound only)" });
+        if (cfg.p2p_listen != null) {
+            log.info("p2p started", .{ .max_peers = cfg.max_peers, .max_inbound = mgr.?.maxInbound(), .max_dials = cfg.max_dials, .serve = cfg.serve, .tx_gossip = cfg.tx_gossip, .listen_port = mgr.?.listen_port });
+        } else log.info("p2p started", .{ .max_peers = cfg.max_peers, .max_dials = cfg.max_dials, .serve = cfg.serve, .tx_gossip = cfg.tx_gossip, .listen = "none (outbound only)" });
     } else {
         // The driver still needs a manager to wait on: one with no candidates never dials.
         mgr = try peers.Manager.init(gpa, io, .{ .net = cfg.chain.net orelse .{ .network_id = 0, .schedule = &p2p.hoodi.schedule, .genesis_td = 0 }, .sk = @splat(1), .max_dial_attempts = 0 });
     }
     defer {
         mgr.?.stop();
+        node.enter();
+        node.on_local_tx = null; // the gossip goes with the manager
+        node.leave();
         mgr.?.deinit();
     }
     defer if (disc_state) |*d| d.stop();
@@ -577,7 +686,11 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
             last_ms = now;
             const c = mgr.?.counts();
             const ps = pl.snapshot();
-            log.info("status", .{ .head = h.number, .hash = h.hash, .finalized = p.finalized, .rate = rate, .peers = c.established, .dialing = c.dialing, .dials = mgr.?.stats.attempts, .sync = drv.getState(), .target = node.sync_highest.load(.monotonic), .queue = ps.queued, .pending = p.pending, .pool = p.pool });
+            log.info("status", .{ .head = h.number, .hash = h.hash, .finalized = p.finalized, .rate = rate, .peers = c.established, .inbound = mgr.?.inboundCounts().established, .dialing = c.dialing, .dials = mgr.?.stats.attempts, .sync = drv.getState(), .target = node.sync_highest.load(.monotonic), .queue = ps.queued, .pending = p.pending, .pool = p.pool });
+            if (mgr.?.gossip) |g| {
+                const gs = g.statsCopy();
+                log.info("txgossip", .{ .ann_in = gs.ann_hashes_in, .ann_new = gs.ann_new, .fetch_reqs = gs.fetch_requests, .fetched = gs.delivered, .not_delivered = gs.not_delivered, .fetch_timeouts = gs.fetch_timeouts, .bcast_in = gs.txs_in, .added = gs.added, .blobs = gs.added_blobs, .known = gs.known, .rejected = gs.rejected, .fault = gs.rejected_fault, .breaches = gs.breaches, .ann_out = gs.ann_hashes_out, .bcast_out = gs.txs_out, .served_reqs = gs.serve_requests, .served_txs = gs.serve_txs, .tracked = g.trackedCount() });
+            }
         }
     }
 
@@ -594,7 +707,19 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
     drv_up = false;
     if (disc_state) |*d| d.stop();
     mgr.?.stop();
-    log.info("p2p stopped", .{ .dials = mgr.?.stats.attempts, .sessions = mgr.?.stats.established_total });
+    log.info("p2p stopped", .{ .dials = mgr.?.stats.attempts, .sessions = mgr.?.stats.established_total, .inbound_accepted = mgr.?.stats.accepted, .snap_served = mgr.?.stats.snap_served, .tx_breaches = mgr.?.stats.tx_breaches, .bad_txs = mgr.?.stats.bad_txs, .lt_1min = mgr.?.stats.sessions_by_len[0], .min_1_5 = mgr.?.stats.sessions_by_len[1], .ge_5min = mgr.?.stats.sessions_by_len[2], .longest_s = @divFloor(mgr.?.stats.longest_session_ms, 1000) });
+    if (mgr.?.gossip) |g| {
+        var ra = std.heap.ArenaAllocator.init(gpa);
+        defer ra.deinit();
+        const rs = g.reasonCounts(ra.allocator()) catch &.{};
+        for (rs) |r| log.info("txgossip rejected", .{ .reason = r.reason, .n = r.n });
+    }
+    {
+        var buf: [256]u8 = undefined;
+        var fw = std.Io.Writer.fixed(&buf);
+        for (mgr.?.stats.dc_session, 0..) |n, i| if (n > 0) fw.print("{s}={d} ", .{ @tagName(@as(p2p.proto.DisconnectReason, @enumFromInt(i))), n }) catch {};
+        log.info("p2p disconnects from peers in session", .{ .reasons = fw.buffered() });
+    }
     pl.stop(); // the block in execution is committed; queued ones are dropped
     if (msrv) |s| s.stop();
     msrv = null;

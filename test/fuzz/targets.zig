@@ -29,6 +29,10 @@ pub fn stat(i: usize, name: []const u8) void {
     stat_names[i] = name;
 }
 
+/// The driver's `std.Io` (set by `tools/fuzz.zig` main; targets that need clocks / mutexes,
+/// e.g. `txgossip`'s state machine, skip that part when it is null).
+pub var global_io: ?std.Io = null;
+
 pub const Ctx = struct {
     /// Leak-checked allocator (the driver verifies it is empty after each input).
     gpa: Allocator,
