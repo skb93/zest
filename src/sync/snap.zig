@@ -82,6 +82,19 @@ pub const Options = struct {
     /// End a heal round (apply + commit, then continue from the root) after this many healed
     /// slots / deletes, so a round's changes stay well inside the memory cap.
     heal_round_items: u64 = 3_000_000,
+    /// Healing re-downloads a storage trie with GetStorageRanges (range proofs against the
+    /// pivot's storage root, written with the snapshot writer, records rebuilt) instead of
+    /// walking it with GetTrieNodes when the local trie is empty, or once its walk has fetched
+    /// more than max(`heal_range_min_nodes`, local slots / `heal_range_ratio`) nodes — the diff
+    /// is then not small. Rationale (mainnet 11-08): a GetTrieNodes walk heals ~8 k nodes/s
+    /// (~12 k slots/s), GetStorageRanges deliver ~145 k slots/s, so one trie node costs about
+    /// as much as 16–18 range slots. false = node by node only (the 7e behaviour).
+    heal_ranges: bool = true,
+    heal_range_min_nodes: u64 = 64,
+    heal_range_ratio: u64 = 16,
+    /// A heal round also ends after this many slots written by range re-downloads (they sit in
+    /// the round's open write transaction until its commit).
+    heal_round_range_slots: u64 = 20_000_000,
     max_ms: i64 = 3600_000,
     verbose: bool = false,
     /// Stop request (e.g. SIGTERM): checked wherever the deadline is; the phase returns
@@ -129,6 +142,21 @@ pub const Stats = struct {
     heal_accounts: u64 = 0,
     heal_slots: u64 = 0,
     heal_deletes: u64 = 0,
+    /// Download: storage tasks of older roots whose lists failed, re-targeted to the current
+    /// root (one-account AccountRange `refreshes` → the account's current storage root).
+    refreshes: u64 = 0,
+    retargeted: u64 = 0,
+    /// Healing: storage tries re-downloaded with ranges (started / completed / continued from
+    /// an earlier round), slots written that way, completed tries whose rebuilt root ≠ target.
+    heal_ranged: u64 = 0,
+    heal_ranged_done: u64 = 0,
+    heal_ranged_resumed: u64 = 0,
+    heal_range_slots: u64 = 0,
+    heal_range_mismatch: u64 = 0,
+    /// Largest number of healed slots / deletes held in memory by one round, and of slots
+    /// written by range re-downloads in one round (the memory bounds).
+    max_round_items: u64 = 0,
+    max_round_range_slots: u64 = 0,
     build_ms: i64 = 0,
     heal_ms: i64 = 0,
     last_bad: ?anyerror = null,
@@ -162,8 +190,19 @@ const Inflight = struct {
         codes: []Hash, // owned
         header: u64,
         trie: []HealReq, // owned
+        refresh: Hash, // account (one-account AccountRange)
     },
 };
+
+/// A storage trie being re-downloaded with ranges during healing: the account's (pivot)
+/// value, the number of its tasks not finished yet; `root` once every range is in.
+const Ranged = struct { account: statedb.Account, tasks: u32, done: bool = false, root: Hash = undefined };
+
+/// A storage trie being walked node by node during healing, and when to switch to ranges.
+const WalkBudget = struct { nodes: u64 = 0, limit: u64, account: statedb.Account };
+
+/// The current storage root of an account under `root` (from a refresh).
+const Refreshed = struct { root: Hash, sroot: Hash };
 
 const HealReq = struct { storage: ?Hash, path: []const u8, hash: Hash };
 
@@ -218,6 +257,20 @@ pub const Syncer = struct {
     heal_ar: std.heap.ArenaAllocator,
     heal_changes: std.AutoArrayHashMapUnmanaged(Hash, HealAcct) = .empty,
     heal_codes: std.ArrayList(Hash) = .empty,
+    /// In the heal phase (storage tasks are heal range tasks: meta `snap/hr/…`).
+    healing: bool = false,
+    heal_ranged: std.AutoArrayHashMapUnmanaged(Hash, Ranged) = .empty,
+    heal_walk: std.AutoHashMapUnmanaged(Hash, WalkBudget) = .empty,
+    /// Range tasks of tries not finished when a round ended: continued (re-targeted to the
+    /// pivot's storage root) when the next walk reaches their account's leaf.
+    heal_left: std.ArrayList(StTask) = .empty,
+    heal_left_accts: std.AutoHashMapUnmanaged(Hash, void) = .empty,
+    heal_toggle: bool = false,
+    // download: older-root storage tasks waiting for their account's current storage root
+    parked: std.ArrayList(StTask) = .empty,
+    refresh_q: std.ArrayList(Hash) = .empty,
+    refresh_set: std.AutoHashMapUnmanaged(Hash, void) = .empty,
+    refreshed: std.AutoHashMapUnmanaged(Hash, Refreshed) = .empty,
 
     const HealAcct = struct {
         account: ?statedb.Account, // null = delete
@@ -244,6 +297,14 @@ pub const Syncer = struct {
         s.heal_queue.deinit(s.gpa);
         s.heal_codes.deinit(s.gpa);
         s.heal_ar.deinit();
+        s.heal_ranged.deinit(s.gpa);
+        s.heal_walk.deinit(s.gpa);
+        s.heal_left.deinit(s.gpa);
+        s.heal_left_accts.deinit(s.gpa);
+        s.parked.deinit(s.gpa);
+        s.refresh_q.deinit(s.gpa);
+        s.refresh_set.deinit(s.gpa);
+        s.refreshed.deinit(s.gpa);
     }
 
     fn freeKind(s: *Syncer, f: *const Inflight) void {
@@ -278,6 +339,7 @@ pub const Syncer = struct {
     const meta_pivot = "snap/pivot";
     const meta_tasks = "snap/tasks";
     const meta_st = "snap/st/"; // ‖ acct ‖ lo → sroot ‖ from ‖ hi ‖ whole
+    const meta_hr = "snap/hr/"; // the same for heal range tasks (after the records were built)
     const meta_code = "snap/code/"; // ‖ hash
 
     fn saveProgress(s: *Syncer) !void {
@@ -298,8 +360,8 @@ pub const Syncer = struct {
         try t.put(s.db.meta, meta_tasks, &tv, 0);
     }
 
-    fn stKey(buf: *[8 + 64]u8, x: *const StTask) []const u8 {
-        @memcpy(buf[0..8], meta_st);
+    fn stKey(s: *const Syncer, buf: *[8 + 64]u8, x: *const StTask) []const u8 {
+        @memcpy(buf[0..8], if (s.healing) meta_hr else meta_st);
         buf[8..40].* = x.acct;
         buf[40..72].* = x.lo;
         return buf;
@@ -313,13 +375,13 @@ pub const Syncer = struct {
         v[32..64].* = x.from;
         v[64..96].* = x.hi;
         v[96] = @intFromBool(x.whole);
-        try t.put(s.db.meta, stKey(&k, x), &v, 0);
+        try t.put(s.db.meta, s.stKey(&k, x), &v, 0);
     }
 
     fn delStTask(s: *Syncer, x: *const StTask) !void {
         const t = try s.db.writeTxn();
         var k: [72]u8 = undefined;
-        _ = try t.del(s.db.meta, stKey(&k, x), null);
+        _ = try t.del(s.db.meta, s.stKey(&k, x), null);
     }
 
     fn putCodeTask(s: *Syncer, h: *const Hash, add: bool) !void {
@@ -345,8 +407,13 @@ pub const Syncer = struct {
         // 11-09) skipped every saved code task, so a resumed run never fetched them.
         var it = try c.get(.set_range, "snap/", null);
         while (it) |kv| : (it = try c.get(.next, null, null)) {
-            if (std.mem.startsWith(u8, kv.key, meta_st) and kv.key.len == 72 and kv.val.len == 97) {
-                try s.storage.append(s.gpa, .{ .acct = kv.key[8..40].*, .lo = kv.key[40..72].*, .sroot = kv.val[0..32].*, .from = kv.val[32..64].*, .hi = kv.val[64..96].*, .whole = kv.val[96] != 0 });
+            const hr = std.mem.startsWith(u8, kv.key, meta_hr);
+            if ((hr or std.mem.startsWith(u8, kv.key, meta_st)) and kv.key.len == 72 and kv.val.len == 97) {
+                const x: StTask = .{ .acct = kv.key[8..40].*, .lo = kv.key[40..72].*, .sroot = kv.val[0..32].*, .from = kv.val[32..64].*, .hi = kv.val[64..96].*, .whole = kv.val[96] != 0 };
+                if (hr) {
+                    try s.heal_left.append(s.gpa, x);
+                    try s.heal_left_accts.put(s.gpa, x.acct, {});
+                } else try s.storage.append(s.gpa, x);
             } else if (std.mem.startsWith(u8, kv.key, meta_code) and kv.key.len == 42) {
                 const h = kv.key[10..42].*;
                 try s.codes.append(s.gpa, h);
@@ -592,7 +659,7 @@ pub const Syncer = struct {
 
     fn rangesDone(s: *const Syncer) bool {
         for (s.tasks) |t| if (!t.done) return false;
-        return s.storage.items.len == 0 and s.codes.items.len == 0 and s.inflight.count() == 0;
+        return s.storage.items.len == 0 and s.codes.items.len == 0 and s.inflight.count() == 0 and s.parked.items.len == 0 and s.refresh_q.items.len == 0;
     }
 
     /// Phase 2–3. Returns when every range is downloaded (or on timeout).
@@ -710,37 +777,13 @@ pub const Syncer = struct {
                 f.kind = .{ .codes = hs };
                 req = .{ .byte_codes = .{ .hashes = hs, .bytes = s.opts.code_bytes } };
                 s.st.code_reqs += 1;
+            } else if (s.refresh_q.items.len > 0) {
+                const a = s.refresh_q.pop().?;
+                f.kind = .{ .refresh = a };
+                req = .{ .account_range = .{ .root = p.root, .origin = a, .limit = a, .bytes = 4096 } };
+                s.st.refreshes += 1;
             } else if (s.storage.items.len > 0 and (s.storage.items.len >= s.opts.storage_batch or s.allAccountsBusyOrDone() or !s.storage.items[s.storage.items.len - 1].whole)) {
-                const last = s.storage.items[s.storage.items.len - 1];
-                var batch: []StTask = undefined;
-                if (!last.whole) {
-                    batch = try s.gpa.dupe(StTask, &.{last});
-                    s.storage.items.len -= 1;
-                } else {
-                    var n: usize = 0;
-                    while (n < @min(s.storage.items.len, if (last.solo) 1 else s.opts.storage_batch)) : (n += 1) {
-                        const y = s.storage.items[s.storage.items.len - 1 - n];
-                        if (!y.whole or (n > 0 and y.solo)) break;
-                    }
-                    if (n == 0) n = 1;
-                    batch = try s.gpa.dupe(StTask, s.storage.items[s.storage.items.len - n ..]);
-                    s.storage.items.len -= n;
-                }
-                const accts = try s.gpa.alloc(Hash, batch.len);
-                defer s.gpa.free(accts);
-                for (batch, accts) |b, *a| a.* = b.acct;
-                f.kind = .{ .storage = batch };
-                const big = !batch[0].whole;
-                req = .{ .storage_ranges = .{ .root = p.root, .accounts = accts, .origin = if (big) &batch[0].lo else &.{}, .limit = if (big) &batch[0].hi else &.{}, .bytes = s.opts.storage_bytes } };
-                s.st.storage_reqs += 1;
-                if (!s.mgr.submit(pi.slot, pi.gen, tag, .{ .snap = req })) {
-                    try s.storage.appendSlice(s.gpa, batch);
-                    s.gpa.free(batch);
-                    continue;
-                }
-                s.next_tag += 1;
-                try s.inflight.put(s.gpa, tag, f);
-                s.noteInflight(pi.slot);
+                _ = try s.submitStorage(pi, p.root, tag, &f);
                 continue;
             } else if (s.freeAccountTask()) |ti| {
                 s.tasks[ti].busy = true;
@@ -757,6 +800,43 @@ pub const Syncer = struct {
             try s.inflight.put(s.gpa, tag, f);
             s.noteInflight(pi.slot);
         }
+    }
+
+    /// Send the next storage batch to `pi` (a chunk of a large trie alone, else up to
+    /// `storage_batch` whole tries; a `solo` task alone). false: the manager refused it (the
+    /// tasks are back in the queue).
+    fn submitStorage(s: *Syncer, pi: peers.PeerInfo, root: Hash, tag: u64, f: *Inflight) !bool {
+        const last = s.storage.items[s.storage.items.len - 1];
+        var batch: []StTask = undefined;
+        if (!last.whole) {
+            batch = try s.gpa.dupe(StTask, &.{last});
+            s.storage.items.len -= 1;
+        } else {
+            var n: usize = 0;
+            while (n < @min(s.storage.items.len, if (last.solo) 1 else s.opts.storage_batch)) : (n += 1) {
+                const y = s.storage.items[s.storage.items.len - 1 - n];
+                if (!y.whole or (n > 0 and y.solo)) break;
+            }
+            if (n == 0) n = 1;
+            batch = try s.gpa.dupe(StTask, s.storage.items[s.storage.items.len - n ..]);
+            s.storage.items.len -= n;
+        }
+        const accts = try s.gpa.alloc(Hash, batch.len);
+        defer s.gpa.free(accts);
+        for (batch, accts) |b, *a| a.* = b.acct;
+        f.kind = .{ .storage = batch };
+        const big = !batch[0].whole;
+        const req: snapw.Request = .{ .storage_ranges = .{ .root = root, .accounts = accts, .origin = if (big) &batch[0].lo else &.{}, .limit = if (big) &batch[0].hi else &.{}, .bytes = s.opts.storage_bytes } };
+        s.st.storage_reqs += 1;
+        if (!s.mgr.submit(pi.slot, pi.gen, tag, .{ .snap = req })) {
+            try s.storage.appendSlice(s.gpa, batch);
+            s.gpa.free(batch);
+            return false;
+        }
+        s.next_tag += 1;
+        try s.inflight.put(s.gpa, tag, f.*);
+        s.noteInflight(pi.slot);
+        return true;
     }
 
     fn allAccountsBusyOrDone(s: *const Syncer) bool {
@@ -776,6 +856,7 @@ pub const Syncer = struct {
             .codes => |b| s.codes.appendSlice(s.gpa, b) catch {},
             .header => {},
             .trie => |b| for (b) |r| s.heal_queue.append(s.gpa, .{ .storage = r.storage, .path = r.path, .ref = .{ .hash = r.hash } }) catch {},
+            .refresh => |a| s.refresh_q.append(s.gpa, a) catch {},
         }
     }
 
@@ -827,7 +908,7 @@ pub const Syncer = struct {
                         // (mainnet 11-08: empty after 2–8 s while it serves the root; a missing root is answered
                         // at once): only a quick empty trie answer counts.
                         const quick = ok.latency_ms < s.opts.stale_trie_ms;
-                        if ((f.kind == .account or (f.kind == .trie and quick)) and current) s.stale.put(s.gpa, f.key, {}) catch {};
+                        if ((f.kind == .account or f.kind == .refresh or (f.kind == .trie and quick)) and current) s.stale.put(s.gpa, f.key, {}) catch {};
                         if (f.kind != .storage) s.requeue(&f);
                     },
                     .bad => {
@@ -847,6 +928,7 @@ pub const Syncer = struct {
             .storage => |b| return s.onStorage(ar, f, b, payload),
             .codes => |b| return s.onCodes(ar, b, payload),
             .trie => |b| return s.onTrieNodes(ar, b, payload),
+            .refresh => |a| return s.onRefresh(ar, f, a, payload),
             .header => return .good,
         }
     }
@@ -906,7 +988,7 @@ pub const Syncer = struct {
                     try s.storage.append(s.gpa, x);
                     current += 1;
                 } else if (batch.len == 1) {
-                    try s.dropStale(&x);
+                    try s.staleTask(x);
                 } else {
                     var y = x;
                     y.solo = true;
@@ -932,10 +1014,8 @@ pub const Syncer = struct {
             const first: Hash = x.lo;
             const res = rangeproof.verify(ar, x.sroot, first, sl.hashes, sl.values, proof) catch |e| {
                 if (!std.mem.eql(u8, &x.from, &f.root)) {
-                    try s.dropStale(&x);
                     if (batch.len > 1) {
-                        // Ambiguous: undo the drop, retry it alone, requeue the rest.
-                        s.st.stale_storage -= 1;
+                        // Ambiguous: retry it alone, requeue the rest.
                         var y = x;
                         y.solo = true;
                         try s.putStTask(&y);
@@ -943,6 +1023,7 @@ pub const Syncer = struct {
                         try s.storage.appendSlice(s.gpa, batch[ti..]);
                         return .good;
                     }
+                    try s.staleTask(x);
                     served = ti;
                     continue;
                 }
@@ -958,8 +1039,10 @@ pub const Syncer = struct {
             const upper: Hash = if (done) x.hi else sl.hashes[n - 1];
             try s.w.putStorage(x.acct, x.lo, upper, slots);
             s.st.slots += n;
+            if (s.healing) s.st.heal_range_slots += n;
             try s.delStTask(&x);
             served = ti;
+            var created: u32 = 0;
             if (!done) {
                 // Truncated: continue as a large trie (split when the answer covered < 1/16).
                 const next = increment(sl.hashes[n - 1]);
@@ -975,22 +1058,103 @@ pub const Syncer = struct {
                         try s.storage.append(s.gpa, y);
                         try s.putStTask(&y);
                         s.st.chunks += 1;
+                        created += 1;
                     }
                 } else {
                     if (x.whole) s.st.large_tries += 1;
                     const y: StTask = .{ .acct = x.acct, .sroot = x.sroot, .from = x.from, .lo = next, .hi = x.hi, .whole = false };
                     try s.storage.append(s.gpa, y);
                     try s.putStTask(&y);
+                    created += 1;
                 }
             }
+            if (s.healing) try s.rangedServed(x.acct, created);
         }
         if (served < batch.len) try s.storage.appendSlice(s.gpa, batch[served..]);
         return .good;
     }
 
-    fn dropStale(s: *Syncer, x: *const StTask) !void {
+    /// A storage task of an older root whose list is gone or fails under the current one: its
+    /// storage changed. Kept (mainnet 11-08 dropped 8,380 of them to healing, and healing a
+    /// whole trie node by node is ~12× slower than ranges): re-targeted to the account's
+    /// current storage root, learnt with a one-account AccountRange (`refresh`).
+    fn staleTask(s: *Syncer, x: StTask) !void {
         s.st.stale_storage += 1;
-        try s.delStTask(x);
+        if (s.healing) {
+            // (Heal range tasks are always sent under their own root; kept for the next round.)
+            try s.heal_left.append(s.gpa, x);
+            try s.heal_left_accts.put(s.gpa, x.acct, {});
+            return;
+        }
+        const p = s.pivot.?;
+        if (s.refreshed.get(x.acct)) |r| if (std.mem.eql(u8, &r.root, &p.root)) {
+            // Already refreshed under the current root.
+            if (!std.mem.eql(u8, &x.from, &r.root) or !std.mem.eql(u8, &x.sroot, &r.sroot)) return s.retarget(x, r.root, r.sroot);
+            return s.storage.append(s.gpa, x);
+        };
+        try s.parked.append(s.gpa, x);
+        const g = try s.refresh_set.getOrPut(s.gpa, x.acct);
+        if (!g.found_existing) try s.refresh_q.append(s.gpa, x.acct);
+    }
+
+    /// Continue task `x` under `root`, where its account's storage root is `sroot` (empty: the
+    /// storage is gone — the task ends; the slots were deleted by the refresh).
+    fn retarget(s: *Syncer, x: StTask, root: Hash, sroot: Hash) !void {
+        if (std.mem.eql(u8, &sroot, &trie.empty_root)) return s.delStTask(&x);
+        var y = x;
+        y.sroot = sroot;
+        y.from = root;
+        y.solo = false;
+        try s.putStTask(&y);
+        try s.storage.append(s.gpa, y);
+        s.st.retargeted += 1;
+    }
+
+    /// A one-account AccountRange (origin = limit = the account): its current value under
+    /// `f.root` (proof-checked) is written, and the parked / queued storage tasks of the account
+    /// continue against its current storage root.
+    fn onRefresh(s: *Syncer, ar: Allocator, f: *const Inflight, acct: Hash, payload: []const u8) !Outcome {
+        const r = try snapw.decodeAccountRange(ar, payload);
+        if (r.hashes.len == 0 and r.proof.len == 0) return .empty;
+        _ = try rangeproof.verify(ar, f.root, acct, r.hashes, r.leaves, r.proof);
+        const exists = r.hashes.len > 0 and std.mem.eql(u8, &r.hashes[0], &acct);
+        var sroot = trie.empty_root;
+        if (exists) {
+            const x = r.accounts[0];
+            sroot = x.storage_root;
+            try s.w.putAccounts(acct, acct, r.hashes[0..1], &.{.{ .nonce = x.nonce, .balance = x.balance, .code_hash = x.code_hash, .storage_root = x.storage_root }});
+            try s.wantCode(&x.code_hash);
+        } else try s.w.putAccounts(acct, acct, &.{}, &.{});
+        if (std.mem.eql(u8, &sroot, &trie.empty_root)) try s.w.putStorage(acct, zero, ones, &.{});
+        try s.refreshed.put(s.gpa, acct, .{ .root = f.root, .sroot = sroot });
+        _ = s.refresh_set.remove(acct);
+        var i: usize = 0;
+        while (i < s.parked.items.len) {
+            if (std.mem.eql(u8, &s.parked.items[i].acct, &acct)) {
+                try s.retarget(s.parked.swapRemove(i), f.root, sroot);
+            } else i += 1;
+        }
+        // Queued chunks of the same trie (not sent yet) carry the old storage root too.
+        i = 0;
+        while (i < s.storage.items.len) {
+            const y = &s.storage.items[i];
+            if (!std.mem.eql(u8, &y.acct, &acct) or std.mem.eql(u8, &y.from, &f.root)) {
+                i += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, &sroot, &trie.empty_root)) {
+                try s.delStTask(y);
+                _ = s.storage.swapRemove(i);
+                continue;
+            }
+            y.sroot = sroot;
+            y.from = f.root;
+            y.solo = false;
+            try s.putStTask(y);
+            s.st.retargeted += 1;
+            i += 1;
+        }
+        return .good;
     }
 
     fn onCodes(s: *Syncer, ar: Allocator, want: []Hash, payload: []const u8) !Outcome {
@@ -1033,6 +1197,7 @@ pub const Syncer = struct {
         };
         const h0 = s.nowMs();
         defer s.st.heal_ms = s.nowMs() - h0;
+        s.healing = true;
         var round: u32 = 0;
         while (!std.mem.eql(u8, &root, &s.pivot.?.root)) {
             if (round >= s.opts.max_heal_rounds) return error.HealFailed;
@@ -1076,18 +1241,27 @@ pub const Syncer = struct {
         s.heal_changes = .empty;
         s.heal_queue.clearRetainingCapacity();
         s.heal_codes.clearRetainingCapacity();
+        s.heal_ranged.clearRetainingCapacity();
+        s.heal_walk.clearRetainingCapacity();
         const p = s.pivot.?;
         try s.heal_queue.append(s.gpa, .{ .storage = null, .path = "", .ref = .{ .hash = p.root } });
         const round_start = s.st.heal_slots + s.st.heal_deletes;
+        const range_start = s.st.heal_range_slots;
+        defer {
+            s.st.max_round_items = @max(s.st.max_round_items, s.st.heal_slots + s.st.heal_deletes - round_start);
+            s.st.max_round_range_slots = @max(s.st.max_round_range_slots, s.st.heal_range_slots - range_start);
+        }
         var pend: std.ArrayList(HealReq) = .empty;
         defer pend.deinit(s.gpa);
-        while (s.heal_queue.items.len > 0 or pend.items.len > 0 or s.inflight.count() > 0 or s.codes.items.len > 0) {
+        while (s.heal_queue.items.len > 0 or pend.items.len > 0 or s.inflight.count() > 0 or s.codes.items.len > 0 or s.storage.items.len > 0) {
             if (s.over(deadline)) return if (s.cancelled()) error.Interrupted else error.Timeout;
             if (s.pivotStale()) break; // apply what we have; the next round uses a new pivot
             // Bounded rounds: the changes of one round are held in memory and applied in one go
             // (mainnet 11-08: a 13.5 M-slot round was OOM-killed under the 24 GB cap while
             // applying); stop, apply and commit, and continue in the next round.
             if (s.st.heal_slots + s.st.heal_deletes - round_start >= s.opts.heal_round_items) break;
+            // Range re-downloads write straight into the round's transaction: bounded the same way.
+            if (s.st.heal_range_slots - range_start >= s.opts.heal_round_range_slots) break;
             // Compare queued items locally (embedded nodes are processed right away).
             var budget: usize = 4096;
             while (s.heal_queue.items.len > 0 and budget > 0 and pend.items.len < 8 * s.opts.trie_batch) : (budget -= 1) {
@@ -1104,6 +1278,12 @@ pub const Syncer = struct {
                 var req: snapw.Request = undefined;
                 var arena = std.heap.ArenaAllocator.init(s.gpa);
                 defer arena.deinit();
+                // Paths of tries switched to ranges meanwhile are not asked for.
+                while (pend.items.len > 0) {
+                    const last = pend.items[pend.items.len - 1];
+                    if (last.storage == null or !s.heal_ranged.contains(last.storage.?)) break;
+                    pend.items.len -= 1;
+                }
                 if (s.codes.items.len > 0) {
                     const n = @min(s.codes.items.len, s.opts.code_batch);
                     const hs = try s.gpa.dupe(Hash, s.codes.items[s.codes.items.len - n ..]);
@@ -1111,7 +1291,13 @@ pub const Syncer = struct {
                     f.kind = .{ .codes = hs };
                     req = .{ .byte_codes = .{ .hashes = hs, .bytes = s.opts.code_bytes } };
                     s.st.code_reqs += 1;
+                } else if (s.storage.items.len > 0 and (pend.items.len == 0 or s.heal_toggle)) {
+                    // Range re-downloads and trie nodes take turns.
+                    s.heal_toggle = false;
+                    _ = try s.submitStorage(pi, p.root, tag, &f);
+                    continue;
                 } else if (pend.items.len > 0) {
+                    s.heal_toggle = true;
                     const n = @min(pend.items.len, s.opts.trie_batch);
                     const rs = try s.gpa.dupe(HealReq, pend.items[pend.items.len - n ..]);
                     pend.shrinkRetainingCapacity(pend.items.len - n);
@@ -1134,16 +1320,22 @@ pub const Syncer = struct {
             for (s.done_buf.items) |c| try s.handle(c);
             if (s.nowMs() - s.last_log > 10_000) {
                 s.last_log = s.nowMs();
-                std.debug.print("[snap {d:>6.1}s] heal: queue {d} pending {d} inflight {d} | nodes {d} accounts {d} slots {d} deletes {d} codes {d}\n", .{ @as(f64, @floatFromInt(s.nowMs() - s.t0)) / 1000.0, s.heal_queue.items.len, pend.items.len, s.inflight.count(), s.st.trie_nodes, s.heal_changes.count(), s.st.heal_slots, s.st.heal_deletes, s.st.codes });
+                std.debug.print("[snap {d:>6.1}s] heal: queue {d} pending {d} inflight {d} | nodes {d} accounts {d} slots {d} deletes {d} codes {d} | ranged {d} ({d} done, {d} resumed) range tasks {d} range slots {d} (round {d})\n", .{ @as(f64, @floatFromInt(s.nowMs() - s.t0)) / 1000.0, s.heal_queue.items.len, pend.items.len, s.inflight.count(), s.st.trie_nodes, s.heal_changes.count(), s.st.heal_slots, s.st.heal_deletes, s.st.codes, s.st.heal_ranged, s.st.heal_ranged_done, s.st.heal_ranged_resumed, s.storage.items.len, s.st.heal_range_slots, s.st.heal_range_slots - range_start });
             }
         }
         // Requests still out reference this round's paths: forget them (late answers are dropped).
         var it = s.inflight.iterator();
         while (it.next()) |e| {
-            if (e.value_ptr.kind == .codes) s.requeue(e.value_ptr);
+            if (e.value_ptr.kind == .codes or e.value_ptr.kind == .storage) s.requeue(e.value_ptr);
             s.freeKind(e.value_ptr);
         }
         s.inflight.clearRetainingCapacity();
+        // Range tasks not finished: continued in a later round (their `snap/hr/` keys commit with it).
+        for (s.storage.items) |x| {
+            try s.heal_left.append(s.gpa, x);
+            try s.heal_left_accts.put(s.gpa, x.acct, {});
+        }
+        s.storage.clearRetainingCapacity();
         return s.applyHeal();
     }
 
@@ -1209,6 +1401,7 @@ pub const Syncer = struct {
     }
 
     fn healCompare(s: *Syncer, it: HealItem, pend: *std.ArrayList(HealReq)) !void {
+        if (it.storage) |a| if (s.heal_ranged.contains(a)) return;
         const local = try s.db.snapSlotRef(s.gpa, if (it.storage) |*k| k else null, it.path);
         if (local) |l| {
             var lref = l.ref;
@@ -1234,9 +1427,24 @@ pub const Syncer = struct {
             } else return error.UnrequestedNode;
             used[i] = true;
             s.st.trie_nodes += 1;
+            if (want[i].storage) |a| {
+                if (s.heal_ranged.contains(a)) continue;
+                if (s.heal_walk.getPtr(a)) |w| {
+                    w.nodes += 1;
+                    if (w.nodes > w.limit) {
+                        // The diff is not small: re-download the whole trie as ranges.
+                        const acc = w.account;
+                        try s.startRanged(a, acc);
+                        continue;
+                    }
+                }
+            }
             try s.healNode(want[i].storage, want[i].path, node);
         }
-        for (want, used) |x, u| if (!u) try s.heal_queue.append(s.gpa, .{ .storage = x.storage, .path = x.path, .ref = .{ .hash = x.hash } });
+        for (want, used) |x, u| if (!u) {
+            if (x.storage) |a| if (s.heal_ranged.contains(a)) continue;
+            try s.heal_queue.append(s.gpa, .{ .storage = x.storage, .path = x.path, .ref = .{ .hash = x.hash } });
+        };
         return .good;
     }
 
@@ -1269,6 +1477,7 @@ pub const Syncer = struct {
             } else {
                 const ch = try s.change(k);
                 ch.account = null;
+                if (s.heal_left_accts.contains(k.*)) try s.dropLeft(k);
             }
         }
     }
@@ -1317,10 +1526,12 @@ pub const Syncer = struct {
                     ch.account = .{ .nonce = acc.nonce, .balance = acc.balance, .code_hash = acc.code_hash, .storage_root = acc.storage_root };
                     s.st.heal_accounts += 1;
                     const local_sroot = if (local) |x| x.storage_root else trie.empty_root;
+                    const new = ch.account.?;
                     if (!std.mem.eql(u8, &local_sroot, &acc.storage_root)) {
                         if (std.mem.eql(u8, &acc.storage_root, &trie.empty_root)) {
                             try s.deleteUnder(key, "", null, null);
-                        } else try s.heal_queue.append(s.gpa, .{ .storage = key, .path = "", .ref = .{ .hash = acc.storage_root } });
+                            if (s.heal_left_accts.contains(key)) try s.dropLeft(&key);
+                        } else try s.healStorage(key, new);
                     }
                     // Persisted with the round (`snap/code/` task, same transaction as the healed
                     // account): a code only queued in memory was lost when a run stopped after a
@@ -1332,12 +1543,105 @@ pub const Syncer = struct {
         }
     }
 
+    /// The account's storage trie differs from the pivot's (`account.storage_root`): continue
+    /// its unfinished range re-download, re-download it as ranges (no local slots), or walk it
+    /// node by node with a node budget (`heal_range_min_nodes`, `heal_range_ratio`).
+    fn healStorage(s: *Syncer, key: Hash, account: statedb.Account) !void {
+        const p = s.pivot.?;
+        if (s.heal_left_accts.contains(key)) {
+            _ = s.heal_left_accts.remove(key);
+            var n: u32 = 0;
+            var i: usize = 0;
+            while (i < s.heal_left.items.len) {
+                if (std.mem.eql(u8, &s.heal_left.items[i].acct, &key)) {
+                    var y = s.heal_left.swapRemove(i);
+                    y.sroot = account.storage_root;
+                    y.from = p.root;
+                    y.solo = false;
+                    try s.putStTask(&y);
+                    try s.storage.append(s.gpa, y);
+                    n += 1;
+                } else i += 1;
+            }
+            if (n > 0) {
+                try s.heal_ranged.put(s.gpa, key, .{ .account = account, .tasks = n });
+                const ch = try s.change(&key);
+                ch.slots.clearRetainingCapacity();
+                s.st.heal_ranged_resumed += 1;
+                return;
+            }
+        }
+        if (s.opts.heal_ranges) {
+            const n = try snapshot.slotCount(s.db, &key);
+            if (n == 0) return s.startRanged(key, account);
+            try s.heal_walk.put(s.gpa, key, .{ .limit = @max(s.opts.heal_range_min_nodes, n / s.opts.heal_range_ratio), .account = account });
+        }
+        try s.heal_queue.append(s.gpa, .{ .storage = key, .path = "", .ref = .{ .hash = account.storage_root } });
+    }
+
+    /// Re-download `key`'s storage trie (pivot storage root `account.storage_root`) with
+    /// GetStorageRanges: the ranges replace the local slots exactly; changes the node walk
+    /// collected for it are dropped.
+    fn startRanged(s: *Syncer, key: Hash, account: statedb.Account) !void {
+        _ = s.heal_walk.remove(key);
+        try s.heal_ranged.put(s.gpa, key, .{ .account = account, .tasks = 1 });
+        const ch = try s.change(&key);
+        ch.slots.clearRetainingCapacity();
+        const x: StTask = .{ .acct = key, .sroot = account.storage_root, .from = s.pivot.?.root };
+        try s.putStTask(&x);
+        try s.storage.append(s.gpa, x);
+        s.st.heal_ranged += 1;
+    }
+
+    /// A range of a re-downloaded trie is written (`created` follow-up tasks): when it was the
+    /// last one, rebuild the trie's records from the slots.
+    fn rangedServed(s: *Syncer, key: Hash, created: u32) !void {
+        const e = s.heal_ranged.getPtr(key) orelse return;
+        e.tasks = e.tasks + created - 1;
+        if (e.tasks > 0) return;
+        var bs: snapshot.BuildStats = .{};
+        e.root = try snapshot.rebuildStorage(s.db, s.gpa, &key, &bs);
+        e.done = true;
+        s.st.heal_ranged_done += 1;
+        if (!std.mem.eql(u8, &e.root, &e.account.storage_root)) {
+            s.st.heal_range_mismatch += 1;
+            s.log("heal: re-downloaded storage of 0x{x}: root 0x{x} != 0x{x} ({d} slots)", .{ key[0..8], e.root[0..8], e.account.storage_root[0..8], bs.slots });
+        }
+    }
+
+    /// Forget the unfinished range tasks of `key` (its account is gone, or has no storage).
+    fn dropLeft(s: *Syncer, key: *const Hash) !void {
+        _ = s.heal_left_accts.remove(key.*);
+        var i: usize = 0;
+        while (i < s.heal_left.items.len) {
+            if (std.mem.eql(u8, &s.heal_left.items[i].acct, key)) {
+                const x = s.heal_left.swapRemove(i);
+                try s.delStTask(&x);
+            } else i += 1;
+        }
+    }
+
     fn localRoot(s: *Syncer) !Hash {
         return localRootOf(s.db, s.gpa);
     }
 
     fn applyHeal(s: *Syncer) !Hash {
         const ar = s.heal_ar.allocator();
+        // Re-downloaded storage tries: records rebuilt (a trie not finished this round from what
+        // it holds now: the local trie always describes the local data), the account record
+        // written with that storage root (apply reads it: no slot changes for the account).
+        for (s.heal_ranged.keys(), s.heal_ranged.values()) |k, *e| {
+            var bs: snapshot.BuildStats = .{};
+            const root = if (e.done) e.root else try snapshot.rebuildStorage(s.db, s.gpa, &k, &bs);
+            var a = e.account;
+            a.storage_root = root;
+            var buf: [statedb.max_account_len]u8 = undefined;
+            const t = try s.db.writeTxn();
+            try t.put(s.db.acct, &k, statedb.encodeAccount(&buf, a), 0);
+            const ch = try s.change(&k);
+            ch.account = a;
+            ch.slots.clearRetainingCapacity();
+        }
         const keys = s.heal_changes.keys();
         const idx = try ar.alloc(usize, keys.len);
         for (idx, 0..) |*x, i| x.* = i;
@@ -1714,6 +2018,48 @@ pub const TState = struct {
         return s;
     }
 
+    /// `mutate` plus wholesale storage changes: account 10's trie (`big` slots in `random`)
+    /// replaced by `big` new slots, and a new account with a `fresh`-slot trie.
+    fn bigChanges(a: *const TState, ar: Allocator, rnd: std.Random, big: usize, fresh: usize) !*TState {
+        const s = try mutate(a, ar, rnd);
+        const idx10 = s.find(&a.keys[10]).?;
+        s.storage[idx10] = try randomTrie(ar, rnd, big);
+        s.accounts[idx10].storage_root = s.storage[idx10].?.root;
+        var k: Hash = undefined;
+        rnd.bytes(&k);
+        var pos: usize = 0;
+        while (pos < s.keys.len and std.mem.order(u8, &s.keys[pos], &k) == .lt) pos += 1;
+        const n = s.keys.len + 1;
+        const keys = try ar.alloc(Hash, n);
+        const accs = try ar.alloc(snapw.Account, n);
+        const sts = try ar.alloc(?*TStorage, n);
+        for (0..n) |j| {
+            if (j == pos) continue;
+            const from = if (j < pos) j else j - 1;
+            keys[j] = s.keys[from];
+            accs[j] = s.accounts[from];
+            sts[j] = s.storage[from];
+        }
+        keys[pos] = k;
+        sts[pos] = try randomTrie(ar, rnd, fresh);
+        accs[pos] = .{ .nonce = 7, .balance = 77, .storage_root = sts[pos].?.root };
+        s.keys = keys;
+        s.accounts = accs;
+        s.storage = sts;
+        s.leaves = try ar.alloc([]const u8, n);
+        try s.rebuild(ar);
+        return s;
+    }
+
+    fn randomTrie(ar: Allocator, rnd: std.Random, m: usize) !*TStorage {
+        const ks = try ar.alloc(Hash, m);
+        for (ks) |*x| rnd.bytes(x);
+        sortHashes(ks);
+        const vs = try ar.alloc([]const u8, m);
+        for (vs) |*v| v.* = try slotVal(ar, 1 + rnd.int(u32));
+        return storageTrie(ar, ks, vs);
+    }
+
     fn find(s: *const TState, k: *const Hash) ?usize {
         var lo: usize = 0;
         var hi: usize = s.keys.len;
@@ -1735,10 +2081,12 @@ pub const TServer = struct {
     mask: std.atomic.Value(u32) = .init(1),
     account_reqs: std.atomic.Value(u32) = .init(0),
     trie_reqs: std.atomic.Value(u32) = .init(0),
-    /// After this many AccountRange answers, switch to serving only the last state.
+    /// After this many AccountRange answers, switch to serving only `states[switch_to]`
+    /// (default: the last one).
     switch_after: u32 = std.math.maxInt(u32),
     /// Answer GetByteCodes empty (a peer that lacks the codes).
     no_codes: std.atomic.Value(bool) = .init(false),
+    switch_to: ?usize = null,
 
     pub fn handler(self: *TServer) testpeer.SnapHandler {
         return .{ .ctx = self, .f = handle };
@@ -1763,7 +2111,7 @@ pub const TServer = struct {
         switch (q.req) {
             .account_range => |r| {
                 const n = self.account_reqs.fetchAdd(1, .monotonic) + 1;
-                if (n == self.switch_after) self.mask.store(@as(u32, 1) << @intCast(self.states.len - 1), .release);
+                if (n == self.switch_after) self.mask.store(@as(u32, 1) << @intCast(self.switch_to orelse self.states.len - 1), .release);
                 const st = self.stateFor(&r.root) orelse return .{ .code = snapw.Code.account_range, .payload = try snapw.encodeAccountRange(ar, q.id, &.{}, &.{}, &.{}) };
                 var i: usize = 0;
                 while (i < st.keys.len and std.mem.order(u8, &st.keys[i], &r.origin) == .lt) i += 1;
@@ -1890,16 +2238,18 @@ const PivotSeq = struct {
 };
 
 fn runSync(gpa: Allocator, states: []const *const TState, switch_after: u32, opts: Options, expect_heal: bool) !Stats {
-    return runSyncPipelined(gpa, states, switch_after, opts, expect_heal, 1, false);
+    return runSyncPipelined(gpa, states, switch_after, opts, expect_heal, 1, false, false);
 }
 
 /// `prebuild`: build the records offline after the download (`buildAndMark`, as
 /// `zest-snap-sync --build-only 2` does) — `finish` must then reuse them (no second build).
-fn runSyncPipelined(gpa: Allocator, states: []const *const TState, switch_after: u32, opts: Options, expect_heal: bool, pipeline: u32, prebuild: bool) !Stats {
+/// `heal_switch`: the download switches from states[0] to states[len − 2]; once it is done
+/// the last state becomes the pivot (healing has the whole last diff to do).
+fn runSyncPipelined(gpa: Allocator, states: []const *const TState, switch_after: u32, opts: Options, expect_heal: bool, pipeline: u32, prebuild: bool, heal_switch: bool) !Stats {
     const io = testing.io;
     var chain = try testpeer.Chain.init(gpa, 20);
     defer chain.deinit();
-    var srv: TServer = .{ .states = states, .switch_after = switch_after };
+    var srv: TServer = .{ .states = states, .switch_after = switch_after, .switch_to = if (heal_switch) states.len - 2 else null };
     var servers: [3]*testpeer.Server = undefined;
     for (&servers, 0..) |*sv, i| sv.* = try testpeer.Server.start(gpa, io, &chain, .{ .snap = srv.handler(), .eth68 = i == 2 }, @intCast(0x71 + i));
     defer for (servers) |sv| sv.stop();
@@ -1947,6 +2297,10 @@ fn runSyncPipelined(gpa: Allocator, states: []const *const TState, switch_after:
         try testing.expectEqual(bogus, (try builtRoot(&db)).?);
         try testing.expectEqual(bogus, (try db.getHead()).?.state_root);
         try testing.expectEqual(@as(u32, 1), s.st.heal_commits);
+    }
+    if (heal_switch) {
+        srv.mask.store(@as(u32, 1) << @intCast(states.len - 1), .release);
+        s.setPivot(pivots[states.len - 1]);
     }
     const p = try s.finish(deadline);
     if (prebuild) try testing.expectEqual(@as(i64, 0), s.st.build_ms);
@@ -1996,17 +2350,17 @@ test "snap sync: pipelined requests (3 per peer): root exact, then a pivot move 
     var prng = std.Random.DefaultPrng.init(33);
     const a = try TState.random(ar, prng.random(), 1500, 3000);
     const o: Options = .{ .account_bytes = 6000, .storage_bytes = 4000, .code_batch = 16, .storage_batch = 16, .stale_peers = 1 };
-    const st1 = try runSyncPipelined(gpa, &.{a}, std.math.maxInt(u32), o, false, 3, false);
+    const st1 = try runSyncPipelined(gpa, &.{a}, std.math.maxInt(u32), o, false, 3, false, false);
     try testing.expect(st1.max_pipelined >= 2 and st1.max_pipelined <= 3);
     try testing.expectEqual(@as(u64, 0), st1.bad);
     const b = try TState.mutate(a, ar, prng.random());
-    const st2 = try runSyncPipelined(gpa, &.{ a, b }, 20, o, true, 3, false);
+    const st2 = try runSyncPipelined(gpa, &.{ a, b }, 20, o, true, 3, false, false);
     // Records built offline after the download (snap/built), then healing in small committed
     // rounds (`heal_round_items`): many rounds, each durable, root exact at the end.
     var o4 = o;
     o4.heal_round_items = 40;
     o4.max_heal_rounds = 500;
-    const st4 = try runSyncPipelined(gpa, &.{ a, b }, 20, o4, true, 2, true);
+    const st4 = try runSyncPipelined(gpa, &.{ a, b }, 20, o4, true, 2, true, false);
     try testing.expect(st4.heal_rounds >= 3 and st4.heal_commits >= 3);
     try testing.expect(st2.pivots >= 2 and st2.max_pipelined >= 2);
     // Depth 1 never has two out at one peer.
@@ -2163,6 +2517,46 @@ test "snap: missingCodes finds the accounts' code hashes without a body" {
     try testing.expectEqual(@as(u64, 2), cc.distinct);
     try testing.expectEqual(@as(u64, 1), cc.missing);
     try testing.expectEqualSlices(u8, &h_gone, &miss.items[0]);
+}
+
+test "snap sync: wholesale storage changes are healed with ranges, older-root storage tasks re-targeted, rounds bounded" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(34);
+    const a = try TState.random(ar, prng.random(), 1500, 3000);
+    // Mid-download a → b (storage edits: older-root storage tasks fail and are re-targeted);
+    // after the download the pivot is c: account 10's 3,000-slot trie replaced by 4,000 new
+    // slots, a new account with a 5,000-slot trie, and `mutate`'s edits.
+    const b = try TState.mutate(a, ar, prng.random());
+    const c = try TState.bigChanges(b, ar, prng.random(), 4000, 5000);
+    var o: Options = .{ .account_bytes = 6000, .storage_bytes = 16000, .code_batch = 16, .storage_batch = 16, .stale_peers = 1, .trie_batch = 64 };
+    // Small rounds: a round ends after 300 healed items or 2,500 range slots, so the big tries
+    // span several rounds (their range tasks continue from the last committed round).
+    o.heal_round_items = 300;
+    o.heal_round_range_slots = 2500;
+    o.max_heal_rounds = 400;
+    const st = try runSyncPipelined(gpa, &.{ a, b, c }, 20, o, true, 2, false, true);
+    std.debug.print("ranged heal test: trie reqs {d} nodes {d} storage reqs {d} heal rounds {d} commits {d} ranged {d}/{d} resumed {d} range slots {d} mismatch {d} refreshes {d} retargeted {d} stale {d} max round items {d} max round range slots {d}\n", .{ st.trie_reqs, st.trie_nodes, st.storage_reqs, st.heal_rounds, st.heal_commits, st.heal_ranged, st.heal_ranged_done, st.heal_ranged_resumed, st.heal_range_slots, st.heal_range_mismatch, st.refreshes, st.retargeted, st.stale_storage, st.max_round_items, st.max_round_range_slots });
+    // Request budget (11-09: 86 trie requests / 3,633 nodes with ranges; forced node by node —
+    // `heal_ranges = false` — 772 / 32,398 and 30 rounds): the 9,000 new slots alone are
+    // > 9,000 trie nodes node by node.
+    try testing.expect(st.trie_nodes < 8000);
+    try testing.expect(st.trie_reqs < 200);
+    // Both big tries went as ranges (the new one at once, the replaced one after its walk
+    // exceeded its node budget), across rounds, every finished one exact.
+    try testing.expect(st.heal_ranged >= 2);
+    try testing.expect(st.heal_ranged_done >= 2);
+    try testing.expect(st.heal_ranged_resumed >= 1);
+    try testing.expect(st.heal_range_slots >= 9000);
+    try testing.expectEqual(@as(u64, 0), st.heal_range_mismatch);
+    // Download: no older-root storage task dropped, all re-targeted.
+    try testing.expect(st.refreshes > 0 and st.retargeted > 0);
+    // Memory: one round holds ≤ the cap + the answers in flight (3 peers × 2 pipelined).
+    try testing.expect(st.max_round_items <= 300 + 64 * 16);
+    try testing.expect(st.max_round_range_slots <= 2500 + 6 * 16000 / 32);
+    try testing.expectEqual(@as(u64, 0), st.bad);
 }
 
 test {
