@@ -64,6 +64,7 @@ extern fn mdb_cursor_close(cursor: *MDB_cursor) void;
 extern fn mdb_cursor_get(cursor: *MDB_cursor, key: *Val, data: *Val, op: c_int) c_int;
 extern fn mdb_cursor_put(cursor: *MDB_cursor, key: *Val, data: *Val, flags: c_uint) c_int;
 extern fn mdb_cursor_del(cursor: *MDB_cursor, flags: c_uint) c_int;
+extern fn mdb_cursor_count(cursor: *MDB_cursor, countp: *usize) c_int;
 extern fn mdb_strerror(err: c_int) [*:0]const u8;
 
 pub const flags = struct {
@@ -256,6 +257,13 @@ pub const Cursor = struct {
     /// Delete the current item (`all_dups`: every duplicate of its key).
     pub fn del(c: Cursor, all_dups: bool) Error!void {
         try check(mdb_cursor_del(c.cur, if (all_dups) flags.nodupdata else 0));
+    }
+
+    /// Number of duplicates of the current key (DUPSORT; O(1)).
+    pub fn count(c: Cursor) Error!usize {
+        var n: usize = 0;
+        try check(mdb_cursor_count(c.cur, &n));
+        return n;
     }
 };
 

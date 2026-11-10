@@ -2,6 +2,7 @@
 //!
 //!   zest-snap-sync --db DBDIR [--chain hoodi|mainnet] [--enrs FILE] [--max-secs S] [--max-dials N] [--max-peers N]
 //!                  [--max-dialing N] [--max-nodes N] [--verbose 0|1] [--record-min N]
+//!                  [--heal-round-items N] [--heal-round-range-slots N] [--heal-ranges 0|1]
 //!
 //! Picks a recent pivot (best eth/69 head announced by snap peers − 8, header confirmed by two
 //! peers), downloads every account / storage range (Merkle range proofs checked) and the
@@ -53,6 +54,11 @@ const Opts = struct {
     /// Heal rounds before giving up (each ends when the pivot goes stale; mainnet needs more
     /// than Hoodi's one round — the deadline is the real bound).
     max_heal_rounds: u32 = 10_000,
+    /// Heal round bounds (snap.Options.heal_round_items / heal_round_range_slots).
+    heal_round_items: u64 = 2_000_000,
+    heal_round_range_slots: u64 = 20_000_000,
+    /// 0 = heal storage tries node by node only (no range re-downloads).
+    heal_ranges: bool = true,
     verbose: bool = false,
     /// Offline: build the branch records of what is stored (no network), print the local root
     /// next to the saved pivot's; 1 = then abort the transaction (the store stays as
@@ -157,6 +163,12 @@ pub fn main(init: std.process.Init) !void {
             o.max_nodes = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, a, "--max-heal-rounds")) {
             o.max_heal_rounds = try std.fmt.parseInt(u32, v, 10);
+        } else if (std.mem.eql(u8, a, "--heal-round-items")) {
+            o.heal_round_items = try std.fmt.parseInt(u64, v, 10);
+        } else if (std.mem.eql(u8, a, "--heal-round-range-slots")) {
+            o.heal_round_range_slots = try std.fmt.parseInt(u64, v, 10);
+        } else if (std.mem.eql(u8, a, "--heal-ranges")) {
+            o.heal_ranges = !std.mem.eql(u8, v, "0");
         } else if (std.mem.eql(u8, a, "--record-min")) {
             o.record_min = try std.fmt.parseInt(u64, v, 10);
         } else if (std.mem.eql(u8, a, "--build-only")) {
@@ -219,7 +231,7 @@ pub fn main(init: std.process.Init) !void {
     const dt = try std.Thread.spawn(.{}, Discovery.run, .{&d});
 
     installSignals();
-    var s = snap.Syncer.init(gpa, io, m, &db, .{ .verbose = true, .cancel = &stop_signal, .max_heal_rounds = o.max_heal_rounds, .max_pivot_age_s = 900, .max_behind = 1024 });
+    var s = snap.Syncer.init(gpa, io, m, &db, .{ .verbose = true, .cancel = &stop_signal, .max_heal_rounds = o.max_heal_rounds, .heal_round_items = o.heal_round_items, .heal_round_range_slots = o.heal_round_range_slots, .heal_ranges = o.heal_ranges, .max_pivot_age_s = 900, .max_behind = 1024 });
     defer s.deinit();
     s.t0 = s.nowMs();
     const resumed = try s.loadProgress();
@@ -251,7 +263,8 @@ pub fn main(init: std.process.Init) !void {
     } else |e| try out.print("          not finished: {s} (progress saved; rerun to resume)\n", .{@errorName(e)});
     try out.print("          accounts {d}, slots {d}, codes {d} ({d} bytes), written {d} bytes; pivots {d}; large tries {d} ({d} chunks); stale storage {d}; old pivots rejected {d}, stuck peers dismissed {d}\n", .{ s.w.accounts, s.w.slots, s.w.codes, st.code_bytes, s.w.bytes, st.pivots, st.large_tries, st.chunks, st.stale_storage, st.old_pivots, st.stuck_peers });
     try out.print("          requests: account {d}, storage {d}, code {d}, trie {d}, header {d}; {d} bytes of responses; empty {d}, timeouts {d}, gone {d}, bad {d}{s}{s}\n", .{ st.account_reqs, st.storage_reqs, st.code_reqs, st.trie_reqs, st.header_reqs, st.bytes_in, st.empty, st.timeouts, st.gone, st.bad, if (st.last_bad != null) " last bad " else "", if (st.last_bad) |e| @errorName(e) else "" });
-    try out.print("          build {d} ms; heal {d} rounds, {d} ms: {d} trie nodes, {d} accounts, {d} slots, {d} deletes\n", .{ st.build_ms, st.heal_rounds, st.heal_ms, st.trie_nodes, st.heal_accounts, st.heal_slots, st.heal_deletes });
+    try out.print("          build {d} ms; heal {d} rounds ({d} committed), {d} ms: {d} trie nodes, {d} accounts, {d} slots, {d} deletes\n", .{ st.build_ms, st.heal_rounds, st.heal_commits, st.heal_ms, st.trie_nodes, st.heal_accounts, st.heal_slots, st.heal_deletes });
+    try out.print("          heal ranges: {d} storage tries re-downloaded ({d} finished, {d} continued from a round before, {d} root mismatches), {d} slots; max per round {d} items / {d} range slots; download: {d} refreshes, {d} storage tasks re-targeted\n", .{ st.heal_ranged, st.heal_ranged_done, st.heal_ranged_resumed, st.heal_range_mismatch, st.heal_range_slots, st.max_round_items, st.max_round_range_slots, st.refreshes, st.retargeted });
     const ds = d.stats();
     try out.print("network   dials {d} ({d} distinct), sessions {d}, TCP {d} in / {d} out bytes, UDP {d} in / {d} out; disc nodes {d}, {s} ENRs {d}\n", .{ m.stats.attempts, m.stats.distinct, m.stats.established_total, m.stats.bytes_in, m.stats.bytes_out, ds.udp_in, ds.udp_out, ds.nodes, chain.name, ds.hoodi });
     inline for (@typeInfo(peers.DialOutcome).@"enum".field_names, 0..) |name, k| {

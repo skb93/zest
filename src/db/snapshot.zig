@@ -225,6 +225,57 @@ const Grouper = struct {
     }
 };
 
+/// Build the storage trie records of `key` from its slots (cursor `sc` on `stor`); its root
+/// (the empty root without slots). Records already under `key` must have been dropped.
+fn buildStorage(db: *Db, gpa: Allocator, sc: lmdb.Cursor, key: *const Hash, stats: *BuildStats) !Hash {
+    var s = try sc.get(.set, key, null);
+    if (s == null) return trie.empty_root;
+    var g = Grouper.init(db, gpa, key, &stats.records);
+    defer g.deinit();
+    var enc: std.ArrayList(u8) = .empty;
+    defer enc.deinit(gpa);
+    while (s) |x| : (s = try sc.get(.next_dup, null, null)) {
+        if (x.val.len < 33) return error.Corrupt;
+        enc.clearRetainingCapacity();
+        try rlp.appendUint(&enc, gpa, beInt(x.val[32..]));
+        try g.add(x.val[0..32], enc.items);
+        stats.slots += 1;
+    }
+    stats.storage_tries += 1;
+    return g.finish();
+}
+
+/// Rebuild the storage trie records of one account from its stored slots (in the open write
+/// txn): every record under `key` is replaced; returns the storage root. For snap healing,
+/// after a storage trie was re-downloaded with range requests (`Writer.putStorage` writes the
+/// flat slots only). Memory: one 4-nibble group + 65,536 top items, like `buildRecords`.
+/// The account record itself is not touched (its storage root is the caller's to write).
+pub fn rebuildStorage(db: *Db, gpa: Allocator, key: *const Hash, stats: *BuildStats) !Hash {
+    const t = try db.writeTxn();
+    {
+        const c = try t.cursor(db.strie);
+        defer c.close();
+        var it = try c.get(.set_range, key, null);
+        while (it) |kv| {
+            if (!std.mem.startsWith(u8, kv.key, key)) break;
+            try c.del(false);
+            it = try c.get(.set_range, key, null);
+        }
+    }
+    const sc = try t.cursor(db.stor);
+    defer sc.close();
+    return buildStorage(db, gpa, sc, key, stats);
+}
+
+/// Number of stored slots of `key` (O(1): LMDB's duplicate count).
+pub fn slotCount(db: *Db, key: *const Hash) !u64 {
+    const t = try db.tx();
+    const c = try t.cursor(db.stor);
+    defer c.close();
+    if (try c.get(.set, key, null) == null) return 0;
+    return c.count();
+}
+
 pub const BuildStats = struct { accounts: u64 = 0, slots: u64 = 0, storage_tries: u64 = 0, records: u64 = 0, fixed_storage_roots: u64 = 0 };
 
 /// Rebuild every branch record from the flat state (in the open write txn,
@@ -250,23 +301,7 @@ pub fn buildRecords(db: *Db, gpa: Allocator, stats: *BuildStats) !Hash {
         const key: Hash = kv.key[0..32].*;
         var a = try statedb.decodeAccount(kv.val);
         // Storage trie.
-        var sroot = trie.empty_root;
-        var s = try sc.get(.set, &key, null);
-        if (s != null) {
-            var g = Grouper.init(db, gpa, &key, &stats.records);
-            defer g.deinit();
-            var enc: std.ArrayList(u8) = .empty;
-            defer enc.deinit(gpa);
-            while (s) |x| : (s = try sc.get(.next_dup, null, null)) {
-                if (x.val.len < 33) return error.Corrupt;
-                enc.clearRetainingCapacity();
-                try rlp.appendUint(&enc, gpa, beInt(x.val[32..]));
-                try g.add(x.val[0..32], enc.items);
-                stats.slots += 1;
-            }
-            sroot = try g.finish();
-            stats.storage_tries += 1;
-        }
+        const sroot = try buildStorage(db, gpa, sc, &key, stats);
         if (!std.mem.eql(u8, &sroot, &a.storage_root)) {
             a.storage_root = sroot;
             try fixes.append(gpa, .{ .key = key, .a = a });
