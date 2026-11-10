@@ -308,6 +308,19 @@ pub fn build(b: *std.Build) void {
         }),
     }));
 
+    // Security review PoCs (SECURITY-REVIEW-2026-11.md): demonstrations of the open findings over
+    // loopback / in-process, not a commit gate (`zig build secpoc`).
+    const secpoc = b.addRunArtifact(b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/security.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zest", .module = zest }},
+        }),
+        .filters = test_filters,
+    }));
+    b.step("secpoc", "Run the security-review proof-of-concept tests (open findings; not part of `test`)").dependOn(&secpoc.step);
+
     // Differential fuzz targets (test/fuzz/): regression inputs + a short smoke run in
     // `zig build test`; the zest-fuzz driver via `zig build fuzz`: ReleaseSafe (safety checks on) unless
     // -Dfuzz-optimize=Debug (full stack traces for a crash repro).
