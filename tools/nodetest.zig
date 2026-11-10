@@ -16,8 +16,8 @@
 //!          including between a newPayload and its forkchoiceUpdated);
 //!   3. restart on the same datadir: the store must open without repair (`clean=true` in the
 //!      log after SIGTERM) and the head must be the last forkchoiceUpdated head (SIGTERM) or
-//!      one of the heads sent, at most one behind the last acknowledged one (SIGKILL: the
-//!      overlapped commit may lose the last commit, never more);
+//!      one of the heads sent, at most two behind the last acknowledged one in overlap mode
+//!      (one deferred fork choice + the stepped-back commit), at most one otherwise;
 //!   4. continue the replay from the payload after the reopened head; at the end the head
 //!      must be the fixture's `lastblockhash` and every `postState` account (balance, nonce,
 //!      code, every storage slot) must answer the fixture's value over `eth_*`;
@@ -356,7 +356,10 @@ fn runCase(io: Io, ar: Allocator, o: *const Opts, tot: *Totals, prng: *std.Rando
     switch (o.kill) {
         .term => if (k != acked) return try std.fmt.allocPrint(ar, "head after SIGTERM restart is fcU #{d}, expected #{d}", .{ k, acked }),
         .kill => {
-            if (k + 1 < acked or k > acked) return try std.fmt.allocPrint(ar, "head after SIGKILL restart is fcU #{d}, last acknowledged #{d}", .{ k, acked });
+            // Overlap mode: one acknowledged fcU may still be in memory (lazy persistence) and an
+            // unclean reopen steps back one commit → at most two behind. Other modes: at most one.
+            const slack: usize = if (std.mem.eql(u8, o.db_sync, "overlap")) 2 else 1;
+            if (k + slack < acked or k > acked) return try std.fmt.allocPrint(ar, "head after SIGKILL restart is fcU #{d}, last acknowledged #{d} (killed after step {d} of {d})\n--- first run log:\n{s}\n--- restart log:\n{s}", .{ k, acked, stop_after, steps.items.len, tail(run.log(&c1)), tail(log2) });
             if (k + 1 == acked) tot.behind += 1;
         },
     }

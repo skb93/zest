@@ -342,7 +342,13 @@ pub const Tree = struct {
             try t.setForkChoice(head, safe, finalized);
             return false;
         };
-        if (!db.syncInFlight()) {
+        // At most ONE fork choice may sit unpersisted: a second deferral on top of a pending
+        // one would let acknowledged updates pile up in memory without bound (nodetest,
+        // 2026-11-10). With one pending, persist now (this waits for the sync).
+        // Crash bound in overlap mode: an unclean reopen steps back one commit (statedb file
+        // comment), so the reopened fork choice is at most TWO acknowledged updates behind —
+        // one in memory + one stepped back; the state stays consistent and the CL re-sends.
+        if (t.fc_unpersisted or !db.syncInFlight()) {
             try t.setForkChoice(head, safe, finalized);
             return false;
         }
