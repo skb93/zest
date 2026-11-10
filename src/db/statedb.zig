@@ -83,6 +83,7 @@
 //! write (136 bytes in one sector) is atomic.
 
 const std = @import("std");
+const must = P.must;
 const Allocator = std.mem.Allocator;
 const lmdb = @import("lmdb.zig");
 const bld = @import("builder.zig");
@@ -466,7 +467,7 @@ pub const Db = struct {
         if (db.txn) |t| return t;
         db.txn = try db.env.begin(false);
         db.dirty = false;
-        return db.txn.?;
+        return must(db.txn, "open transaction");
     }
 
     /// Commit the open transaction. If it applied changes it is recorded as
@@ -1654,7 +1655,7 @@ fn runTask(db: *Db, src: lmdb.Txn, wk: *Worker, task: *Task) !void {
         task.out.item = items[0];
     } else if (items.len > 1) {
         const r = try b.node(items, 1, 0);
-        const t = r.top.?; // ≥ 2 leaves: a branch at or below the slot
+        const t = must(r.top, "top branch of a subtree with ≥ 2 leaves"); // ≥ 2 leaves: a branch at or below the slot
         task.out.item = .{ .path = t.path, .ref = t.ref, .count = r.count };
     }
     try db.collect(ar, job.sp, b.built.items, w.descended.items, &task.out);
@@ -1863,7 +1864,7 @@ const Walk = struct {
             .accounts => w.db.acct,
             .storage => w.db.stor,
         });
-        return w.cur.?;
+        return must(w.cur, "flat-state cursor");
     }
 
     fn concat(w: *Walk, a: []const u8, b: []const u8) ![]u8 {
@@ -2005,13 +2006,13 @@ const Walk = struct {
             else if (bk == null)
                 .gt
             else
-                std.mem.order(u8, bk.?, ok.?);
+                std.mem.order(u8, must(bk, "base key (checked non-null above)"), must(ok, "overlay key (checked non-null above)"));
             switch (ord) {
-                .lt => try w.pushBase(bk.?, base.?.val),
+                .lt => try w.pushBase(must(bk, "base key"), must(base, "base entry").val),
                 .gt => try w.pushOverlay(oi, null),
-                .eq => try w.pushOverlay(oi, base.?.val),
+                .eq => try w.pushOverlay(oi, must(base, "base entry").val),
             }
-            if (ord != .gt) base = try w.cur.?.get(switch (w.job.sp) {
+            if (ord != .gt) base = try must(w.cur, "flat-state cursor").get(switch (w.job.sp) {
                 .accounts => .next,
                 .storage => .next_dup,
             }, null, null);

@@ -49,6 +49,8 @@
 //! tree's own arena.
 
 const std = @import("std");
+const mustPtr = @import("../primitives.zig").mustPtr;
+const must = @import("../primitives.zig").must;
 const Allocator = std.mem.Allocator;
 const P = @import("../primitives.zig");
 const blk = @import("block.zig");
@@ -156,7 +158,7 @@ pub const Tree = struct {
     /// the base header as the whole chain (canonical, fork-choice head).
     /// Then `init` the tree on it.
     pub fn commitBase(st: *State, base: *const blk.Header) Error!void {
-        const db = st.backend.?;
+        const db = must(st.backend, "disk mode: state has a backend");
         var arena = std.heap.ArenaAllocator.init(st.gpa);
         defer arena.deinit();
         chaindb.putBase(db, arena.allocator(), base) catch |e| return storeErr(e);
@@ -174,7 +176,7 @@ pub const Tree = struct {
         }
         var t: Tree = .{ .gpa = gpa, .spec = spec, .st = st, .base = base.hash, .at = base.hash, .head = base.hash, .snapshot_interval = snapshot_interval };
         try t.nodes.put(gpa, base.hash, .{ .header = base, .block = null, .raw_len = 0 });
-        if (st.backend == null) t.nodes.getPtr(base.hash).?.snapshot = try t.snapshot();
+        if (st.backend == null) must(t.nodes.getPtr(base.hash), "base block in the tree").snapshot = try t.snapshot();
         return t;
     }
 
@@ -187,7 +189,7 @@ pub const Tree = struct {
     /// `error.ChainStateMismatch`); if it is not the fork-choice head, the
     /// state is moved there (`repaired`). `st` must be attached, tracking.
     pub fn open(gpa: Allocator, spec: *const spec_mod.ChainSpec, st: *State, opts: OpenOptions) Error!Tree {
-        const db = st.backend.?;
+        const db = must(st.backend, "disk mode: state has a backend");
         if (db.txn != null) db.abort();
         const store = try gpa.create(std.heap.ArenaAllocator);
         store.* = .init(gpa);
@@ -419,8 +421,8 @@ pub const Tree = struct {
     /// tree's root; blocks that do not descend from it are dropped (their
     /// memory, if restored by `open`, stays in the arena until `deinit`).
     fn pruneMemory(t: *Tree, fin: Hash) Error!void {
-        const fnode = t.nodes.getPtr(fin).?;
-        const at_n = t.nodes.getPtr(t.at).?.header.number;
+        const fnode = must(t.nodes.getPtr(fin), "finalized block in the tree");
+        const at_n = must(t.nodes.getPtr(t.at), "the state's block in the tree").header.number;
         if (at_n < fnode.header.number) return; // the state lags below: keep its ancestry
         var dead: std.ArrayList(Hash) = .empty;
         defer dead.deinit(t.gpa);
@@ -433,14 +435,14 @@ pub const Tree = struct {
             if (std.mem.eql(u8, &h, &t.at)) return; // never expected (chaindb.prune deferred)
         }
         for (dead.items) |h| {
-            const kv = t.nodes.fetchRemove(h).?;
+            const kv = must(t.nodes.fetchRemove(h), "pruned block in the tree");
             if (kv.value.snapshot) |s| {
                 s.deinit();
                 t.gpa.destroy(s);
             }
             if (t.nodes.getPtr(kv.value.header.parent_hash)) |p| p.children -|= 1;
         }
-        const f = t.nodes.getPtr(fin).?;
+        const f = must(t.nodes.getPtr(fin), "finalized block in the tree");
         f.block = null; // the new root
         t.base = fin;
     }
@@ -497,7 +499,7 @@ pub const Tree = struct {
         if (parent.children > 1) t.forked = true;
         try t.nodes.put(t.gpa, block.header.hash, .{ .header = block.header, .block = block.*, .raw_len = raw_len });
         t.at = block.header.hash;
-        try t.maybeSnapshot(t.nodes.getPtr(block.header.hash).?);
+        try t.maybeSnapshot(must(t.nodes.getPtr(block.header.hash), "inserted block in the tree"));
     }
 
     /// Commit `block`, just executed on the post-state of its parent (`at`,
@@ -537,13 +539,13 @@ pub const Tree = struct {
         defer path.deinit(t.gpa);
         var cur = hash;
         const from: *const Node = while (true) {
-            const n = t.nodes.getPtr(cur).?;
+            const n = must(t.nodes.getPtr(cur), "ancestor in the tree");
             if (std.mem.eql(u8, &cur, &t.at) or n.snapshot != null) break n;
             try path.append(t.gpa, cur);
             cur = n.header.parent_hash;
         };
         if (!std.mem.eql(u8, &cur, &t.at)) {
-            try t.restore(from.snapshot.?);
+            try t.restore(must(from.snapshot, "snapshot at the restore point"));
             t.at = cur;
         }
         var i = path.items.len;
@@ -561,8 +563,8 @@ pub const Tree = struct {
         defer path.deinit(t.gpa);
         var a = t.at;
         var b = hash;
-        var na = t.nodes.getPtr(a).?;
-        var nb = t.nodes.getPtr(b).?;
+        var na = must(t.nodes.getPtr(a), "fork-point search: block a in the tree");
+        var nb = must(t.nodes.getPtr(b), "fork-point search: block b in the tree");
         while (nb.header.number > na.header.number) {
             try path.append(t.gpa, b);
             b = nb.header.parent_hash;
@@ -582,9 +584,9 @@ pub const Tree = struct {
             na = t.nodes.getPtr(a) orelse return error.UnknownBlock;
         }
         const fork = na.header.number;
-        const at_number = t.nodes.getPtr(t.at).?.header.number;
+        const at_number = must(t.nodes.getPtr(t.at), "the state's block in the tree").header.number;
 
-        const db = t.st.backend.?;
+        const db = must(t.st.backend, "disk mode: state has a backend");
         // Between blocks an open transaction holds at most an empty re-apply
         // (e.g. a `commitRoot` after a rejected block): discard it, so the
         // undo steps start from the last commit.
@@ -623,7 +625,7 @@ pub const Tree = struct {
     }
 
     fn checkStoreHead(st: *State, number: u64, hash: Hash) Error!void {
-        const h = (st.backend.?.getHead() catch return error.StateStore) orelse return error.StoreHeadMismatch;
+        const h = (must(st.backend, "disk mode: state has a backend").getHead() catch return error.StateStore) orelse return error.StoreHeadMismatch;
         if (h.number != number or !std.mem.eql(u8, &h.hash, &hash)) return error.StoreHeadMismatch;
     }
 
@@ -651,14 +653,14 @@ pub const Tree = struct {
     }
 
     fn replay(t: *Tree, hash: Hash) Error!void {
-        const n = t.nodes.getPtr(hash).?;
+        const n = must(t.nodes.getPtr(hash), "block to execute in the tree");
         std.debug.assert(std.mem.eql(u8, &n.header.parent_hash, &t.at));
         const cfg = t.spec.configAt(n.header.timestamp) orelse return error.UnsupportedFork;
         var arena = std.heap.ArenaAllocator.init(t.gpa);
         defer arena.deinit();
         const ar = arena.allocator();
         const anc = try t.ancestry(ar, n.header.parent_hash);
-        blk.execute(t.gpa, ar, &cfg, t.st, &n.block.?, anc.hashes, anc.base, n.raw_len) catch |e| {
+        blk.execute(t.gpa, ar, &cfg, t.st, mustPtr(&n.block, "block body kept for re-execution"), anc.hashes, anc.base, n.raw_len) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             std.log.err("re-executing block {d} {x}: {t}", .{ n.header.number, &hash, e });
             t.st.rollbackBlock() catch {};

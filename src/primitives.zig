@@ -48,3 +48,15 @@ pub fn u256FromSlice(b: []const u8) u256 {
     for (b) |c| v = (v << 8) | c;
     return v;
 }
+
+/// Unwrap an optional that an invariant says is set. Unlike `x.?` (undefined behaviour in
+/// ReleaseFast when null: mainnet block 26,375,986) this always stops with a message.
+pub inline fn must(x: anytype, comptime what: []const u8) @typeInfo(@TypeOf(x)).optional.child {
+    return x orelse @panic("zest invariant violated: " ++ what);
+}
+
+/// `must` for an optional held by value: a pointer to its payload.
+pub inline fn mustPtr(x: anytype, comptime what: []const u8) *@typeInfo(@typeInfo(@TypeOf(x)).pointer.child).optional.child {
+    if (x.*) |*v| return v;
+    @panic("zest invariant violated: " ++ what);
+}

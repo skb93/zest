@@ -14,6 +14,7 @@
 //! be updated from a few thousand witness nodes. A missing node is an error.
 
 const std = @import("std");
+const must = @import("primitives.zig").must;
 const Allocator = std.mem.Allocator;
 const rlp = @import("rlp.zig");
 const trie = @import("trie.zig");
@@ -86,7 +87,7 @@ const Full = struct {
 
     fn value(f: *const Full) []const u8 {
         const v = &f.body.leaf;
-        return if (v.len <= inline_cap) v.buf[0..v.len] else v.big.?[0..v.len];
+        return if (v.len <= inline_cap) v.buf[0..v.len] else must(v.big, "heap value buffer for a long value")[0..v.len];
     }
 };
 
@@ -157,7 +158,7 @@ pub fn lookup(nodes: *const NodeMap, root: Hash, key: *const Hash) NodeError!?[]
             n += 2;
         }
         const rest = path[pos..];
-        const second = (try it.next()).?;
+        const second = (try it.next()) orelse return error.BadTrieNode; // decoded from peer / witness data: never unwrap
         if (hp[0] >> 4 >= 2) { // leaf: holds exactly the rest of the key
             if (n != rest.len) return error.BadTrieNode;
             return if (std.mem.eql(u8, seg[0..n], rest)) try second.bytes() else null;
@@ -297,7 +298,7 @@ pub const Trie = struct {
                 v.big = try t.bump(value.len);
                 v.cap = @intCast(value.len);
             }
-            @memcpy(v.big.?[0..value.len], value);
+            @memcpy(must(v.big, "heap value buffer for a long value")[0..value.len], value);
         }
         v.len = @intCast(value.len);
     }
@@ -478,7 +479,7 @@ pub const Trie = struct {
                     cur = c;
                 },
                 .leaf => return if (std.mem.eql(u8, path[pos..], f.pathSlice())) f.value() else null,
-                .hashed => unreachable, // expanded above
+                .hashed => @panic("zest invariant violated: hashed trie node where an expanded one is required"), // expanded above
             }
         }
     }
@@ -494,7 +495,7 @@ pub const Trie = struct {
             .leaf => f.node.path_len == rem,
             .ext => f.node.path_len < rem,
             .branch => rem > 0,
-            .hashed => unreachable,
+            .hashed => @panic("zest invariant violated: hashed trie node where an expanded one is required"),
         };
     }
 
@@ -564,7 +565,7 @@ pub const Trie = struct {
                 f.body.branch[nib] = try t.insert(f.body.branch[nib], path[1..], value);
                 return n;
             },
-            .hashed => unreachable, // expanded above
+            .hashed => @panic("zest invariant violated: hashed trie node where an expanded one is required"), // expanded above
         }
     }
 
@@ -601,9 +602,9 @@ pub const Trie = struct {
                 f.body.ext = child;
                 if (child.kind != .branch) return error.BadTrieNode;
                 const r = try t.remove(child, path[np.len..]);
-                f.body.ext = r.node.?; // a branch with ≥2 children never vanishes
+                f.body.ext = must(r.node, "extension child after a removal"); // a branch with ≥2 children never vanishes
                 if (!r.changed) return .{ .node = n, .changed = false };
-                const c = r.node.?; // the child branch or what it collapsed into: expanded
+                const c = must(r.node, "child after a removal"); // the child branch or what it collapsed into: expanded
                 switch (c.kind) {
                     .leaf, .ext => {
                         // Merge this extension's path into the collapsed child.
@@ -616,7 +617,7 @@ pub const Trie = struct {
                         n.dirty = true;
                         return .{ .node = n, .changed = true };
                     },
-                    .hashed => unreachable,
+                    .hashed => @panic("zest invariant violated: hashed trie node where an expanded one is required"),
                 }
             },
             .branch => {
@@ -636,7 +637,7 @@ pub const Trie = struct {
                             if (i != nib) other = i;
                         };
                         if (live == 2) {
-                            const s = try t.expand(f.body.branch[other].?);
+                            const s = try t.expand(must(f.body.branch[other], "the branch's other child"));
                             f.body.branch[other] = s;
                             // The survivor absorbs this branch's nibble: it must fit.
                             if (!fits(Full.of(s), path.len - 1)) return error.BadTrieNode;
@@ -656,7 +657,7 @@ pub const Trie = struct {
                 if (live >= 2) return .{ .node = n, .changed = true };
                 // Collapse a single-child branch. The survivor's kind decides the
                 // shape, so an unexpanded sibling must be expanded (witnesses carry it).
-                const c = f.body.branch[last].?;
+                const c = must(f.body.branch[last], "the branch's last child");
                 std.debug.assert(c.kind != .hashed); // expanded before the removal
                 const prefix = [_]u8{@intCast(last)};
                 switch (c.kind) {
@@ -672,10 +673,10 @@ pub const Trie = struct {
                         t.freeFull(f);
                         return .{ .node = &e.node, .changed = true };
                     },
-                    .hashed => unreachable,
+                    .hashed => @panic("zest invariant violated: hashed trie node where an expanded one is required"),
                 }
             },
-            .hashed => unreachable, // expanded above
+            .hashed => @panic("zest invariant violated: hashed trie node where an expanded one is required"), // expanded above
         }
     }
 
@@ -731,7 +732,7 @@ pub const Trie = struct {
                 .branch => for (f.body.branch) |c| if (c) |x| {
                     _ = try t.refOf(x);
                 },
-                .hashed => unreachable,
+                .hashed => @panic("zest invariant violated: hashed trie node where an expanded one is required"),
             }
             const ref = try t.refOf(cur);
             if (first or ref.is_hash) {
@@ -756,7 +757,7 @@ pub const Trie = struct {
                     cur = c;
                 },
                 .leaf => return,
-                .hashed => unreachable,
+                .hashed => @panic("zest invariant violated: hashed trie node where an expanded one is required"),
             }
         }
     }
@@ -829,7 +830,7 @@ pub const Trie = struct {
             .branch => for (f.body.branch) |c| if (c) |x| if (x.dirty) {
                 h = @max(h, try d.collect(t, x) + 1);
             },
-            .hashed => unreachable, // never dirty
+            .hashed => @panic("zest invariant violated: hashed trie node where an expanded one is required"), // never dirty
         }
         try d.pend.append(d.gpa, .{ .n = n, .t = t, .h = h });
         return h;
@@ -901,7 +902,7 @@ pub const Trie = struct {
                 buf[o] = 0x80;
                 return buf[0 .. o + 1];
             },
-            .hashed => unreachable,
+            .hashed => @panic("zest invariant violated: hashed trie node where an expanded one is required"),
         }
     }
 

@@ -22,6 +22,8 @@
 //!    the hash in `ReadError.node`); the node fetches it from peers and retries.
 
 const std = @import("std");
+const must = P.must;
+const mustPtr = P.mustPtr;
 const Allocator = std.mem.Allocator;
 const P = @import("../primitives.zig");
 const rlp = @import("../rlp.zig");
@@ -312,7 +314,7 @@ pub const State = struct {
         if (s.absent.contains(addr)) return null;
         s.witness_reads.accounts += 1;
         const key = P.keccak(&addr);
-        const found = if (s.tries_synced) mpt.lookup(nodes, s.witness_root, &key) else s.account_trie.?.get(&key);
+        const found = if (s.tries_synced) mpt.lookup(nodes, s.witness_root, &key) else mustPtr(&s.account_trie, "account trie built (enableTracking)").get(&key);
         const leaf = (found catch |e| return s.failAccount(addr, e)) orelse {
             s.absent.put(s.gpa, addr, {}) catch |e| return s.failAccount(addr, e);
             return null;
@@ -598,7 +600,7 @@ pub const State = struct {
 
     pub fn revert(s: *State, cp: Checkpoint) void {
         while (s.journal.items.len > cp.journal) {
-            const e = s.journal.pop().?;
+            const e = must(s.journal.pop(), "journal entry above the checkpoint");
             switch (e) {
                 .created => |addr| {
                     if (s.accounts.fetchRemove(addr)) |kv| {
@@ -606,16 +608,16 @@ pub const State = struct {
                         st.deinit(s.gpa);
                     }
                 },
-                .balance => |x| s.accounts.getPtr(x.addr).?.balance = x.prev,
-                .nonce => |x| s.accounts.getPtr(x.addr).?.nonce = x.prev,
+                .balance => |x| must(s.accounts.getPtr(x.addr), "journaled account still in the state").balance = x.prev,
+                .nonce => |x| must(s.accounts.getPtr(x.addr), "journaled account still in the state").nonce = x.prev,
                 .code => |x| {
-                    const a = s.accounts.getPtr(x.addr).?;
+                    const a = must(s.accounts.getPtr(x.addr), "journaled account still in the state");
                     a.code = x.prev;
                     a.code_hash = x.prev_hash;
                     a.code_missing = x.prev_missing;
                 },
                 .storage => |x| {
-                    const a = s.accounts.getPtr(x.addr).?;
+                    const a = must(s.accounts.getPtr(x.addr), "journaled account still in the state");
                     // Restoring a previously-present value cannot need new capacity
                     // beyond what the map already had, but handle OOM conservatively.
                     s.putSlot(&a.storage, x.key, x.prev) catch @panic("OOM during revert");
@@ -705,7 +707,7 @@ pub const State = struct {
         if (!s.tracking) return;
         const gop = try s.block_slots.getOrPut(s.gpa, .{ .addr = addr, .key = key });
         if (gop.found_existing) return;
-        const pre = s.block_accounts.getPtr(addr).?;
+        const pre = must(s.block_accounts.getPtr(addr), "account recorded in the block undo log before its slot");
         gop.value_ptr.* = if (!pre.existed)
             0
         else if (pre.moved_storage) |*ms|
@@ -780,7 +782,7 @@ pub const State = struct {
             try s.rebuildStorageTrie(kv.key_ptr.*, kv.value_ptr, &buf);
             const sroot = try s.storageRootFor(kv.key_ptr.*);
             try accountLeaf(&buf, s.gpa, kv.value_ptr, &sroot);
-            try s.account_trie.?.put(&P.keccak(kv.key_ptr), buf.items);
+            try mustPtr(&s.account_trie, "account trie built (enableTracking)").put(&P.keccak(kv.key_ptr), buf.items);
         }
         s.tracking = true;
     }
@@ -813,7 +815,7 @@ pub const State = struct {
         defer buf.deinit(s.gpa);
         for (s.block_slots.keys(), s.block_slots.values()) |slot, v0| {
             const a = s.accounts.getPtr(slot.addr) orelse continue;
-            const pre = s.block_accounts.getPtr(slot.addr).?;
+            const pre = must(s.block_accounts.getPtr(slot.addr), "slot's account in the block undo log");
             if (!pre.existed or pre.deleted_in_block) continue; // rebuilt in full below
             if (pre.storage_reset) continue; // trie already at the block-start root
             const v = a.storage.get(slot.key) orelse 0;
@@ -850,7 +852,7 @@ pub const State = struct {
                 if (!pre.existed or pre.deleted_in_block) try s.rebuildStorageTrie(addr, a, &buf);
                 const sroot = try s.storageRootFor(addr);
                 try accountLeaf(&buf, s.gpa, a, &sroot);
-                try s.account_trie.?.put(&key, buf.items);
+                try mustPtr(&s.account_trie, "account trie built (enableTracking)").put(&key, buf.items);
             } else {
                 // Absent before and after (e.g. SYSTEM_ADDRESS after a system call):
                 // nothing to delete, and a partial trie may hold no proof for it.
@@ -858,7 +860,7 @@ pub const State = struct {
                 // following commitRoot) an account created in the block may have
                 // been inserted and must be removed again.
                 if (!pre.existed and skip_unchanged) continue;
-                try s.account_trie.?.delete(&key);
+                try mustPtr(&s.account_trie, "account trie built (enableTracking)").delete(&key);
                 if (s.storage_tries.fetchRemove(addr)) |kv| {
                     var t = kv.value;
                     t.deinit();
@@ -873,7 +875,7 @@ pub const State = struct {
         std.debug.assert(s.tracking);
         if (s.backend) |db| return s.applyToDb(db);
         try s.syncTries();
-        return s.account_trie.?.rootHash();
+        return mustPtr(&s.account_trie, "account trie built (enableTracking)").rootHash();
     }
 
     /// Disk mode: write this block's changes into the open transaction and
@@ -1074,9 +1076,9 @@ pub const State = struct {
             };
         }
         for (s.block_slots.keys(), s.block_slots.values()) |slot, v| {
-            const pre = s.block_accounts.get(slot.addr).?;
+            const pre = must(s.block_accounts.get(slot.addr), "slot's account in the block undo log");
             if (!pre.existed or pre.storage_reset) continue;
-            try s.putSlot(&s.accounts.getPtr(slot.addr).?.storage, slot.key, v);
+            try s.putSlot(&must(s.accounts.getPtr(slot.addr), "account restored before its slots").storage, slot.key, v);
         }
         try s.syncTries();
         s.clearUndo();
