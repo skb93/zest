@@ -399,14 +399,18 @@ fn runCase(ctx: *Ctx, ar: Allocator, t: json.ObjectMap, spec: *const fx.ChainSpe
         if (ctx.verify_root and !std.mem.eql(u8, &(try st.commitRoot()), &(try st.stateRoot(gpa))))
             return try std.fmt.allocPrint(ar, "block {d}: incremental root != from-scratch root", .{bi});
         var prev_cum: u64 = 0;
-        for (traced_gas, st.last_receipts, 0..) |g, rc, ti| {
+        // Only with tracing on (`traced_gas` is empty otherwise: a multi-object `for` over unequal
+        // lengths is a safety panic, and silent UB in ReleaseFast — found by the ReleaseSafe gate).
+        if (traced_gas.len != 0 and traced_gas.len != st.last_receipts.len)
+            return try std.fmt.allocPrint(ar, "block {d}: {d} traced txs, {d} receipts", .{ bi, traced_gas.len, st.last_receipts.len });
+        if (traced_gas.len != 0) for (traced_gas, st.last_receipts, 0..) |g, rc, ti| {
             const x = g orelse return try std.fmt.allocPrint(ar, "block {d} tx {d}: replay invalid in an accepted block", .{ bi, ti });
             const d = try zest.rpc.chaindata.decodeReceipt(ar, rc);
             if (d.cumulative_gas - prev_cum != x.gas or d.status != x.ok)
                 return try std.fmt.allocPrint(ar, "block {d} tx {d}: traced gas {d} / status {}, receipt {d} / {}", .{ bi, ti, x.gas, x.ok, d.cumulative_gas - prev_cum, d.status });
             prev_cum = d.cumulative_gas;
             _ = ctx.traced.fetchAdd(1, .monotonic);
-        }
+        };
         // Head while importing: a child of the head, or a longer side chain
         // (moved in the block's own transaction).
         const make_head = std.mem.eql(u8, &parent.hash, &tree.head) or block.header.number > tree.header(tree.head).?.number;
