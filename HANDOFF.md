@@ -89,7 +89,10 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
 5. newPayload latency on mainnet (p50 ~520–650 ms, p99 ~1.8 s); then a multi-day soak; then Amsterdam EIPs.
 6. Known flaky under load: `snap sync: wholesale storage changes are healed with ranges…` (timing-dependent
    bounds; 12/12 alone, failed once inside the full suite on two shared cores).
-7. Open security findings: `SECURITY-REVIEW-2026-11.md` (S2 pool flooding, S3, S4, S6/S7/S18, S19).
+7. `zig build secpoc` is informational: the "(fixed)" tests must pass; of the "poc" tests, S4 no longer reproduces
+   with `engine_exchangeCapabilities` (lock-free since 131438a — re-aim it at newPayload to see whether S4 is
+   really closed) and S7 is time-budgeted (fails under nice on two shared cores). Neither proves a fix.
+8. Open security findings: `SECURITY-REVIEW-2026-11.md` (S2 pool flooding, S3, S4, S6/S7/S18, S19).
 
 ## Fixed 2026-11-10 (review round)
 * Recovered + merged the ranged snap heal (agent 42) that existed only as uncommitted worktree files.
@@ -98,6 +101,9 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
 * `Tree.setForkChoiceLazy` let deferred fork choices pile up (nodetest SIGKILL 4/6 since 59f1cca): at most one
   deferred now. Crash bound in overlap mode = two acknowledged fcUs behind (one deferred + the stepped-back
   commit); nodetest checks exactly that.
+* ReleaseSafe gate, first run (gates-c5dd341.out): consensus paths clean (state tests, engine tests, both
+  mainnet replays; ~10–13 % slower than ReleaseFast); one runner bug (blocktest trace/receipt loop over unequal
+  lengths) fixed. Unchecked unwraps in state / mpt / statedb / tree replaced by `primitives.must` (f9319b8).
 * Gate script: block store moved to `../zest-vectors/hoodi-8k`; ReleaseSafe + secpoc section added.
 
 ## Runner invariants (don't weaken)
