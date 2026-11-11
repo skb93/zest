@@ -372,12 +372,20 @@ pub const Service = struct {
                 peer.last_neighbors_at = now;
                 self.stats.neighbors_pkts += 1;
                 self.stats.neighbors_nodes += x.nodes.len;
+                // `addNode` grows `self.peers`, which invalidates `peer` (a pointer into that map):
+                // count in a local and write it back through a fresh lookup. (The first version
+                // read `peer.findnode_got` inside the loop: a segfault on the mainnet soak, and
+                // silent memory corruption in ReleaseFast.)
+                var got_n = peer.findnode_got;
+                defer if (self.peers.getPtr(id)) |pp| {
+                    pp.findnode_got = got_n;
+                };
                 for (x.nodes) |n| {
                     if (self.peers.count() >= self.opts.max_nodes) break;
                     // One FindNode is answered with at most a bucket of nodes, however many
                     // Neighbors packets arrive (else one responder fills `max_nodes`: S5).
-                    if (peer.findnode_got >= k_nodes_per_findnode) break;
-                    peer.findnode_got += 1;
+                    if (got_n >= k_nodes_per_findnode) break;
+                    got_n += 1;
                     const nid = keccak(&n.id);
                     const fresh = !self.peers.contains(nid);
                     const got = try self.addNode(n, false) orelse continue;
