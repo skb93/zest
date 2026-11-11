@@ -83,9 +83,16 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    `src/chain/tree.zig`): replace `.?` on map lookups with explicit errors / messages; network- and RPC-facing
    code must never reach `.?` / `unreachable` / `@intCast` on peer-controlled values. ~870 `.?` in `src/`.
 3. **Journal-sequence fuzz target** (random SSTORE/TSTORE/create/selfdestruct/revert vs a copy-the-state reference).
-4. **Mainnet soak** stopped 2026-11-09 23:55 UTC by its own guard: zest-node RSS grew 2.6 → 11.6 GB in ~8 h
-   (cap 12 G) and pushed live clients into swap. Find out whether that is anonymous memory (leak) or LMDB map
-   pages (`/proc/<pid>/status` RssAnon vs RssFile) before restarting; restart as ReleaseSafe with `MemoryHigh`.
+4. **Mainnet soak** (units zest-cl, zest-node, zest-soak; scripts + logs in /mnt/data6/zest-mainnet): restarted
+   2026-11-11 05:12 UTC on a **ReleaseSafe** build of 8e722cd. Lessons from the restart:
+   * The 11-09 stop ("host swap +3.9 GiB") was not a zest leak: zest's cores are on NUMA node 0 with
+     ethrex-lighthouse; zest's LMDB page cache + its Lighthouse filled the node and the kernel swapped the
+     *validator* clients. Now `MemoryHigh=4G` (node) and `8G` (cl; 6G throttled Lighthouse into timeouts).
+     Never run the soak and the gates at the same time (both land on node 0).
+   * ReleaseSafe found a segfault in 7 min: `disc.handle` kept a pointer into `self.peers` across `addNode`
+     (from the S5 fix) — fixed in 8e722cd. Same class as 87d5a7a: pointers into hash maps across inserts.
+   * Still to watch: RssAnon vs RssFile over hours (200 MB after 40 min idle, 3.5 GB while executing a backlog),
+     newPayload latency once synced, the reth cross-check.
 5. newPayload latency on mainnet (p50 ~520–650 ms, p99 ~1.8 s); then a multi-day soak; then Amsterdam EIPs.
 6. Known flaky under load: `snap sync: wholesale storage changes are healed with ranges…` (timing-dependent
    bounds; 12/12 alone, failed once inside the full suite on two shared cores).
