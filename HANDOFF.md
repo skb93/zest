@@ -91,8 +91,15 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      Never run the soak and the gates at the same time (both land on node 0).
    * ReleaseSafe found a segfault in 7 min: `disc.handle` kept a pointer into `self.peers` across `addNode`
      (from the S5 fix) — fixed in 8e722cd. Same class as 87d5a7a: pointers into hash maps across inserts.
-   * Still to watch: RssAnon vs RssFile over hours (200 MB after 40 min idle, 3.5 GB while executing a backlog),
-     newPayload latency once synced, the reth cross-check.
+   * **RESULT 2026-11-12 (soak stopped by hand): the memory growth is ANONYMOUS memory, not page cache.** The node
+     reached `MemoryHigh=4G` on 11-11 ~09:30 UTC (anon 3.6 G, file 0) after ~4 h and ~10,000 blocks, and was then
+     throttled to a standstill for 32 h (memory.pressure some=96 %, head stuck at 26,390,740, engine calls waiting
+     20+ min for the lock, 519 SYNCING vs 287 VALID; reth cross-checks 26/26 match, 0 INVALID, 0 traps).
+     So there is a real leak or an unbounded structure: ~1 GB/h while executing. Not the log arena (reset per
+     block). Suspects, unmeasured: `State.arena` (loaded + deployed code is never freed), `Node.chain_mem`, tx
+     gossip known/announce sets (1.2 M announcements), peer candidate table (11,619 dials), kept payload bodies.
+     NEXT: a counting allocator per subsystem exposed in /metrics, run 1 h, read which one grows. Until then a
+     soak is pointless; do not just raise the limit (uncapped it swaps the validator clients).
 5. newPayload latency on mainnet (p50 ~520–650 ms, p99 ~1.8 s); then a multi-day soak; then Amsterdam EIPs.
 6. Known flaky under load: `snap sync: wholesale storage changes are healed with ranges…` (timing-dependent
    bounds; 12/12 alone, failed once inside the full suite on two shared cores).
