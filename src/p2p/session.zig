@@ -17,6 +17,15 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 /// `std.Io.Reader` over a stream socket whose reads stop at `deadline` (awake clock, ns).
+/// Bound blocking writes on `stream` (SO_SNDTIMEO): a peer / client that stops reading makes a
+/// write fail after `ms` instead of holding the thread for ever (review 2026-11-12 #9). Reads
+/// have their own deadlines (`TimedReader`). Best effort: an error here leaves the socket as is.
+pub fn setSendTimeout(stream: Io.net.Stream, ms: i64) void {
+    const linux = std.os.linux;
+    var tv: linux.timeval = .{ .sec = @intCast(@divFloor(ms, 1000)), .usec = @intCast(@mod(ms, 1000) * 1000) };
+    _ = linux.setsockopt(stream.socket.handle, linux.SOL.SOCKET, linux.SO.SNDTIMEO, @ptrCast(&tv), @sizeOf(linux.timeval));
+}
+
 pub const TimedReader = struct {
     io: Io,
     handle: Io.net.Socket.Handle,
@@ -208,6 +217,7 @@ pub const Peer = struct {
         self.tr = .init(io, self.stream, &self.rbuf);
         self.sw = self.stream.writer(io, &self.wbuf);
         self.tr.setTimeout(timeout_ms);
+        setSendTimeout(self.stream, @max(timeout_ms, 30_000));
     }
 
     /// `acceptStream` with the dial side's ownership rule: on failure the stream is NOT
@@ -242,6 +252,7 @@ pub const Peer = struct {
         self.tr = .init(io, self.stream, &self.rbuf);
         self.sw = self.stream.writer(io, &self.wbuf);
         self.tr.setTimeout(timeout_ms);
+        setSendTimeout(self.stream, @max(timeout_ms, 30_000));
         if (remote) |r| {
             self.conn = try Conn.initiate(gpa, io, &self.tr.interface, &self.sw.interface, sk, r);
         } else {

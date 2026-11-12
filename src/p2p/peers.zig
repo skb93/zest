@@ -1015,12 +1015,18 @@ pub const Manager = struct {
             const now = self.nowMs();
             if (send) |j| {
                 const id = peer.nextId();
-                const code: u64, const q = switch (j.req) {
-                    .headers => |h| .{ eth.Code.block_headers, eth.encodeGetBlockHeaders(self.gpa, id, h) catch break :loop },
-                    .bodies => |b| .{ eth.Code.block_bodies, eth.encodeGetBlockBodies(self.gpa, id, b) catch break :loop },
+                // The job is marked sent: if the request cannot be encoded or written, it must
+                // still complete (as gone), or its submitter waits for ever (review #4).
+                const enc: ?struct { u64, []u8 } = switch (j.req) {
+                    .headers => |h| if (eth.encodeGetBlockHeaders(self.gpa, id, h)) |x| .{ eth.Code.block_headers, x } else |_| null,
+                    .bodies => |bb| if (eth.encodeGetBlockBodies(self.gpa, id, bb)) |x| .{ eth.Code.block_bodies, x } else |_| null,
                     // GetReceipts has the GetBlockBodies shape: [id, [hash…]].
-                    .receipts => |b| .{ eth.Code.receipts, eth.encodeGetBlockBodies(self.gpa, id, b) catch break :loop },
-                    .snap => |r| .{ peer.snapRel(r.code() + 1), snap.encodeRequest(self.gpa, id, r) catch break :loop },
+                    .receipts => |bb| if (eth.encodeGetBlockBodies(self.gpa, id, bb)) |x| .{ eth.Code.receipts, x } else |_| null,
+                    .snap => |r| if (snap.encodeRequest(self.gpa, id, r)) |x| .{ peer.snapRel(r.code() + 1), x } else |_| null,
+                };
+                const code: u64, const q = enc orelse {
+                    self.complete(s, gen, j.tag, .gone);
+                    break :loop;
                 };
                 const code_req: u64 = switch (j.req) {
                     .headers => eth.Code.get_block_headers,
@@ -1030,6 +1036,7 @@ pub const Manager = struct {
                 };
                 peer.sendEth(code_req, q) catch {
                     self.gpa.free(q);
+                    self.complete(s, gen, j.tag, .gone);
                     break :loop;
                 };
                 self.gpa.free(q);

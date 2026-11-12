@@ -745,6 +745,9 @@ pub const Gossip = struct {
         g.lock();
         defer g.unlock();
         if (!r.breach) g.recent.add(&r.hash);
+        // Announced earlier and not being fetched: the full tx just arrived another way, so
+        // drop the pending fetch (else it is downloaded again after `arrive_ms`: review #13).
+        if (!r.breach) g.settleTracked(&r.hash);
         switch (r.result) {
             .added => {
                 g.stats.added += 1;
@@ -775,8 +778,13 @@ pub const Gossip = struct {
         g.propagateLocked(info, null);
     }
 
+    fn settleTracked(g: *Gossip, h: *const Hash) void {
+        if (g.tracked.getPtr(h.*)) |t| if (t.fetching == null) g.untrack(h);
+    }
+
     fn propagateLocked(g: *Gossip, info: TxInfo, source: ?PeerRef) void {
         _ = source; // the source is excluded by its known set (marked on receipt)
+        g.settleTracked(&info.hash);
         var cands: [256]u32 = undefined;
         var n: usize = 0;
         for (g.peers, 0..) |*ps, i| {

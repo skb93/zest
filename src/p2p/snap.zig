@@ -36,6 +36,9 @@ pub const length = 8;
 pub const soft_response_limit = 2 << 20;
 pub const max_code_lookups = 1024;
 pub const max_trie_node_lookups = 1024;
+/// Items of one list in a snap message (proof nodes, codes, trie nodes, path sets, slot lists):
+/// far above anything a 2 MiB answer or a 1,024-item request holds.
+pub const max_list_items = 16_384;
 
 pub const empty_code_hash: Hash = keccak("");
 
@@ -216,6 +219,8 @@ fn hashList(ar: Allocator, item: rlp.Item) Error![]Hash {
 fn bytesList(ar: Allocator, item: rlp.Item) Error![]const []const u8 {
     var it = item.list() catch return error.BadMessage;
     const n = it.count() catch return error.BadMessage;
+    // 16 MiB of 1-byte items would otherwise allocate 268 MiB of slices before any check (review #11).
+    if (n > max_list_items) return error.BadMessage;
     const out = try ar.alloc([]const u8, n);
     for (out) |*x| x.* = (try next(&it)).bytes() catch return error.BadMessage;
     return out;
@@ -352,6 +357,7 @@ pub fn decodeStorageRanges(ar: Allocator, payload: []const u8) Error!StorageRang
     var lit = (try next(&it)).list() catch return error.BadMessage;
     const proof = try bytesList(ar, try next(&it));
     const n = lit.count() catch return error.BadMessage;
+    if (n > max_list_items) return error.BadMessage;
     const slots = try ar.alloc(SlotList, n);
     for (slots) |*sl| {
         var sit = (try next(&lit)).list() catch return error.BadMessage;

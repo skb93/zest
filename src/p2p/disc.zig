@@ -311,6 +311,9 @@ pub const Service = struct {
     fn handle(self: *Service, data: []const u8, from: std.Io.net.IpAddress) !void {
         const d = try v4.decode(data, self.unixNow(), &self.nodes_buf);
         const id = keccak(&d.sender);
+        // Our own packet sent back to us (captured / reflected): `addNode` refuses our id, so the
+        // lookup below would stay null (Gemini review 2026-11-12 #1: one UDP packet = crash).
+        if (std.mem.eql(u8, &id, &self.table.self_id)) return error.SelfPacket;
         const from_ip = Ip.fromAddress(from);
         const from_port = from.getPort();
         var p = self.peers.getPtr(id);
@@ -331,11 +334,17 @@ pub const Service = struct {
                     self.stats.unsolicited += 1;
                     return;
                 }
+                // Unsolicited pings must not fill the node set (then lookups stop for good and the
+                // map grows without bound: review #10).
+                if (self.peers.count() >= self.opts.max_nodes) {
+                    self.stats.unsolicited += 1;
+                    return;
+                }
                 _ = try self.addNode(.{ .ip = from_ip, .udp = from_port, .tcp = d.packet.ping.from.tcp, .id = d.sender }, false);
                 p = self.peers.getPtr(id);
             }
         }
-        const peer = p.?;
+        const peer = p orelse return error.UnknownSender;
         const now = self.nowMs();
         switch (d.packet) {
             .ping => |x| {
@@ -678,6 +687,25 @@ test "listening: the ENR advertises tcp/udp (+ eth) only when listening; unsolic
     try c.pollUntil(c.nowMs() + 200);
     try testing.expectEqual(@as(u64, 1), c.stats.unsolicited);
     try testing.expectEqual(@as(u64, 0), c.stats.pkts_out);
+}
+
+test "our own ping reflected back to a listening node is refused, not dereferenced (review 2026-11-12 #1)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const lo: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var a = try Service.init(gpa, io, @splat(0x75), lo, .{ .allow_private = true, .listen_tcp = 30396 });
+    defer a.deinit();
+    var b = try Service.init(gpa, io, @splat(0x76), lo, .{ .allow_private = true });
+    defer b.deinit();
+    // A Ping signed with A's own key, sent to A from B's socket (a captured / reflected packet).
+    var out: [v4.max_packet]u8 = undefined;
+    const ep: v4.Endpoint = .{ .ip = .v4(.{ 127, 0, 0, 1 }), .udp = a.localPort(), .tcp = 30396 };
+    const e = try v4.encode(&out, &a.sk, .{ .ping = .{ .from = ep, .to = ep, .expiration = a.exp() } });
+    const to: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(a.localPort()) };
+    try b.sock.send(io, &to, e.bytes);
+    try a.pollUntil(a.nowMs() + 200);
+    try testing.expectEqual(@as(?anyerror, error.SelfPacket), a.stats.last_reject);
+    try testing.expectEqual(@as(u64, 0), a.stats.pings_answered);
 }
 
 test "Neighbors flood: one bonded peer cannot fill the node set (security review S5)" {

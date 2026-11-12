@@ -312,9 +312,9 @@ pub fn dispatchUser(n: *Node, apis: Apis, ar: Allocator, method: []const u8, par
     return dispatch(n, ar, method, params);
 }
 
-/// eth_ / net_ / web3_ methods (the Engine API port forwards here: all of
-/// them, whatever `apis` says). Null: not such a method. Must be called with
-/// `n.mutex` held.
+/// eth_ / net_ / web3_ methods (the Engine API port forwards only the spec's eth_
+/// subset here, see `engine.Node.dispatch`). Null: not such a method. Must be called
+/// with `n.mutex` held.
 pub fn dispatch(n: *Node, ar: Allocator, method: []const u8, params: []const json.Value) !?Outcome {
     const m = std.meta.stringToEnum(Method, method) orelse return null;
     n.expired_hit = false;
@@ -888,6 +888,18 @@ fn firstLogIndex(rs: []const Receipt, i: usize) usize {
 
 /// The canonical location of a mined transaction.
 pub fn canonicalTx(n: *Node, ar: Allocator, hash: Hash) !?struct { node: *const tree_mod.Node, index: usize } {
+    // Disk mode with a fork choice still unpersisted (`Tree.setForkChoiceLazy`): the stored tx
+    // index lags the head the CL was just told about, so look through the in-memory canonical
+    // blocks first (review 2026-11-12 #7: receipts of just-included txs answered null).
+    if (n.disk and n.tree.fc_unpersisted) {
+        var cur = n.tree.head;
+        while (n.tree.get(cur)) |node| {
+            const b = node.block orelse break;
+            for (b.txs, 0..) |*t, i| if (std.mem.eql(u8, &t.hash, &hash)) return .{ .node = node, .index = i };
+            if (std.mem.eql(u8, &cur, &n.tree.base)) break;
+            cur = node.header.parent_hash;
+        }
+    }
     for (try n.chain.txLocations(ar, hash)) |loc| {
         if (!try isCanonical(n, loc.block)) continue;
         return .{ .node = n.blockNode(loc.block).?, .index = loc.index };
@@ -2133,8 +2145,9 @@ test "eth: state, blocks, txs, receipts, logs on an engine-built chain" {
     try testing.expectEqual(@as(usize, 0), (try rpcResult(ar, h, "eth_getLogs", "[{\"fromBlock\":\"0x3\"}]")).array.items.len); // no match: fine
     t.n.user_opts.max_logs = 20_000;
 
-    // The Engine API port answers the same eth_ methods.
-    try expectStr(ar, t.n.handler(), "eth_getBalance", "[" ++ to77 ++ ",\"latest\"]", "0x5");
+    // The Engine API port answers only the spec's eth_ subset (review 2026-11-12 #12).
+    try expectCode(ar, t.n.handler(), "eth_getBalance", "[" ++ to77 ++ ",\"latest\"]", -32601);
+    try expectStr(ar, t.n.handler(), "eth_chainId", "[]", try fmtA(ar, "0x{x}", .{t.n.spec.chain_id}));
     // Nothing above changed the state.
     try testing.expectEqualSlices(u8, &t.n.headerOf(t.n.tree.head).?.state_root, &(try t.n.st.stateRoot(testing.allocator)));
 }

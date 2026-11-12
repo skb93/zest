@@ -184,6 +184,12 @@ const Published = struct {
     pending: usize = 0,
     pool: usize = 0,
     pruned: usize = 0,
+    // Node counters for /metrics, copied under the node lock (the metrics thread must not read
+    // `engine.Node` fields directly: a data race, review 2026-11-12 #5).
+    node_stats: @FieldType(engine.Node, "stats") = .{},
+    prof_sums: @FieldType(engine.Node, "prof_sums") = .{ .{}, .{} },
+    prof_calls: @FieldType(engine.Node, "prof_calls") = .{ 0, 0 },
+    codes_wanted: usize = 0,
 
     fn provider(self: *Published) serve.Provider {
         return .{ .ptr = self, .vt = &.{ .head = pHead, .begin = pBegin } };
@@ -224,6 +230,10 @@ const Published = struct {
         self.pending = n.pending.items.len;
         self.pool = n.pool.count;
         self.pruned = n.tree.pruned;
+        self.node_stats = n.stats;
+        self.prof_sums = n.prof_sums;
+        self.prof_calls = n.prof_calls;
+        self.codes_wanted = n.missing_codes.count();
     }
 
     /// eth/69 `earliestBlock`: the history tail (history expiry), else the base.
@@ -489,15 +499,14 @@ const MetricsCtx = struct {
         try w.writeAll("# HELP zest_sync_state Sync driver state (1 = current).\n# TYPE zest_sync_state gauge\n");
         const cur = m.drv.getState();
         inline for (@typeInfo(sync.State).@"enum".field_names, 0..) |nm, i| try w.print("zest_sync_state{{state=\"{s}\"}} {d}\n", .{ nm, @intFromBool(@intFromEnum(cur) == i) });
-        const ds = m.drv.stats;
-        try metrics.counter(w, "zest_sync_jobs_total", "CL sync targets started.", ds.jobs);
-        try metrics.counter(w, "zest_sync_jobs_failed_total", "CL sync targets abandoned.", ds.jobs_failed);
+        try metrics.counter(w, "zest_sync_jobs_total", "CL sync targets started.", @atomicLoad(u64, &m.drv.stats.jobs, .monotonic));
+        try metrics.counter(w, "zest_sync_jobs_failed_total", "CL sync targets abandoned.", @atomicLoad(u64, &m.drv.stats.jobs_failed, .monotonic));
         if (m.mgr) |mg| {
             const c = mg.counts();
             try metrics.gauge(w, "zest_p2p_peers", "Established devp2p sessions.", c.established);
             try metrics.gauge(w, "zest_p2p_dialing", "Dials in progress.", c.dialing);
             try metrics.gauge(w, "zest_p2p_candidates", "Known dial candidates.", c.candidates);
-            const st = mg.stats;
+            const st = mg.statsCopy();
             try metrics.counter(w, "zest_p2p_dials_total", "TCP dials made.", st.attempts);
             try metrics.counter(w, "zest_p2p_sessions_total", "Sessions established.", st.established_total);
             try metrics.counter(w, "zest_p2p_tcp_in_bytes_total", "devp2p bytes received.", st.bytes_in);
@@ -517,26 +526,26 @@ const MetricsCtx = struct {
                 try metrics.counter(w, "zest_txgossip_served_txs_total", "Txs served by GetPooledTransactions.", gs.serve_txs);
             }
         } else try metrics.gauge(w, "zest_p2p_peers", "Established devp2p sessions.", 0);
-        const n = m.o.node;
-        try metrics.counter(w, "zest_engine_new_payload_total", "engine_newPayload calls.", n.stats.new_payload);
-        try metrics.counter(w, "zest_engine_forkchoice_updated_total", "engine_forkchoiceUpdated calls.", n.stats.fcu);
-        try metrics.counter(w, "zest_engine_codes_missing_total", "Bytecodes blocks needed that the store lacked.", n.stats.codes_missing);
-        try metrics.counter(w, "zest_engine_codes_fetched_total", "Missing bytecodes fetched from peers (GetByteCodes) and stored.", n.stats.codes_fetched);
-        try metrics.gauge(w, "zest_engine_codes_wanted", "Missing bytecodes still wanted.", n.missing_codes.count());
-        try metrics.counter(w, "zest_engine_forkchoice_old_head_total", "forkchoiceUpdated to a canonical ancestor of the head: VALID, nothing changed.", n.stats.old_head);
+        const n = m.o.node; // atomics only (rpc_stats); everything else from the snapshot `p`
+        try metrics.counter(w, "zest_engine_new_payload_total", "engine_newPayload calls.", p.node_stats.new_payload);
+        try metrics.counter(w, "zest_engine_forkchoice_updated_total", "engine_forkchoiceUpdated calls.", p.node_stats.fcu);
+        try metrics.counter(w, "zest_engine_codes_missing_total", "Bytecodes blocks needed that the store lacked.", p.node_stats.codes_missing);
+        try metrics.counter(w, "zest_engine_codes_fetched_total", "Missing bytecodes fetched from peers (GetByteCodes) and stored.", p.node_stats.codes_fetched);
+        try metrics.gauge(w, "zest_engine_codes_wanted", "Missing bytecodes still wanted.", p.codes_wanted);
+        try metrics.counter(w, "zest_engine_forkchoice_old_head_total", "forkchoiceUpdated to a canonical ancestor of the head: VALID, nothing changed.", p.node_stats.old_head);
         try w.writeAll("# HELP zest_engine_phase_seconds_total Time of engine_newPayload / engine_forkchoiceUpdated calls by phase (summed; `engine.Prof`).\n# TYPE zest_engine_phase_seconds_total counter\n");
-        for (n.prof_sums, [_][]const u8{ "new_payload", "forkchoice_updated" }) |s, call| {
+        for (p.prof_sums, [_][]const u8{ "new_payload", "forkchoice_updated" }) |s, call| {
             inline for (@typeInfo(engine.Prof).@"struct".field_names) |name| {
                 if (@TypeOf(@field(s, name)) == u64 and !comptime (std.mem.eql(u8, name, "number") or std.mem.eql(u8, name, "txs") or std.mem.eql(u8, name, "gas") or std.mem.eql(u8, name, "reads") or std.mem.startsWith(u8, name, "flt_") or std.mem.startsWith(u8, name, "pf_")))
                     try w.print("zest_engine_phase_seconds_total{{call=\"{s}\",phase=\"{s}\"}} {d}\n", .{ call, name, @as(f64, @floatFromInt(@field(s, name))) / 1e9 });
             }
         }
-        try metrics.counter(w, "zest_engine_phase_calls_total", "engine_newPayload calls timed by phase.", n.prof_calls[0]);
-        try metrics.counter(w, "zest_engine_forkchoice_deferred_total", "forkchoiceUpdated calls whose persistence waited for the previous commit's sync in the background.", n.stats.fc_deferred);
-        try metrics.counter(w, "zest_engine_major_faults_total", "Major page faults during engine_newPayload calls.", n.prof_sums[0].flt_total);
-        try metrics.counter(w, "zest_engine_state_reads_total", "Store point reads (cache misses) during engine_newPayload execution.", n.prof_sums[0].reads);
+        try metrics.counter(w, "zest_engine_phase_calls_total", "engine_newPayload calls timed by phase.", p.prof_calls[0]);
+        try metrics.counter(w, "zest_engine_forkchoice_deferred_total", "forkchoiceUpdated calls whose persistence waited for the previous commit's sync in the background.", p.node_stats.fc_deferred);
+        try metrics.counter(w, "zest_engine_major_faults_total", "Major page faults during engine_newPayload calls.", p.prof_sums[0].flt_total);
+        try metrics.counter(w, "zest_engine_state_reads_total", "Store point reads (cache misses) during engine_newPayload execution.", p.prof_sums[0].reads);
         try w.writeAll("# HELP zest_engine_payload_status_total PayloadStatus answers.\n# TYPE zest_engine_payload_status_total counter\n");
-        try w.print("zest_engine_payload_status_total{{status=\"VALID\"}} {d}\nzest_engine_payload_status_total{{status=\"INVALID\"}} {d}\nzest_engine_payload_status_total{{status=\"SYNCING\"}} {d}\nzest_engine_payload_status_total{{status=\"ACCEPTED\"}} {d}\n", .{ n.stats.valid, n.stats.invalid, n.stats.syncing, n.stats.accepted });
+        try w.print("zest_engine_payload_status_total{{status=\"VALID\"}} {d}\nzest_engine_payload_status_total{{status=\"INVALID\"}} {d}\nzest_engine_payload_status_total{{status=\"SYNCING\"}} {d}\nzest_engine_payload_status_total{{status=\"ACCEPTED\"}} {d}\n", .{ p.node_stats.valid, p.node_stats.invalid, p.node_stats.syncing, p.node_stats.accepted });
         try w.writeAll("# HELP zest_rpc_requests_total JSON-RPC calls by method (Engine API + user port).\n# TYPE zest_rpc_requests_total counter\n");
         for (engine.stat_names, &n.rpc_stats) |nm, *s| {
             const c = s.count.load(.monotonic);

@@ -309,7 +309,7 @@ pub const Driver = struct {
                 return self.drain(20);
             }
             self.job = .{ .target = ct.t, .seq = ct.seq, .cursor = ct.t.hash };
-            self.stats.jobs += 1;
+            _ = @atomicRmw(u64, &self.stats.jobs, .Add, 1, .monotonic);
             self.fail_logged = false;
             log.info("sync target", .{ .hash = ct.t.hash, .number = ct.t.number });
             if (ct.t.number) |n| self.node.sync_highest.store(n, .monotonic);
@@ -433,7 +433,7 @@ pub const Driver = struct {
 
     fn failJob(self: *Driver, j: *Job, e: anyerror) void {
         log.err("sync job failed", .{ .target = j.target.hash, .phase = j.phase, .err = e });
-        self.stats.jobs_failed += 1;
+        _ = @atomicRmw(u64, &self.stats.jobs_failed, .Add, 1, .monotonic);
         self.clearTarget(j.seq);
         self.freeJob(j);
         self.job = null;

@@ -248,6 +248,15 @@ const Rpc = struct {
     ar: Allocator,
     tot: *Totals,
     id: usize = 0,
+    /// The user RPC port (Engine API port + 1): every non-`engine_` method goes there; the
+    /// Engine API port only serves the spec's small eth_ subset.
+    user_port: u16 = 0,
+    user: ?*srv.Client = null,
+
+    fn closeUser(r: *Rpc) void {
+        if (r.user) |u| u.close();
+        r.user = null;
+    }
 
     fn call(r: *Rpc, method: []const u8, params: []const u8) !json.Value {
         r.id += 1;
@@ -256,7 +265,11 @@ const Rpc = struct {
         const tok = try jwt.sign(&buf, &secret, nowSecs(r.io));
         const auth = try std.fmt.allocPrint(r.ar, "Bearer {s}", .{tok});
         const body = try std.fmt.allocPrint(r.ar, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ r.id, method, params });
-        const resp = try r.client.post(r.ar, auth, body);
+        const cl = if (std.mem.startsWith(u8, method, "engine_")) r.client else blk: {
+            if (r.user == null) r.user = try srv.Client.connect(std.heap.smp_allocator, r.io, .{ .ip4 = Io.net.Ip4Address.loopback(r.user_port) });
+            break :blk r.user.?;
+        };
+        const resp = try cl.post(r.ar, auth, body);
         if (resp.status != 200) return error.HttpStatusNot200;
         return json.parseFromSliceLeaky(json.Value, r.ar, resp.body, .{});
     }
@@ -321,7 +334,8 @@ fn runCase(io: Io, ar: Allocator, o: *const Opts, tot: *Totals, prng: *std.Rando
     {
         const cl = try run.connect(&c1);
         defer cl.close();
-        var r: Rpc = .{ .io = io, .client = cl, .ar = ar, .tot = tot };
+        var r: Rpc = .{ .io = io, .client = cl, .ar = ar, .tot = tot, .user_port = o.port_base + 1 };
+        defer r.closeUser();
         for (steps.items[0..stop_after]) |s| {
             if (try doStep(&r, payloads, s, genesis_hex)) |why| return why;
             if (s.fcu) acked += 1;
@@ -344,7 +358,8 @@ fn runCase(io: Io, ar: Allocator, o: *const Opts, tot: *Totals, prng: *std.Rando
     const cl2 = try run.connect(&c2);
     var cl2_open = true;
     defer if (cl2_open) cl2.close();
-    var r2: Rpc = .{ .io = io, .client = cl2, .ar = ar, .tot = tot };
+    var r2: Rpc = .{ .io = io, .client = cl2, .ar = ar, .tot = tot, .user_port = o.port_base + 1 };
+    defer r2.closeUser();
     const log2 = run.log(&c2);
     if (o.kill == .term and std.mem.indexOf(u8, log2, "clean=true") == null) return try std.fmt.allocPrint(ar, "reopen after SIGTERM was not clean (store needed repair); log:\n{s}", .{tail(log2)});
     const head = str((try r2.result("eth_getBlockByNumber", "[\"latest\",false]")).object.get("hash")) orelse return "no head after restart";
@@ -392,7 +407,8 @@ fn runCase(io: Io, ar: Allocator, o: *const Opts, tot: *Totals, prng: *std.Rando
     const cl3 = try run.connect(&c3);
     var cl3_open = true;
     defer if (cl3_open) cl3.close();
-    var r3: Rpc = .{ .io = io, .client = cl3, .ar = ar, .tot = tot };
+    var r3: Rpc = .{ .io = io, .client = cl3, .ar = ar, .tot = tot, .user_port = o.port_base + 1 };
+    defer r3.closeUser();
     if (std.mem.indexOf(u8, run.log(&c3), "clean=true") == null) return "second reopen not clean";
     const after = try json.Stringify.valueAlloc(ar, try r3.result("eth_getBlockByNumber", "[\"latest\",true]"), .{});
     if (!std.mem.eql(u8, before, after)) return "eth_getBlockByNumber(latest, true) differs after the restart";

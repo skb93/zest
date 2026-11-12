@@ -57,6 +57,7 @@ pub const Server = struct {
             };
             defer stream.close(s.io);
             if (s.stopping.load(.acquire)) return;
+            @import("../p2p/session.zig").setSendTimeout(stream, 10_000); // single-threaded: one stalled reader must not wedge it
             s.serve(stream) catch {};
             stream.shutdown(s.io, .both) catch {};
         }

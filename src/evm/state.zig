@@ -708,6 +708,11 @@ pub const State = struct {
         const gop = try s.block_slots.getOrPut(s.gpa, .{ .addr = addr, .key = key });
         if (gop.found_existing) return;
         const pre = must(s.block_accounts.getPtr(addr), "account recorded in the block undo log before its slot");
+        // After a deletion in this block the moved-aside storage is only a cache in disk /
+        // witness mode, so `orelse 0` may not be the block-start value there. Such entries
+        // are never used: the account is `deleted_in_block` (skipped by `syncTries`), disk
+        // mode rolls back by aborting the transaction, and witness rollback drops the cache
+        // (`storage_reset`). In memory mode the moved storage is complete and 0 is exact.
         gop.value_ptr.* = if (!pre.existed)
             0
         else if (pre.moved_storage) |*ms|
@@ -1062,10 +1067,14 @@ pub const State = struct {
             }
             // Witness mode: a deleted account's storage is only partly known, so
             // `syncTries` must not rebuild it from `storage`; return its trie to
-            // the block-start root instead. Its cache is now the block-start
-            // cache, and its slot entries (whose block-start value may be unknown:
+            // the block-start root instead, and DROP its cache: the storage moved
+            // aside at the deletion holds this block's writes made before it, not
+            // block-start values (Gemini review 2026-11-12 #3: SSTORE then delete then
+            // a rejected block left the written value cached). Later reads go back to
+            // the witness. Its slot entries (whose recorded value may be unknown:
             // recorded after the deletion) are skipped below and by `syncTries`.
             if (pre.deleted_in_block) if (s.witness_nodes) |wn| {
+                a.storage.clearRetainingCapacity();
                 if (s.storage_tries.fetchRemove(addr)) |kv| {
                     var t = kv.value;
                     t.deinit();
@@ -1314,6 +1323,33 @@ test "witness: rollback of a deleted account restores its storage trie" {
     const deleted_root = try w.commitRoot();
     try std.testing.expect(!std.mem.eql(u8, &deleted_root, &fx.root));
     try w.rollbackBlock(); // e.g. the header's state root did not match
+    try std.testing.expectEqual(fx.root, try w.commitRoot());
+}
+
+test "witness: rollback after SSTORE then deletion restores block-start slot values (review 2026-11-12 #3)" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const addr: Address = @splat(0x67);
+    var nodes: mpt.NodeMap = .empty;
+    const fx = try witnessFixture(gpa, arena.allocator(), addr, 5, &nodes);
+    var w = State.init(gpa);
+    defer w.deinit();
+    const a = try w.getOrCreate(addr);
+    a.storage_root = fx.sroot;
+    a.fresh = false;
+    try a.storage.put(gpa, 1, 10);
+    w.endTx();
+    try w.enableWitnessTracking(fx.root, &nodes, null);
+    try w.sstore(addr, 1, 99); // written in the block…
+    try w.sstore(addr, 2, 77);
+    w.endTx();
+    try w.addBalance(addr, 0); // …then the (empty) account is deleted
+    w.endTx();
+    try w.rollbackBlock();
+    // Block-start values, not the in-block writes (the bug left 99 / 77 cached).
+    try std.testing.expectEqual(@as(u256, 10), w.sload(addr, 1));
+    try std.testing.expectEqual(@as(u256, 20), w.sload(addr, 2));
     try std.testing.expectEqual(fx.root, try w.commitRoot());
 }
 

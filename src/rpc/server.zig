@@ -47,6 +47,7 @@ pub const WsOptions = struct {
     queue_bytes: usize = 64 << 20,
 };
 const TimedReader = @import("../p2p/session.zig").TimedReader;
+const setSendTimeout = @import("../p2p/session.zig").setSendTimeout;
 
 pub const Options = struct {
     address: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(8551) },
@@ -216,6 +217,7 @@ pub const Server = struct {
                 stream.close(s.io);
                 return;
             }
+            setSendTimeout(stream, 30_000); // a client that never reads cannot pin the thread
             s.reap();
             s.conns_mutex.lockUncancelable(s.io);
             const open_conns = s.conns.items.len;

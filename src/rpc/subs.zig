@@ -629,15 +629,19 @@ pub const Hub = struct {
                 f.last_poll = h.now(n);
                 var out: Writer.Allocating = .init(ar);
                 const w = &out.writer;
+                // Free the items exactly once, whatever the writer does (an early OutOfMemory used
+                // to leave already-freed slices in `f.items`: a double free later; review #6).
+                defer {
+                    for (f.items.items) |x| h.gpa.free(x);
+                    f.items.clearRetainingCapacity();
+                    f.bytes = 0;
+                }
                 w.writeByte('[') catch return error.OutOfMemory;
                 for (f.items.items, 0..) |x, k| {
                     if (k > 0) w.writeByte(',') catch return error.OutOfMemory;
                     w.writeAll(x) catch return error.OutOfMemory;
-                    h.gpa.free(x);
                 }
                 w.writeByte(']') catch return error.OutOfMemory;
-                f.items.clearRetainingCapacity();
-                f.bytes = 0;
                 return .{ .result = out.written() };
             },
             .eth_getFilterLogs => {

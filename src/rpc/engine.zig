@@ -403,6 +403,17 @@ pub const Node = struct {
         n.mutex.unlock(n.io);
     }
 
+    /// forkchoiceUpdated: a set finalized block may not be newer than a set safe block.
+    fn fcOrderOk(n: *Node, safe: Hash, fin: Hash) bool {
+        if (std.mem.eql(u8, &safe, &zero_hash) or std.mem.eql(u8, &fin, &zero_hash)) return true;
+        if (std.mem.eql(u8, &safe, &fin)) return true;
+        if (n.tree.get(safe) != null and n.tree.get(fin) != null) return n.isAncestor(fin, safe);
+        // At least one below the tree's root (canonical there, or rejected later): by number.
+        const sh = n.headerOf(safe) orelse return true; // unknown: the per-hash checks decide
+        const fh = n.headerOf(fin) orelse return true;
+        return fh.number <= sh.number;
+    }
+
     /// Persist a fork choice a forkchoiceUpdated deferred (`fc_flush`), once the overlapped
     /// sync it would have waited for is done (`force`: wait for it, e.g. at shutdown).
     /// Takes the lock; called by the node's main loop.
@@ -568,8 +579,15 @@ pub const Node = struct {
     };
 
     fn dispatch(n: *Node, ar: Allocator, method: []const u8, params: []const json.Value) !Outcome {
-        const m = std.meta.stringToEnum(Method, method) orelse
-            return try eth.dispatch(n, ar, method, params) orelse .fail(rpc.method_not_found);
+        const m = std.meta.stringToEnum(Method, method) orelse {
+            // Only the eth_ subset the Engine API spec puts on this port (execution-apis
+            // engine/common.md): the rest (sendRawTransaction aside, which the spec lists) has
+            // the user port's limits and namespaces; this port has a 128 MiB body and no JSON
+            // value cap (review 2026-11-12 #12).
+            const allowed = [_][]const u8{ "eth_blockNumber", "eth_call", "eth_chainId", "eth_getCode", "eth_getBlockByHash", "eth_getBlockByNumber", "eth_getLogs", "eth_sendRawTransaction", "eth_syncing" };
+            for (allowed) |a| if (std.mem.eql(u8, a, method)) return try eth.dispatch(n, ar, method, params) orelse .fail(rpc.method_not_found);
+            return .fail(rpc.method_not_found);
+        };
         return switch (m) {
             .engine_newPayloadV2 => n.newPayload(ar, params, 2),
             .engine_newPayloadV3 => n.newPayload(ar, params, 3),
@@ -1168,6 +1186,10 @@ pub const Node = struct {
             }
             return fcuResult(ar, .syncing, null);
         };
+        // Finalized must not be newer than safe (both on the head's chain; checked below). Both
+        // modes check it before anything is applied (review 2026-11-12 #8: memory mode never
+        // checked it; disk mode clamped both to the root first and so lost the order).
+        if (!n.fcOrderOk(safe, fin)) return .fail(rpc.invalid_forkchoice_state);
         if (n.disk) {
             // Safe / finalized: on the head's chain in the tree, or canonical below its root
             // (then the root: finalization does not move back).
@@ -1210,8 +1232,8 @@ pub const Node = struct {
                 if (std.mem.eql(u8, &h, &zero_hash)) continue;
                 if (!n.isAncestor(h, head)) return .fail(rpc.invalid_forkchoice_state);
             }
-            // Apply atomically (nothing below can fail).
-            n.tree.setHead(head) catch unreachable;
+            // Apply atomically (nothing below can fail: memory mode, the head is in the tree).
+            n.tree.setHead(head) catch |e| std.debug.panic("zest invariant violated: memory-mode setHead failed: {t}", .{e});
             n.safe = safe;
             n.finalized = fin;
             n.poolForkchoice(old_head, old_fin, fin);

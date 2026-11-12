@@ -108,6 +108,30 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
    really closed) and S7 is time-budgeted (fails under nice on two shared cores). Neither proves a fix.
 8. Open security findings: `SECURITY-REVIEW-2026-11.md` (S2 pool flooding, S3, S4, S6/S7/S18, S19).
 
+## Gemini 4 Argon review 2026-11-12 (`docs/history/review-gemini-argon-2026-11-12.md`)
+14 findings, each checked against the code before acting:
+* Fixed: #1 our own discv4 ping reflected back = null deref (`disc.handle`, now `error.SelfPacket`);
+  #2 pipeline: head moved backwards when the Engine API had already advanced it, and the decoder
+  allocated from a chunk arena `finalize` could free (now under `chunk_mu`; queued blocks keep
+  their chunk); #3 witness rollback after SSTORE + deletion left in-block values cached (cache
+  dropped, test added); #4 a job whose request failed to encode/send never completed (submitter
+  waited for ever — a plausible part of the 11-12 soak stall: "bodies" with 0 peers); #5 /metrics
+  read node fields without the lock (now a snapshot taken in `onLeave`, atomics elsewhere); #6
+  `eth_getFilterChanges` double free on OOM; #7 just-included txs invisible while a fork choice is
+  unpersisted (`canonicalTx` scans in-memory canonical blocks); #8 fcU did not check finalized ≤
+  safe (memory mode; disk mode lost the order by clamping); #9 no write timeouts on RPC / metrics /
+  p2p sockets (SO_SNDTIMEO; note: in a Debug build the std maps EAGAIN to a panic); #10 unsolicited
+  pings could fill / grow the discv4 node set; #11 snap decoders allocated per declared item
+  before any check (cap 16,384); #12 Engine API port forwarded every eth_ method (now the spec's
+  subset; nodetest sends eth_ calls to the user port); #13 tx gossip re-fetched txs that arrived
+  by broadcast / RPC; #14 stale PRODUCTION.md lines.
+* Gemini wrong (verified): simulateV1 and historical traces / proofs are NOT available in disk
+  mode (it claimed they are); its #12 named the wrong S12 (S12 is `catch unreachable` on setHead —
+  the memory-mode branch still had it: now a named panic). #8.1 (ancestor head returns VALID
+  without checking safe/finalized) matches the spec's MAY-skip and geth: kept.
+* Not done: recordSlot after a deletion records 0 in disk / witness mode (latent: those values
+  are never used — documented at `recordSlot`).
+
 ## Fixed 2026-11-10 (review round)
 * Recovered + merged the ranged snap heal (agent 42) that existed only as uncommitted worktree files.
 * Merged the security review branch (agent 33). Its `listenExclusive` cleared SO_REUSEPORT *after* bind, which

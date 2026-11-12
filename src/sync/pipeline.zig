@@ -501,7 +501,12 @@ pub const Pipeline = struct {
     }
 
     fn decodeOne(self: *Pipeline, it: Item) !*const blk.Block {
-        const ba = try self.chunkFor(it.number);
+        // The whole decode allocates from the chunk's arena: hold `chunk_mu` so `finalize`
+        // cannot free that arena underneath it (review 2026-11-12 #2: the Engine API may move
+        // the tree's root past blocks the decoder is still working on).
+        self.chunk_mu.lockUncancelable(self.io);
+        defer self.chunk_mu.unlock(self.io);
+        const ba = try self.chunkForLocked(it.number);
         const raw = try ba.dupe(u8, it.raw);
         const b = try ba.create(blk.Block);
         b.* = try blk.decodeBlock(ba, raw, self.spec.chain_id);
@@ -510,9 +515,7 @@ pub const Pipeline = struct {
         return b;
     }
 
-    fn chunkFor(self: *Pipeline, n: u64) !Allocator {
-        self.chunk_mu.lockUncancelable(self.io);
-        defer self.chunk_mu.unlock(self.io);
+    fn chunkForLocked(self: *Pipeline, n: u64) !Allocator {
         if (self.chunks.items.len > 0) {
             const c = &self.chunks.items[self.chunks.items.len - 1];
             // After a `rewind`, numbers repeat: never lower `last` (an arena is freed once its
@@ -562,7 +565,9 @@ pub const Pipeline = struct {
         self.stage = .header;
         if (t.get(block.header.hash) != null) {
             // Imported meanwhile through the shared tree (the Engine API): make it the head.
-            if (!std.mem.eql(u8, &t.head, &block.header.hash)) try t.setHead(block.header.hash);
+            // …unless the Engine API already moved the head past it: never move it backwards (review #2).
+            const head_n = if (t.header(t.head)) |hh| hh.number else 0;
+            if (!std.mem.eql(u8, &t.head, &block.header.hash) and block.header.number > head_n) try t.setHead(block.header.hash);
             self.lock();
             self.exec = .{ .earliest = self.exec.earliest, .number = block.header.number, .hash = block.header.hash, .time = block.header.timestamp };
             self.unlock();
@@ -619,9 +624,14 @@ pub const Pipeline = struct {
         const root_n = t.header(t.base).?.number;
         self.chunk_mu.lockUncancelable(self.io);
         defer self.chunk_mu.unlock(self.io);
+        // Queued blocks not executed yet still point into their chunk: keep those chunks even
+        // when the root moved past them (lock order: chunk_mu, then mu).
+        self.lock();
+        const keep_from = if (self.qhead < self.queue.items.len) @min(root_n, self.queue.items[self.qhead].number) else root_n;
+        self.unlock();
         var keep: usize = 0;
         for (self.chunks.items) |c| {
-            if (c.last < root_n) {
+            if (c.last < keep_from) {
                 c.arena.deinit();
                 self.gpa.destroy(c.arena);
                 self.stats.chunks_freed += 1;

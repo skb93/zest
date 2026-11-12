@@ -99,11 +99,11 @@ mainnet last, and mainnet only as a non-validating follower.
       removed logs, filters = subscriptions; mutation `removed: false` → the 89 cases with removed logs fail);
       `zest-fuzz ws` 8.1 M inputs, 0 failures; simulateV1 goldens 70 / 95 on the chain-independent fields (11
       movePrecompileToAddress, 14 depend on hive's chain).
-      Open: simulateV1 in disk mode + `movePrecompileToAddress`, WebSocket on the Engine API port, pending-tx
-      notifications from p2p gossip (no gossip yet)
+      Open: simulateV1 in disk mode (memory mode only, `simulate.zig`) + `movePrecompileToAddress`, WebSocket on the
+      Engine API port. (Pending-tx notifications from p2p gossip: wired since agent 41: `NodeTxPool.add` → `subs.pendingTx`.)
 - [ ] Still open:
-      txpool_*, a log bloom index beyond the per-block header bloom, concurrent (lock-free) reads, `--db` node wiring
-      of `chaindata.ChainDb`
+      txpool_*, a log bloom index beyond the per-block header bloom, concurrent (lock-free) reads (S4).
+      (`chaindata.ChainDb` IS wired in disk mode: `Node.openDisk`.)
 - [ ] Hive `rpc-compat` conformance — its test chain starts at Frontier (PoW blocks 1–35) and ends in Amsterdam: zest
       cannot import it (Cancun–Osaka only); 27 / 30 chain-independent golden cases match (the 3 others expect Amsterdam gas; HANDOFF 5d)
 
@@ -121,7 +121,8 @@ mainnet last, and mainnet only as a non-validating follower.
       Shanghai, Cancun/Prague EIP subsets, BPO1/2, transitions), consume-rlp 550 / 550, devp2p eth 13 / 13 block-serving
       tests, engine-cancun 122 / 150 first run (+ fixes); 5 zest bugs fixed (blobsBundle, BlockRangeUpdate, re-sent
       payload, invalid-tx latestValidHash, genesis extraData)
-      (HANDOFF "Hive (P7)"). Open: consume-enginex at scale, devp2p tx/blob gossip, snap/1 serving,
+      (HANDOFF "Hive (P7)"). Open: consume-enginex at scale, the devp2p tx/blob gossip and snap/1 serving
+      Hive suites (implemented in agent 41; Hive devp2p eth 18 / 19, snap 3 / 5, see P3),
       Engine API V1 (Paris), an EEST exception mapper for zest; rpc-compat needs pre-merge execution
 - [ ] zest + a Hoodi consensus client, following head for ≥ 7 days (no validator keys)
 - [~] Mainnet non-validating follower (after snap sync), side by side with reth — stage 1 (11-08, agent 37, HANDOFF 7f):
