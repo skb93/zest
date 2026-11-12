@@ -129,6 +129,9 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
   mode (it claimed they are); its #12 named the wrong S12 (S12 is `catch unreachable` on setHead —
   the memory-mode branch still had it: now a named panic). #8.1 (ancestor head returns VALID
   without checking safe/finalized) matches the spec's MAY-skip and geth: kept.
+* Correction to commit 341e8a8's message: there is no "session scratch" arena to cap — snap
+  serving decodes into a per-request arena freed after each answer (`snapserve.DiskServer.answer`),
+  so Gemini's "retained for the life of the session" (#11) was wrong; the per-list item cap is the fix.
 * Not done: recordSlot after a deletion records 0 in disk / witness mode (latent: those values
   are never used — documented at `recordSlot`).
 
