@@ -270,6 +270,8 @@ pub const Server = struct {
 
     fn connLoop(c: *Conn) void {
         const s = c.server;
+        // newPayload / eth_call execute on this thread: free its jumpdest cache when it ends.
+        defer @import("../evm/interpreter.zig").releaseThreadCache();
         defer {
             // FIN from the server first: the TIME_WAIT stays on this (SO_REUSEADDR) side.
             c.stream.shutdown(s.io, .both) catch {};

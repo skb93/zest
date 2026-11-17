@@ -190,6 +190,10 @@ const Published = struct {
     prof_sums: @FieldType(engine.Node, "prof_sums") = .{ .{}, .{} },
     prof_calls: @FieldType(engine.Node, "prof_calls") = .{ 0, 0 },
     codes_wanted: usize = 0,
+    // Memory accounting (the soak's growth hunt, 2026-11-17).
+    state_arena_bytes: usize = 0,
+    code_cache: usize = 0,
+    accounts_cached: usize = 0,
 
     fn provider(self: *Published) serve.Provider {
         return .{ .ptr = self, .vt = &.{ .head = pHead, .begin = pBegin } };
@@ -234,6 +238,9 @@ const Published = struct {
         self.prof_sums = n.prof_sums;
         self.prof_calls = n.prof_calls;
         self.codes_wanted = n.missing_codes.count();
+        self.state_arena_bytes = n.st.arena.queryCapacity();
+        self.code_cache = n.st.code_cache.count();
+        self.accounts_cached = n.st.accounts.count();
     }
 
     /// eth/69 `earliestBlock`: the history tail (history expiry), else the base.
@@ -571,6 +578,10 @@ const MetricsCtx = struct {
         try w.writeAll("# HELP zest_log_lines_total Log lines written, by level.\n# TYPE zest_log_lines_total counter\n");
         inline for (@typeInfo(logm.Level).@"enum".field_names, 0..) |nm, i| try w.print("zest_log_lines_total{{level=\"{s}\"}} {d}\n", .{ nm, logm.counts[i].load(.monotonic) });
         try metrics.gauge(w, "zest_uptime_seconds", "Seconds since start.", @divFloor(nowMs(m.io) - m.live.t0_ms, 1000));
+        try metrics.gauge(w, "zest_jumpdest_cache_bytes", "Code analyses held by all threads' jumpdest caches.", zest.evm.interpreter.jumpdest_live_bytes.load(.monotonic));
+        try metrics.gauge(w, "zest_state_arena_bytes", "Bytecode copies held by the state (arena capacity).", p.state_arena_bytes);
+        try metrics.gauge(w, "zest_state_code_cache_entries", "Bytecodes cached by hash.", p.code_cache);
+        try metrics.gauge(w, "zest_state_accounts_cached", "Accounts in the state cache.", p.accounts_cached);
     }
 };
 

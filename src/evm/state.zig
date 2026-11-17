@@ -977,6 +977,11 @@ pub const State = struct {
             }
             if (s.accounts.count() >= s.cache_limit) {
                 s.dropCache();
+                // Bytecode copies (`loadCode`, `setCode`) live in `arena` and were never freed:
+                // with the accounts gone nothing points at them any more (the block's undo
+                // entries are cleared right after, `clearUndo`), so release them too.
+                s.code_cache.clearRetainingCapacity();
+                _ = s.arena.reset(.{ .retain_with_limit = 16 << 20 });
             } else {
                 // Cached accounts now match the database. Storage roots: from the
                 // block's `apply` (an account not in it is unchanged: its cached root
@@ -1028,6 +1033,11 @@ pub const State = struct {
             s.endTxSubstate();
             s.dropCache();
             s.clearUndo();
+            // Nothing references the bytecode copies any more (accounts and undo entries are
+            // gone): free them. Also bounds eth_call / simulate code overrides (security
+            // review S3), which go through `setCode` into this arena and end here.
+            s.code_cache.clearRetainingCapacity();
+            _ = s.arena.reset(.{ .retain_with_limit = 16 << 20 });
             return;
         }
         s.revert(.{ .journal = 0, .logs = 0 });

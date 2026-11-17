@@ -132,6 +132,7 @@ pub const Prefetch = struct {
     }
 
     fn worker(p: *Prefetch) void {
+        defer interp.releaseThreadCache(); // runs EVM code, then exits (one thread per payload)
         if (@import("builtin").os.tag == .linux) {
             const param: std.os.linux.sched_param = .{ .priority = 0 };
             _ = std.os.linux.sched_setscheduler(0, .{ .mode = .IDLE }, &param);

@@ -593,6 +593,7 @@ const JumpdestCache = struct {
         const an: Analysis = .{ .jumpdests = bm, .code = padded.ptr };
         c.map.putAssumeCapacityNoClobber(hash, .{ .an = an, .words = w });
         c.bytes += w.len * 8;
+        _ = jumpdest_live_bytes.fetchAdd(w.len * 8, .monotonic);
         return an;
     }
 
@@ -604,11 +605,25 @@ const JumpdestCache = struct {
         var it = c.map.valueIterator();
         while (it.next()) |e| gpa.free(e.words);
         c.map.clearRetainingCapacity();
+        _ = jumpdest_live_bytes.fetchSub(c.bytes, .monotonic);
         c.bytes = 0;
     }
 };
 
 threadlocal var jumpdest_cache: JumpdestCache = .{};
+
+/// Bytes held by every thread's jumpdest cache (metrics: `zest_jumpdest_cache_bytes`).
+pub var jumpdest_live_bytes: std.atomic.Value(usize) = .init(0);
+
+/// Free this thread's jumpdest cache. Every thread that runs EVM code and then exits must call
+/// it last (`defer`): a thread-local cache is not freed when its thread ends, so the prefetch
+/// workers (8 per payload) and RPC connection threads leaked up to 64 MiB each — the mainnet
+/// soak's ~1 GB/h of anonymous memory (2026-11-17). No frame of this thread may still run.
+pub fn releaseThreadCache() void {
+    jumpdest_cache.clear();
+    jumpdest_cache.map.deinit(JumpdestCache.gpa);
+    jumpdest_cache = .{};
+}
 
 fn analyzeJumpdests(gpa: Allocator, code: []const u8, out: *std.ArrayList(u64)) !void {
     out.clearRetainingCapacity();
@@ -1679,6 +1694,39 @@ fn testRun(code: []const u8, hashed: bool, out: []u8) !TestRun {
     });
     @memcpy(out[0..r.output.len], r.output);
     return .{ .status = r.status, .gas_used = gas - r.gas_left, .output = out[0..r.output.len] };
+}
+
+test "a thread that ran EVM code frees its jumpdest cache with releaseThreadCache (soak leak 2026-11-17)" {
+    const Worker = struct {
+        fn run(release: bool, held: *usize) void {
+            if (release) {
+                defer releaseThreadCache();
+                body(held);
+            } else body(held);
+        }
+        fn body(held: *usize) void {
+            var out: [64]u8 = undefined;
+            const before = jumpdest_live_bytes.load(.monotonic);
+            // Distinct code per run so the analysis is new: PUSH1 n, PUSH1 0, MSTORE, STOP.
+            const code = [_]u8{ 0x60, @truncate(@intFromPtr(held)), 0x60, 0x00, 0x52, 0x00 };
+            _ = testRun(&code, true, &out) catch unreachable;
+            held.* = jumpdest_live_bytes.load(.monotonic) - before;
+        }
+    };
+    var held: usize = 0;
+    const base = jumpdest_live_bytes.load(.monotonic);
+    // Without the release, the exited thread's analysis stays allocated (the leak).
+    const t0 = try std.Thread.spawn(.{}, Worker.run, .{ false, &held });
+    t0.join();
+    try std.testing.expect(held > 0);
+    try std.testing.expect(jumpdest_live_bytes.load(.monotonic) >= base + held);
+    // (That memory is now unreachable; account for it so the next check is exact.)
+    const leaked = jumpdest_live_bytes.load(.monotonic) - base;
+    // With it, the thread gives everything back before it ends.
+    const t1 = try std.Thread.spawn(.{}, Worker.run, .{ true, &held });
+    t1.join();
+    try std.testing.expect(held > 0);
+    try std.testing.expectEqual(base + leaked, jumpdest_live_bytes.load(.monotonic));
 }
 
 test "run: end of code, truncated PUSH, jumps and PC on padded code" {
