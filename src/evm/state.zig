@@ -195,6 +195,15 @@ pub const State = struct {
     code_cache: std.AutoHashMapUnmanaged(Hash, []const u8) = .empty,
     /// Drop the account cache after a block once it holds this many accounts.
     cache_limit: usize = 200_000,
+    /// … or this many storage slots, or this many bytes of bytecode (accounts hold slices into
+    /// the code arena, so both go together). High on purpose: a mainnet block adds ~0.5 MB of
+    /// code while warming up, and dropping the cache costs cold database reads.
+    slot_limit: usize = 2_000_000,
+    code_limit: usize = 256 << 20,
+    /// Disk mode: slots put into account storage since the last drop (upper bound).
+    cached_slots: usize = 0,
+    /// Bytes of bytecode duplicated into `arena` since the last drop.
+    code_bytes: usize = 0,
 
     pub fn init(gpa: Allocator) State {
         return .{ .gpa = gpa, .arena = .init(gpa), .log_arena = .init(gpa) };
@@ -258,6 +267,16 @@ pub const State = struct {
         while (it.next()) |a| a.storage.deinit(s.gpa);
         s.accounts.clearRetainingCapacity();
         s.absent.clearRetainingCapacity();
+        s.cached_slots = 0;
+        if (s.backend != null) {
+            // Bytecode copies (`loadCode`, `setCode`) live in `arena`. With the accounts gone
+            // nothing points at them (undo entries are cleared right after by every caller; the
+            // jumpdest cache owns its copies): free them. Also bounds eth_call / simulate code
+            // overrides (security review S3), which end in `rollbackBlock`.
+            s.code_cache.clearRetainingCapacity();
+            s.code_bytes = 0;
+            _ = s.arena.reset(.{ .retain_with_limit = 16 << 20 });
+        }
     }
 
     fn fatal(e: anyerror) noreturn {
@@ -293,6 +312,7 @@ pub const State = struct {
         const raw = (db.getCode(h) catch |e| fatal(e)) orelse return null;
         const c = s.arena.allocator().dupe(u8, raw) catch |e| fatal(e);
         s.code_cache.put(s.gpa, h.*, c) catch |e| fatal(e);
+        s.code_bytes += c.len;
         return c;
     }
 
@@ -429,7 +449,6 @@ pub const State = struct {
     /// (tests: the store was edited under the state).
     pub fn dropCaches(s: *State) void {
         s.dropCache();
-        s.code_cache.clearRetainingCapacity();
     }
 
     /// EXTCODEHASH semantics: 0 for dead accounts.
@@ -446,6 +465,7 @@ pub const State = struct {
         if (s.backend) |db| {
             const v = db.getStorage(&P.keccak(&addr), &P.keccak(&P.u256ToBytes(key))) catch |e| fatal(e);
             a.storage.put(s.gpa, key, v) catch |e| fatal(e); // cache, zeros included
+            s.cached_slots += 1;
             return v;
         }
         const wn = s.witness_nodes orelse return 0;
@@ -514,6 +534,7 @@ pub const State = struct {
         const a = try s.getOrCreate(addr);
         try s.record(.{ .code = .{ .addr = addr, .prev = a.code, .prev_hash = a.code_hash, .prev_missing = a.code_missing } });
         a.code = try s.arena.allocator().dupe(u8, new_code);
+        s.code_bytes += new_code.len;
         a.code_hash = P.keccak(new_code);
         a.code_missing = false;
     }
@@ -534,7 +555,11 @@ pub const State = struct {
     fn putSlot(s: *State, st: *Storage, key: u256, value: u256) !void {
         if (value == 0 and s.backend == null and s.witness_nodes == null) {
             _ = st.remove(key);
-        } else try st.put(s.gpa, key, value);
+        } else {
+            const g = try st.getOrPut(s.gpa, key);
+            if (!g.found_existing) s.cached_slots += 1;
+            g.value_ptr.* = value;
+        }
     }
 
     pub fn tstore(s: *State, addr: Address, key: u256, value: u256) !void {
@@ -975,13 +1000,8 @@ pub const State = struct {
                 .block => |b| try db.commitBlock(b.number, b.hash),
                 .base => |b| try db.commitBase(b.number, b.hash),
             }
-            if (s.accounts.count() >= s.cache_limit) {
+            if (s.accounts.count() >= s.cache_limit or s.cached_slots >= s.slot_limit or s.code_bytes >= s.code_limit) {
                 s.dropCache();
-                // Bytecode copies (`loadCode`, `setCode`) live in `arena` and were never freed:
-                // with the accounts gone nothing points at them any more (the block's undo
-                // entries are cleared right after, `clearUndo`), so release them too.
-                s.code_cache.clearRetainingCapacity();
-                _ = s.arena.reset(.{ .retain_with_limit = 16 << 20 });
             } else {
                 // Cached accounts now match the database. Storage roots: from the
                 // block's `apply` (an account not in it is unchanged: its cached root
@@ -1033,11 +1053,6 @@ pub const State = struct {
             s.endTxSubstate();
             s.dropCache();
             s.clearUndo();
-            // Nothing references the bytecode copies any more (accounts and undo entries are
-            // gone): free them. Also bounds eth_call / simulate code overrides (security
-            // review S3), which go through `setCode` into this arena and end here.
-            s.code_cache.clearRetainingCapacity();
-            _ = s.arena.reset(.{ .retain_with_limit = 16 << 20 });
             return;
         }
         s.revert(.{ .journal = 0, .logs = 0 });

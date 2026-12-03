@@ -39,6 +39,7 @@ const sync = @import("sync.zig");
 const log = logm.scoped("node");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const allocm = @import("alloc.zig");
 const Hash = [32]u8;
 const zero32: Hash = @splat(0);
 
@@ -89,6 +90,8 @@ pub const Config = struct {
     p2p_max_per_ip: u32 = 2,
     /// Pooled txs per sender (`--txpool.accountslots`; `chain/pool.zig` `max_per_sender`).
     txpool_per_sender: usize = 64,
+    /// Blob sidecar bytes the pool may hold (`--txpool.blobcap`, MiB on the command line).
+    txpool_blob_bytes: usize = 2 << 30,
     max_peers: u32 = 10,
     max_dialing: u32 = 8,
     max_dials: u32 = 600,
@@ -194,6 +197,8 @@ const Published = struct {
     state_arena_bytes: usize = 0,
     code_cache: usize = 0,
     accounts_cached: usize = 0,
+    slots_cached: usize = 0,
+    blob_bytes: usize = 0,
 
     fn provider(self: *Published) serve.Provider {
         return .{ .ptr = self, .vt = &.{ .head = pHead, .begin = pBegin } };
@@ -241,6 +246,8 @@ const Published = struct {
         self.state_arena_bytes = n.st.arena.queryCapacity();
         self.code_cache = n.st.code_cache.count();
         self.accounts_cached = n.st.accounts.count();
+        self.slots_cached = n.st.cached_slots;
+        self.blob_bytes = n.pool.blobs.bytes + n.pool.blobs.limbo_bytes;
     }
 
     /// eth/69 `earliestBlock`: the history tail (history expiry), else the base.
@@ -290,6 +297,8 @@ fn codeHave(ctx: *anyopaque, h: [32]u8) bool {
 // --- the node ----------------------------------------------------------------------------
 
 pub const Opened = struct {
+    /// Outlives every user of its allocators: `closeOpened` runs last in `run`.
+    mem: allocm.Subsystems,
     db: statedb.Db,
     st: State,
     node: *engine.Node,
@@ -302,6 +311,7 @@ pub const Opened = struct {
 /// Open (or create) the datadir's store and the persistent Engine API node. `o` must stay
 /// where it is (the state points at the db, the node at the state).
 pub fn open(gpa: Allocator, io: Io, cfg: *const Config, o: *Opened) !void {
+    o.mem = .init(gpa);
     const L = logm.scoped("db");
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, cfg.datadir);
@@ -310,16 +320,16 @@ pub fn open(gpa: Allocator, io: Io, cfg: *const Config, o: *Opened) !void {
     // A store left without a clean close: the unsynced marker (overlap mode) is still there.
     const unclean = lmdb.fileExists(path, statedb.unsynced_marker);
     const t0 = Io.Clock.awake.now(io);
-    o.db = try statedb.Db.open(gpa, path, .{
+    o.db = try statedb.Db.open(o.mem.db.allocator(), path, .{
         .overlap_sync = cfg.db_sync == .overlap,
         .threads = cfg.db_threads,
         .lmdb =.{ .no_sync = cfg.db_sync == .none, .map_size = cfg.map_size },
     });
     errdefer o.db.close();
     o.clean = !unclean;
-    o.base_arena = .init(gpa);
+    o.base_arena = .init(o.mem.other.allocator());
     errdefer o.base_arena.deinit();
-    o.st = State.init(gpa);
+    o.st = State.init(o.mem.state.allocator());
     errdefer o.st.deinit();
     o.st.attach(&o.db);
     try o.st.enableTracking();
@@ -339,8 +349,11 @@ pub fn open(gpa: Allocator, io: Io, cfg: *const Config, o: *Opened) !void {
         try zest.chain.tree.Tree.commitBase(&o.st, &g);
         L.info("new datadir: base committed", .{ .path = cfg.datadir, .number = g.number, .hash = g.hash, .state_root = g.state_root });
     }
-    o.node = try engine.Node.openDisk(gpa, io, cfg.chain.spec, &o.st, cfg.history);
+    o.node = try engine.Node.openDisk(o.mem.engine.allocator(), io, cfg.chain.spec, &o.st, cfg.history);
     errdefer o.node.destroy();
+    // The (still empty) tx + blob pool on its own counter.
+    o.node.pool.deinit();
+    o.node.pool = .init(o.mem.pool.allocator(), .{ .max_per_sender = cfg.txpool_per_sender, .blob = .{ .max_bytes = cfg.txpool_blob_bytes } });
     // The datadir must belong to this chain.
     {
         o.node.enter();
@@ -582,6 +595,25 @@ const MetricsCtx = struct {
         try metrics.gauge(w, "zest_state_arena_bytes", "Bytecode copies held by the state (arena capacity).", p.state_arena_bytes);
         try metrics.gauge(w, "zest_state_code_cache_entries", "Bytecodes cached by hash.", p.code_cache);
         try metrics.gauge(w, "zest_state_accounts_cached", "Accounts in the state cache.", p.accounts_cached);
+        try metrics.gauge(w, "zest_state_slots_cached", "Storage slots in the state cache (upper bound).", p.slots_cached);
+        try metrics.gauge(w, "zest_blobpool_bytes", "Sidecar bytes in the blob pool and its limbo.", p.blob_bytes);
+        const mem = &m.o.mem;
+        inline for (.{
+            .{ "zest_alloc_live_bytes", "Live heap bytes, by allocating subsystem (negative: it freed another's memory).", "gauge", "live" },
+            .{ "zest_alloc_peak_bytes", "Peak live heap bytes, by subsystem.", "gauge", "peak" },
+            .{ "zest_alloc_bytes_total", "Heap bytes allocated since start, by subsystem.", "counter", "bytes_total" },
+            .{ "zest_allocs_total", "Allocations since start, by subsystem.", "counter", "allocs" },
+            .{ "zest_frees_total", "Frees since start, by subsystem.", "counter", "frees" },
+        }) |x| {
+            try w.writeAll("# HELP " ++ x[0] ++ " " ++ x[1] ++ "\n# TYPE " ++ x[0] ++ " " ++ x[2] ++ "\n");
+            inline for (allocm.Subsystems.names) |nm|
+                try w.print(x[0] ++ "{{subsystem=\"{s}\"}} {d}\n", .{ nm, @field(@field(mem, nm).snapshot(), x[3]) });
+        }
+        const rss = allocm.readProcRss(m.io);
+        try metrics.gauge(w, "zest_process_rss_anon_bytes", "RssAnon of /proc/self/status.", rss.anon_bytes);
+        try metrics.gauge(w, "zest_process_rss_file_bytes", "RssFile of /proc/self/status.", rss.file_bytes);
+        try metrics.gauge(w, "zest_process_swap_bytes", "VmSwap of /proc/self/status.", rss.swap_bytes);
+        try metrics.gauge(w, "zest_memory_unaccounted_bytes", "RssAnon + VmSwap minus the tracked live bytes (libc, stacks, jumpdest caches, allocator slack; can be < 0: tracked bytes not yet touched).", @as(i64, @intCast(rss.anon_bytes + rss.swap_bytes)) - mem.totalLive());
     }
 };
 
@@ -664,20 +696,22 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
         closeOpened(&o);
         log.info("store closed", .{});
     }
+    const rpc_gpa = o.mem.rpc.allocator();
+    const p2p_gpa = o.mem.p2p.allocator();
+    const other_gpa = o.mem.other.allocator();
     const node = o.node;
     node.build_opts = cfg.build;
     node.prefetch_threads = cfg.prefetch_threads;
     node.user_opts.apis = cfg.http_api;
     node.client.commit = cfg.client_commit;
 
-    node.pool.opts.max_per_sender = cfg.txpool_per_sender;
-    var publ: Published = .{ .io = io, .gpa = gpa, .db = &o.db };
+    var publ: Published = .{ .io = io, .gpa = other_gpa, .db = &o.db };
     node.enter();
     node.on_leave = .{ .ctx = &publ, .f = Published.onLeave };
     node.leave(); // publishes the head
 
     // Pipeline (executor thread) on the shared tree.
-    const pl = try pipeline.Pipeline.init(gpa, io, &node.spec, &node.tree, .{ .lock = pipelineLock(node), .code_hook = pipelineCodeHook(node) });
+    const pl = try pipeline.Pipeline.init(o.mem.pipeline.allocator(), io, &node.spec, &node.tree, .{ .lock = pipelineLock(node), .code_hook = pipelineCodeHook(node) });
     defer pl.deinit();
     try pl.start();
 
@@ -686,7 +720,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
         log.err("JWT secret", .{ .err = e });
         return 1;
     };
-    const engine_srv = server.Server.start(gpa, io, .{ .address = cfg.authrpc, .allow_non_loopback = cfg.allow_non_loopback, .secret = secret, .limits = zest.rpc.jsonrpc.engine_limits }, node.handler()) catch |e| {
+    const engine_srv = server.Server.start(rpc_gpa, io, .{ .address = cfg.authrpc, .allow_non_loopback = cfg.allow_non_loopback, .secret = secret, .limits = zest.rpc.jsonrpc.engine_limits }, node.handler()) catch |e| {
         log.err("cannot listen (engine API)", .{ .addr = cfg.authrpc, .err = e });
         return 1;
     };
@@ -696,17 +730,17 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
     var user_srv: ?*server.Server = null;
     defer if (user_srv) |us| us.stop();
     if (cfg.http) |a| {
-        user_srv = server.Server.start(gpa, io, .{ .address = a, .allow_non_loopback = cfg.allow_non_loopback, .secret = null, .max_body = zest.rpc.eth.user_max_body, .limits = zest.rpc.eth.user_limits }, zest.rpc.eth.handler(node)) catch |e| {
+        user_srv = server.Server.start(rpc_gpa, io, .{ .address = a, .allow_non_loopback = cfg.allow_non_loopback, .secret = null, .max_body = zest.rpc.eth.user_max_body, .limits = zest.rpc.eth.user_limits }, zest.rpc.eth.handler(node)) catch |e| {
             log.err("cannot listen (user RPC)", .{ .addr = a, .err = e });
             return 1;
         };
         log.info("user RPC listening", .{ .addr = a, .port = user_srv.?.port, .debug = cfg.http_api.debug });
     }
-    var ws_sessions: zest.rpc.subs.Sessions = .{ .node = node, .apis = cfg.ws_api, .gpa = gpa };
+    var ws_sessions: zest.rpc.subs.Sessions = .{ .node = node, .apis = cfg.ws_api, .gpa = rpc_gpa };
     var ws_srv: ?*server.Server = null;
     defer if (ws_srv) |s| s.stop();
     if (cfg.ws) |a| {
-        ws_srv = server.Server.start(gpa, io, .{ .address = a, .allow_non_loopback = cfg.allow_non_loopback, .secret = null, .max_body = zest.rpc.eth.user_max_body, .limits = zest.rpc.eth.user_limits, .ws = .{ .sessions = ws_sessions.iface(), .max_message = zest.rpc.eth.user_max_body }, .max_conns = 256 }, zest.rpc.eth.handler(node)) catch |e| {
+        ws_srv = server.Server.start(rpc_gpa, io, .{ .address = a, .allow_non_loopback = cfg.allow_non_loopback, .secret = null, .max_body = zest.rpc.eth.user_max_body, .limits = zest.rpc.eth.user_limits, .ws = .{ .sessions = ws_sessions.iface(), .max_message = zest.rpc.eth.user_max_body }, .max_conns = 256 }, zest.rpc.eth.handler(node)) catch |e| {
             log.err("cannot listen (WebSocket RPC)", .{ .addr = a, .err = e });
             return 1;
         };
@@ -741,7 +775,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
     if (p2p_on) {
         const sk = try p2p.secp.generateSecretKey(io);
         const head_n = (publ.get().head orelse unreachable).number;
-        mgr = peers.Manager.init(gpa, io, .{
+        mgr = peers.Manager.init(p2p_gpa, io, .{
             .net = chain_net.?,
             .sk = sk,
             .client_id = "zest/v0.5.0",
@@ -787,7 +821,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
             if (cfg.enode_file) |ef| writeEnode(io, ef, &pk, la, port);
         }
         if (cfg.discovery) {
-            disc_state = .{ .gpa = gpa, .io = io, .sk = sk, .mgr = mgr.?, .schedule = chain_net.?.schedule, .bootnodes = cfg.chain.bootnodes };
+            disc_state = .{ .gpa = p2p_gpa, .io = io, .sk = sk, .mgr = mgr.?, .schedule = chain_net.?.schedule, .bootnodes = cfg.chain.bootnodes };
             if (cfg.p2p_listen) |la| {
                 // discv4 on the same port (UDP), advertising it + the TCP port in the ENR.
                 var ua = la;
@@ -802,7 +836,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
         log.info("p2p started", .{ .max_peers = cfg.max_peers, .max_dials = cfg.max_dials, .serve = cfg.serve, .tx_gossip = cfg.tx_gossip, .discovery = cfg.discovery, .listen_port = mgr.?.listen_port });
     } else {
         // The driver still needs a manager to wait on: one with no candidates never dials.
-        mgr = try peers.Manager.init(gpa, io, .{ .net = chain_net orelse .{ .network_id = 0, .schedule = &p2p.hoodi.schedule, .genesis_td = 0 }, .sk = @splat(1), .max_dial_attempts = 0 });
+        mgr = try peers.Manager.init(p2p_gpa, io, .{ .net = chain_net orelse .{ .network_id = 0, .schedule = &p2p.hoodi.schedule, .genesis_td = 0 }, .sk = @splat(1), .max_dial_attempts = 0 });
     }
     defer {
         mgr.?.stop();
@@ -813,7 +847,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
     }
     defer if (disc_state) |*d| d.stop();
 
-    var drv = sync.Driver.init(gpa, io, node, mgr.?, pl, .{ .mode = if (p2p_on) cfg.sync_mode else .cl, .genesis_hash = cfg.chain.genesis_hash orelse @splat(0), .max_block = cfg.max_block });
+    var drv = sync.Driver.init(p2p_gpa, io, node, mgr.?, pl, .{ .mode = if (p2p_on) cfg.sync_mode else .cl, .genesis_hash = cfg.chain.genesis_hash orelse @splat(0), .max_block = cfg.max_block });
     drv.attach();
     try drv.start();
     var drv_up = true;
@@ -825,7 +859,7 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
     var msrv: ?*metrics.Server = null;
     defer if (msrv) |s| s.stop();
     if (cfg.metrics) |a| {
-        msrv = metrics.Server.start(gpa, io, a, .{ .ctx = &mctx, .write = MetricsCtx.write }) catch |e| {
+        msrv = metrics.Server.start(other_gpa, io, a, .{ .ctx = &mctx, .write = MetricsCtx.write }) catch |e| {
             log.err("cannot listen (metrics)", .{ .addr = a, .err = e });
             return 1;
         };
@@ -872,6 +906,9 @@ pub fn run(gpa: Allocator, io: Io, cfg: *const Config) !u8 {
             const c = mgr.?.counts();
             const ps = pl.snapshot();
             log.info("status", .{ .head = h.number, .hash = h.hash, .finalized = p.finalized, .rate = rate, .peers = c.established, .inbound = mgr.?.inboundCounts().established, .dialing = c.dialing, .dials = mgr.?.stats.attempts, .sync = drv.getState(), .target = node.sync_highest.load(.monotonic), .queue = ps.queued, .pending = p.pending, .pool = p.pool });
+            const rss = allocm.readProcRss(io);
+            const tracked = o.mem.totalLive();
+            log.info("mem", .{ .rss_anon_mb = rss.anon_bytes >> 20, .rss_file_mb = rss.file_bytes >> 20, .swap_mb = rss.swap_bytes >> 20, .tracked_mb = @divTrunc(tracked, 1 << 20), .unaccounted_mb = @divTrunc(@as(i64, @intCast(rss.anon_bytes + rss.swap_bytes)) - tracked, 1 << 20), .jumpdest_mb = zest.evm.interpreter.jumpdest_live_bytes.load(.monotonic) >> 20, .db_mb = @divTrunc(o.mem.db.snapshot().live, 1 << 20), .state_mb = @divTrunc(o.mem.state.snapshot().live, 1 << 20), .engine_mb = @divTrunc(o.mem.engine.snapshot().live, 1 << 20), .pipeline_mb = @divTrunc(o.mem.pipeline.snapshot().live, 1 << 20), .rpc_mb = @divTrunc(o.mem.rpc.snapshot().live, 1 << 20), .p2p_mb = @divTrunc(o.mem.p2p.snapshot().live, 1 << 20), .pool_mb = @divTrunc(o.mem.pool.snapshot().live, 1 << 20), .blob_mb = p.blob_bytes >> 20, .other_mb = @divTrunc(o.mem.other.snapshot().live, 1 << 20) });
             if (mgr.?.gossip) |g| {
                 const gs = g.statsCopy();
                 log.info("txgossip", .{ .ann_in = gs.ann_hashes_in, .ann_new = gs.ann_new, .fetch_reqs = gs.fetch_requests, .fetched = gs.delivered, .not_delivered = gs.not_delivered, .fetch_timeouts = gs.fetch_timeouts, .bcast_in = gs.txs_in, .added = gs.added, .blobs = gs.added_blobs, .known = gs.known, .rejected = gs.rejected, .fault = gs.rejected_fault, .breaches = gs.breaches, .ann_out = gs.ann_hashes_out, .bcast_out = gs.txs_out, .served_reqs = gs.serve_requests, .served_txs = gs.serve_txs, .tracked = g.trackedCount() });

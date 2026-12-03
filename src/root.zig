@@ -60,6 +60,7 @@ pub const rpc = struct {
 };
 pub const node = struct {
     pub const log = @import("node/log.zig");
+    pub const alloc = @import("node/alloc.zig");
     pub const metrics = @import("node/metrics.zig");
     pub const discovery = @import("node/discovery.zig");
     pub const sync = @import("node/sync.zig");

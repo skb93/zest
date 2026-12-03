@@ -8,7 +8,7 @@
 //!        [--metrics] [--metrics.addr 127.0.0.1] [--metrics.port 6060]
 //!        [--p2p on|off] [--maxpeers 10] [--maxdials 600] [--maxdialing 8] [--enrs FILE]
 //!        [--bootnodes enode://…,enode://…] [--serve on|off] [--txgossip on|off]
-//!        [--p2p.allow-private-inbound] [--p2p.max-per-ip 2] [--txpool.accountslots 64]
+//!        [--p2p.allow-private-inbound] [--p2p.max-per-ip 2] [--txpool.accountslots 64] [--txpool.blobcap MiB]
 //!        [--sync-target cl|latest] [--sync-max-block N]
 //!        [--db.sync overlap|full|none] [--db.map-gb 64] [--history full|postmerge|keep-last:N|since:N]
 //!        [--log.level error|warn|info|debug|trace] [--cores 18,22] [--status-secs 30]
@@ -45,7 +45,7 @@ fn usage() noreturn {
         \\            [--ws] [--ws.addr A] [--ws.port P] [--ws.api eth,net,web3[,debug]]
         \\            [--metrics] [--metrics.addr A] [--metrics.port P]
         \\            [--p2p on|off] [--maxpeers N] [--maxdials N] [--maxdialing N] [--enrs FILE] [--bootnodes LIST] [--serve on|off]
-        \\            [--txgossip on|off] [--p2p.allow-private-inbound] [--p2p.max-per-ip N] [--txpool.accountslots N]
+        \\            [--txgossip on|off] [--p2p.allow-private-inbound] [--p2p.max-per-ip N] [--txpool.accountslots N] [--txpool.blobcap MiB]
         \\            [--sync-target cl|latest] [--sync-max-block N] [--db.sync overlap|full|none] [--db.map-gb N]
         \\            [--db.threads N] [--prefetch N]
         \\            [--history full|postmerge|keep-last:N|since:N]
@@ -162,6 +162,9 @@ pub fn main(init: std.process.Init) !u8 {
             met_port = std.fmt.parseInt(u16, val(args, &i), 10) catch usage();
         } else if (eql(a, "--txgossip")) cfg.tx_gossip = onOff(val(args, &i)) else if (eql(a, "--p2p.allow-private-inbound")) cfg.p2p_allow_private_inbound = true else if (eql(a, "--txpool.accountslots")) {
             cfg.txpool_per_sender = @max(1, @min(std.fmt.parseInt(usize, val(args, &i), 10) catch usage(), 4096));
+        } else if (eql(a, "--txpool.blobcap")) {
+            const mib: usize = @max(1, @min(std.fmt.parseInt(usize, val(args, &i), 10) catch usage(), 64 << 10));
+            cfg.txpool_blob_bytes = mib << 20;
         } else if (eql(a, "--p2p.max-per-ip")) {
             cfg.p2p_max_per_ip = @max(1, @min(std.fmt.parseInt(u32, val(args, &i), 10) catch usage(), 64));
         } else if (eql(a, "--p2p")) cfg.p2p = onOff(val(args, &i)) else if (eql(a, "--serve")) cfg.serve = onOff(val(args, &i)) else if (eql(a, "--maxpeers")) {

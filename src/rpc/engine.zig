@@ -653,7 +653,7 @@ pub const Node = struct {
             if (known) return n.status(ar, .valid, hash, null);
             if (n.invalid.get(hash)) |lvh| return n.status(ar, .invalid, lvh, error.KnownInvalidPayload);
             if (n.invalid.get(parent_hash)) |lvh| {
-                try n.invalid.put(n.gpa, hash, lvh);
+                try n.noteInvalid(hash, lvh);
                 return n.status(ar, .invalid, lvh, error.InvalidAncestor);
             }
             // Unknown parent: keep the payload, ask the sync driver for its parent.
@@ -788,7 +788,7 @@ pub const Node = struct {
             },
             .invalid => {
                 if (!r.on_parent) return n.status(ar, .invalid, null, r.err);
-                try n.invalid.put(n.gpa, hash, parent_hash);
+                try n.noteInvalid(hash, parent_hash);
                 return n.status(ar, .invalid, parent_hash, r.err);
             },
             .syncing => return n.status(ar, .syncing, null, null),
@@ -836,7 +836,7 @@ pub const Node = struct {
         blk.execute(n.gpa, ar, &cfg, n.st, block, anc.hashes, anc.base, raw.len) catch |e| {
             if (e == error.StateStore or e == error.OutOfMemory) return e;
             try n.st.rollbackBlock();
-            try n.invalid.put(n.gpa, block.header.hash, parent.hash);
+            try n.noteInvalid(block.header.hash, parent.hash);
             return .{ .rejected = e };
         };
         if (n.disk) {
@@ -1033,11 +1033,24 @@ pub const Node = struct {
         }
     }
 
+    const max_invalid = 1024;
+
+    /// Remember an invalid block. Full: forget them all (a forgotten one is simply executed
+    /// and rejected again; its children get SYNCING until then).
+    fn noteInvalid(n: *Node, hash: Hash, latest_valid: Hash) !void {
+        if (n.invalid.count() >= max_invalid) n.invalid.clearRetainingCapacity();
+        try n.invalid.put(n.gpa, hash, latest_valid);
+    }
+
     /// Disk mode: `h` is a canonical block at or below the tree's root (chain DB).
     fn canonicalBelowRoot(n: *Node, h: Hash) !bool {
+        // Own arena: the header is only looked at here (in `cold_arena`, with nothing added to
+        // `cold`, every call's copy stayed until enough cold blocks were cached).
+        var tmp = std.heap.ArenaAllocator.init(n.gpa);
+        defer tmp.deinit();
         const db = n.st.backend orelse return false;
         const r = chaindb.Reader.of(db) catch return error.StateStore;
-        const hdr = (r.header(n.cold_arena.allocator(), &h) catch return error.StateStore) orelse return false;
+        const hdr = (r.header(tmp.allocator(), &h) catch return error.StateStore) orelse return false;
         if (hdr.number > n.tree.header(n.tree.base).?.number) return false;
         const c = (r.canonicalHash(hdr.number) catch return error.StateStore) orelse return false;
         return std.mem.eql(u8, &c, &h);

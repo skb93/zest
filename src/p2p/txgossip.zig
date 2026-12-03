@@ -176,6 +176,7 @@ pub fn encodePooled(gpa: Allocator, id: u64, txs: []const []const u8) Error![]u8
 fn txList(ar: Allocator, it0: rlp.Iterator) Error![]const []const u8 {
     var it = it0;
     const n = it.count() catch return error.BadMessage;
+    if (n > max_announce_items) return error.BadMessage; // before allocating 16 bytes per item
     const out = try ar.alloc([]const u8, n);
     for (out) |*o| {
         const item = try nextItem(&it);
@@ -816,7 +817,7 @@ pub const Gossip = struct {
         for (cands[0..n], 0..) |pi, k| {
             const ps = &g.peers[pi];
             ps.known.add(&info.hash);
-            if (k < direct) {
+            if (k < direct and ps.q_full.items.len < g.opts.max_peer_announces) {
                 ps.q_full.append(g.gpa, info.hash) catch {};
             } else if (ps.q_ann.items.len < g.opts.max_peer_announces) {
                 ps.q_ann.append(g.gpa, info) catch {};
