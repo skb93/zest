@@ -100,6 +100,16 @@ Fixtures: EEST v5.4.0 `fixtures_stable` / `fixtures_develop` release tarballs (`
      gossip known/announce sets (1.2 M announcements), peer candidate table (11,619 dials), kept payload bodies.
      NEXT: a counting allocator per subsystem exposed in /metrics, run 1 h, read which one grows. Until then a
      soak is pointless; do not just raise the limit (uncapped it swaps the validator clients).
+   * **2026-12-03 (`2fb2cd2`, gates `gates-2fb2cd2.out`: green incl. ReleaseSafe; secpoc S4 as before, S7 missed its
+     timing in the run and reproduced on a rerun):** the jumpdest-cache leak (`23ee562`) plus per-subsystem counting
+     allocators (`src/node/alloc.zig`): `zest_alloc_live_bytes{subsystem}`, peak, totals, `zest_memory_unaccounted_bytes`
+     (RssAnon + VmSwap minus tracked: libc, stacks, jumpdest caches, slack) on /metrics and a `mem` line in the status log.
+     State caches also drop at 256 MiB of bytecode / 2 M slots; `Node.invalid`, gossip `q_full` and `txList` capped;
+     `--txpool.blobcap` (MiB; default 2048: set it when the node runs under a memory cap). **Not proven yet: flat
+     memory over hours of execution** (soak restarted 12-03; see the next entry). Old-log evidence: blob txs 4 → 648 in
+     the hour before the 11-11 stall, so the blob pool may be a late contributor. `p2p/peers.zig` not audited for growth.
+     Traps: `readFileAlloc` returns 0 bytes for procfs files (0.17.1 trusts the stat size): use `readerStreaming`;
+     `zig build test` does not compile `tools/zest.zig` (build everything before the gates).
 5. newPayload latency on mainnet (p50 ~520–650 ms, p99 ~1.8 s); then a multi-day soak; then Amsterdam EIPs.
 6. Known flaky under load: `snap sync: wholesale storage changes are healed with ranges…` (timing-dependent
    bounds; 12/12 alone, failed once inside the full suite on two shared cores).
